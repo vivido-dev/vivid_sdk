@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
+  "../vendor/accesskit/atspi-common",
+  "../vendor/accesskit/unix",
   "crates/bench_metrics",
   "crates/collections",
   "crates/gpui",
@@ -36,7 +38,7 @@ edition = "2024"
 [workspace.dependencies]
 accesskit = { "version" = "0.24.0", "features" = ["enumn"] }
 accesskit_macos = "0.27"
-accesskit_unix = "0.22.1"
+accesskit_unix = { version = "0.22.1", path = "../vendor/accesskit/unix" }
 accesskit_windows = "0.34"
 anyhow = "1.0.86"
 ashpd = { "version" = "0.13", "default-features" = false, "features" = [

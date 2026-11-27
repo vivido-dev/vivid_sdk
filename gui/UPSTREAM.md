@@ -158,3 +158,8 @@ leases through GPU command completion. Packed surfaces have their own cache;
 their cache retirement does not flush the existing NV12 cache. A separate packed
 surface shader follows the renderer's existing alpha blend convention. Native
 regressions cover packed premultiplied/zero-alpha pixels and the NV12 path.
+
+GPUI's Linux accessibility dependency uses two local AccessKit crates so native
+AT-SPI clients receive accurate disabled state and can invoke supported slider
+steps. The source revision, local changes and regression command are recorded
+in the [AccessKit bundle](../vendor/accesskit/README.md).

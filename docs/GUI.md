@@ -830,7 +830,9 @@ Unrelated, unrendered helper-surface cleanup cannot revoke the root's input targ
 
 `WaylandHost::resource_usage()` reports this display's live protocol objects,
 reserved SHM bytes/pools/buffers, decoded surface image bytes and retained
-surrounding-text byte count. Linux adds unread stream bytes through FIONREAD
+surrounding-text byte count. It also reports active selection jobs, source
+endpoints, unique selection I/O descriptors, buffered copy/paste payload
+bytes, and cumulative selection capacity refusals. Linux adds unread stream bytes through FIONREAD
 and queued incoming SCM_RIGHTS descriptors from each owned socket's
 `/proc/self/fdinfo` entry. The descriptor total is optional on kernels or
 procfs mounts that omit the field. Sampling consumes no messages, requires no
@@ -887,7 +889,16 @@ Transfers accept UTF-8 text and optional local file URI metadata, at most 1 MiB 
 display, and 16 KiB of work per job per dispatch. Native I/O is nonblocking with
 a one-second absolute deadline; stalled, malformed and oversized sources do not
 block input or update the platform clipboard. Output descriptors must be pipes
-or sockets. Source MIME metadata admits at most 32 ASCII names of 128 bytes each.
+or sockets. Clipboard and primary selection share four issued native source
+writers per display. Each writer stays charged while queued to the client or
+held open after selection replacement, focus loss, or a timeout. Retiring the
+copy job immediately shuts down its read side and discards buffered content.
+A peer hangup or disconnection returns the endpoint slot after the job retires.
+A request above the ceiling leaves the platform selection intact and sends no
+writer. Pasting the platform selection has its own job admission and can still
+proceed when all four source endpoints are held. At most eight unique
+server-side selection I/O descriptors can coexist: four issued source
+endpoints and four paste writers. Source MIME metadata admits at most 32 ASCII names of 128 bytes each.
 The SDK re-originates completed content through the platform service; it does not
 forward another owner's native offers. The same application can drag between
 surfaces on its private display. The source needs the exact serial and origin
