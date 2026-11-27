@@ -24,6 +24,8 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 mod model;
 #[path = "support/gui_wayland_weston_drag.rs"]
 mod weston_drag;
+#[path = "support/gui_wayland_weston_editor.rs"]
+mod weston_editor;
 #[path = "support/gui_wayland_windows.rs"]
 mod window_tests;
 
@@ -613,7 +615,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Fixture {
                     state.shell = Some(registry.bind(name, 1, qh, ()));
                 }
                 "wl_seat" => {
-                    registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(5), qh, ());
+                    state.windows.seat = Some(registry.bind(name, version.min(5), qh, ()));
                 }
                 _ => (),
             }
@@ -668,7 +670,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Fixture {
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Fixture {
     fn event(
         state: &mut Self,
-        _: &xdg_toplevel::XdgToplevel,
+        role: &xdg_toplevel::XdgToplevel,
         event: xdg_toplevel::Event,
         _: &(),
         _: &Connection,
@@ -678,7 +680,14 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Fixture {
             && width > 0
             && height > 0
         {
-            state.size = [width as u32, height as u32];
+            let size = [width as u32, height as u32];
+            if let Some(window) = &mut state.windows.additional
+                && &window.role == role
+            {
+                window.size = size;
+            } else {
+                state.size = size;
+            }
         }
     }
 }
@@ -770,15 +779,35 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Fixture {
                 surface_y,
                 ..
             } => state.pointer = (surface_x, surface_y),
-            wl_pointer::Event::Leave { .. } => state.pointer = (-1., -1.),
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer = (-1., -1.);
+                if state.windows.interaction != 0
+                    && let Some(window) = &mut state.windows.additional
+                {
+                    window.green = window.green.saturating_add(1);
+                    state.draw_additional(qh);
+                }
+            }
             _ => (),
         }
         if let wl_pointer::Event::Button {
             state: WEnum::Value(button),
+            serial,
             ..
         } = event
         {
             if button == wl_pointer::ButtonState::Pressed {
+                if let Some(window) = &state.windows.additional {
+                    let seat = state.windows.seat.as_ref().unwrap();
+                    match state.windows.interaction {
+                        49 => window.role._move(seat, serial),
+                        50 => window
+                            .role
+                            .resize(seat, serial, xdg_toplevel::ResizeEdge::TopLeft),
+                        51 => window.role._move(seat, serial.wrapping_sub(1)),
+                        _ => (),
+                    }
+                }
                 state.color[0] = 200;
             } else if state.pointer.0 >= 0.
                 && state.pointer.1 >= 0.
@@ -881,6 +910,7 @@ fn weston_stacking_maps_a_transient_and_preserves_an_independent_display() {
                             )
                             .unwrap()
                     );
+                    window_tests::exercise_weston_decorations(&mut host, trace.path(), &frame);
                     break;
                 }
             }

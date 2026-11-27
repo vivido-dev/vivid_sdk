@@ -175,6 +175,7 @@ impl State {
     }
 
     fn remove_toplevel(&mut self, surface: &WlSurface) {
+        self.retire_window_gesture(surface);
         self.popups.destroyed(surface);
         self.windows.forget(surface);
         if self
@@ -642,6 +643,7 @@ impl CompositorHandler for State {
                 }
             }
             Some(BufferAssignment::Removed) => {
+                self.retire_window_gesture(surface);
                 self.scene.update(surface, None, None);
                 if root {
                     self.popups.destroyed(surface);
@@ -659,11 +661,9 @@ impl CompositorHandler for State {
                     if let (Some(role), Some(configure)) = (self.root.clone(), self.configure)
                         && self.promote_window()
                     {
-                        self.windows.extra.push(super::toplevels::Window {
-                            role,
-                            configure,
-                            configured: false,
-                        });
+                        self.windows
+                            .extra
+                            .push(super::toplevels::Window::new(role, configure));
                     }
                 } else if let Some(window) = self
                     .windows
@@ -672,6 +672,7 @@ impl CompositorHandler for State {
                     .find(|w| w.role.wl_surface() == surface)
                 {
                     self.popups.destroyed(surface);
+                    window.unmap();
                     window.configured = false;
                     window.configure = window.role.send_configure();
                 }
@@ -702,7 +703,20 @@ impl XdgShellHandler for State {
         self.scene.remove(surface.wl_surface());
         self.remove_toplevel(surface.wl_surface());
     }
-    fn parent_changed(&mut self, _: ToplevelSurface) {
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        self.begin_window_gesture(&surface, &seat, serial, None);
+    }
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: wl_seat::WlSeat,
+        serial: Serial,
+        edges: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
+    ) {
+        self.begin_window_gesture(&surface, &seat, serial, Some(edges));
+    }
+    fn parent_changed(&mut self, role: ToplevelSurface) {
+        self.retire_window_gesture(role.wl_surface());
         self.dirty = true;
     }
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
@@ -721,11 +735,9 @@ impl XdgShellHandler for State {
             }
             let configure = surface.send_configure();
             self.output.enter(surface.wl_surface());
-            self.windows.extra.push(super::toplevels::Window {
-                role: surface,
-                configure,
-                configured: false,
-            });
+            self.windows
+                .extra
+                .push(super::toplevels::Window::new(surface, configure));
             return;
         }
         let Some(serial) = self.root_serial.checked_add(1) else {
@@ -765,6 +777,7 @@ impl XdgShellHandler for State {
             && config.serial >= window.configure
         {
             window.configured = true;
+            window.ack_resize(config.serial);
         }
         if self
             .root

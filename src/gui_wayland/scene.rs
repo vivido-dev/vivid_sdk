@@ -57,6 +57,9 @@ pub(super) struct Scene {
     retained: usize,
 }
 impl Scene {
+    pub(super) fn decoded_bytes(&self) -> usize {
+        self.retained
+    }
     pub(super) fn origin(&self, surface: &WlSurface) -> Option<[i32; 2]> {
         self.layers
             .iter()

@@ -8,13 +8,16 @@ pub(super) struct Windows {
     pub(super) compositor: Option<wl_compositor::WlCompositor>,
     pub(super) primary: Option<xdg_toplevel::XdgToplevel>,
     pub(super) additional: Option<Window>,
+    pub(super) seat: Option<wl_seat::WlSeat>,
+    pub(super) interaction: u32,
     pub(super) focus: Option<wl_surface::WlSurface>,
 }
 pub(super) struct Window {
     surface: wl_surface::WlSurface,
     pub(super) xdg: xdg_surface::XdgSurface,
-    role: xdg_toplevel::XdgToplevel,
-    green: u8,
+    pub(super) role: xdg_toplevel::XdgToplevel,
+    pub(super) size: [u32; 2],
+    pub(super) green: u8,
 }
 impl Fixture {
     pub(super) fn draw_additional(&self, qh: &QueueHandle<Self>) {
@@ -22,7 +25,7 @@ impl Fixture {
         self.draw_surface(
             qh,
             &window.surface,
-            [24, 16],
+            window.size,
             [160, window.green, 15, 255],
             false,
         );
@@ -49,7 +52,18 @@ impl Fixture {
                     xdg,
                     role,
                     green: 60,
+                    size: [24, 16],
                 });
+            }
+            49..=51 => {
+                self.windows.interaction = key;
+                if key == 50
+                    && let Some(window) = &self.windows.additional
+                {
+                    window.role.set_min_size(10, 8);
+                    window.role.set_max_size(40, 24);
+                    window.surface.commit();
+                }
             }
             19 => {
                 let Some(window) = &self.windows.additional else {
@@ -89,6 +103,7 @@ fn at(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
     let off = ((y * frame.width + x) * 4) as usize;
     frame.rgba[off..off + 4].try_into().unwrap()
 }
+#[track_caller]
 fn until(host: &mut WaylandHost, matches: impl Fn(&Frame) -> bool) -> Frame {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -158,4 +173,170 @@ fn remapped_parent_geometry_focus_and_primary_promotion_preserve_the_peer() {
     until(&mut host, |f| color(f)[1] == 62);
     press(&mut other, peer.target, 30);
     until(&mut other, |f| color(f)[1] == 21);
+}
+
+fn point(host: &mut WaylandHost, target: Target, x: f64, y: f64) {
+    assert!(host.input(target, Input::Motion { x, y }).unwrap());
+}
+fn button(host: &mut WaylandHost, target: Target, pressed: bool) {
+    assert!(
+        host.input(target, Input::Button { code: 272, pressed })
+            .unwrap()
+    );
+}
+
+#[test]
+fn interactive_move_resize_requires_the_pressed_window_and_preserves_its_peer() {
+    let mut host = WaylandHost::new(64, 48).unwrap();
+    let mut peer = WaylandHost::new(64, 48).unwrap();
+    host.set_active(true);
+    peer.set_active(true);
+    let _a = client(&host);
+    let _b = client(&peer);
+    let open = |host: &mut WaylandHost| {
+        let root = until(host, |f| color(f)[0] == 11);
+        press(host, root.target, 20);
+        until(host, |f| at(f, 20, 16)[0] == 160)
+    };
+    let original = open(&mut host);
+    let independent = open(&mut peer);
+    assert_eq!(at(&original, 21, 16), at(&independent, 21, 16));
+    assert_ne!(original.target, independent.target);
+
+    // An old serial under a live click does not transfer pointer ownership.
+    press(&mut host, original.target, 51);
+    point(&mut host, original.target, 22., 18.);
+    button(&mut host, original.target, true);
+    until(&mut host, |f| color(f)[0] == 200);
+    point(&mut host, original.target, 24., 19.);
+    button(&mut host, original.target, false);
+    until(&mut host, |f| color(f)[0] == 201 && at(f, 20, 16)[0] == 160);
+
+    press(&mut host, original.target, 49);
+    point(&mut host, original.target, 22., 18.);
+    button(&mut host, original.target, true);
+    until(&mut host, |f| at(f, 20, 16)[1] == 61);
+    assert!(
+        !host
+            .input(independent.target, Input::Motion { x: 63., y: 47. })
+            .unwrap()
+    );
+    point(&mut host, original.target, 63., 47.);
+    let moved = until(&mut host, |f| {
+        at(f, 40, 32)[0] == 160 && at(f, 20, 16)[0] != 160
+    });
+    assert_eq!(at(&moved, 63, 47)[0], 160);
+    assert_ne!(moved.target, original.target);
+    button(&mut host, original.target, false);
+    assert!(
+        !host
+            .input(original.target, Input::Motion { x: 2., y: 2. })
+            .unwrap()
+    );
+
+    // A top-left resize anchors the bottom-right at (64,48).
+    press(&mut host, moved.target, 50);
+    point(&mut host, moved.target, 41., 33.);
+    button(&mut host, moved.target, true);
+    until(&mut host, |f| at(f, 40, 32)[1] == 62);
+    point(&mut host, moved.target, 33., 29.);
+    let intermediate = until(&mut host, |f| {
+        at(f, 32, 28)[0] == 160 && at(f, 31, 28)[0] != 160
+    });
+    assert_eq!(at(&intermediate, 63, 47)[0], 160);
+    for x in (0..33).rev() {
+        point(&mut host, moved.target, f64::from(x), 3.);
+    }
+    let resized = until(&mut host, |f| {
+        at(f, 24, 24)[0] == 160 && at(f, 23, 24)[0] != 160
+    });
+    assert_eq!(at(&resized, 63, 47)[0], 160);
+    // Revocation balances held input; reactivation cannot resume the capture.
+    host.set_active(false);
+    assert!(
+        !host
+            .input(moved.target, Input::Motion { x: 1., y: 1. })
+            .unwrap()
+    );
+    host.set_active(true);
+    assert!(
+        !host
+            .input(
+                moved.target,
+                Input::Button {
+                    code: 272,
+                    pressed: false
+                }
+            )
+            .unwrap()
+    );
+    point(&mut host, resized.target, 2., 2.);
+    press(&mut host, resized.target, 33);
+    until(&mut host, |f| {
+        at(f, 24, 24)[1] >= 63 && at(f, 23, 24)[0] != 160
+    });
+    press(&mut peer, independent.target, 33);
+    let live = until(&mut peer, |f| at(f, 20, 16)[1] == 61);
+    assert_eq!(at(&live, 19, 16)[0], 11);
+}
+
+pub(super) fn exercise_weston_decorations(
+    host: &mut WaylandHost,
+    trace: &std::path::Path,
+    transient: &Frame,
+) {
+    // Weston 14's 300px SHM buffer includes 32px of CSD shadow on every edge.
+    // Its 236px client window centers at (234,154) in the decorated main window.
+    let green = |f: &Frame, x, y| {
+        let pixel = at(f, x, y);
+        pixel[1] > 50 && pixel[0] == 0 && pixel[2] == 0
+    };
+    assert!(green(transient, 242, 380));
+    fn wait_for_request(host: &mut WaylandHost, trace: &std::path::Path, request: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(frame) = host.dispatch().unwrap() {
+                present(host, &frame);
+            }
+            let events = std::fs::read_to_string(trace).unwrap();
+            let mut after_request = events
+                .lines()
+                .skip_while(|line| !(line.contains("xdg_toplevel#") && line.contains(request)));
+            if after_request.any(|line| line.contains("wl_pointer#") && line.contains(".leave(")) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Weston did not start {request}, recent events: {}",
+                events
+                    .lines()
+                    .filter(|l| l.contains("wl_pointer") || l.contains("xdg_toplevel"))
+                    .rev()
+                    .take(36)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    // The toolkit compares the first title press against a zero timestamp
+    // when detecting a double-click (maximize). Advance beyond the interval.
+    std::thread::sleep(Duration::from_millis(500));
+    point(host, transient.target, 310., 165.);
+    button(host, transient.target, true);
+    wait_for_request(host, trace, ".move(");
+    point(host, transient.target, 350., 185.);
+    let moved = until(host, |f| !green(f, 242, 380) && green(f, 282, 400));
+    button(host, transient.target, false);
+    std::thread::sleep(Duration::from_millis(500));
+    point(host, moved.target, 509., 409.);
+    button(host, moved.target, true);
+    wait_for_request(host, trace, ".resize(");
+    point(host, moved.target, 549., 439.);
+    let resized = until(host, |f| green(f, 530, 420));
+    button(host, moved.target, false);
+    assert_ne!(resized.target, moved.target);
+    let events = std::fs::read_to_string(trace).unwrap();
+    assert!(events.contains(".configure(276, 266,"));
+    assert!(events.contains(".set_window_geometry(32, 32, 276, 266)"));
 }

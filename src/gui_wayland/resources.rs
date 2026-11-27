@@ -1,0 +1,78 @@
+//! Owner-local counts for accepted Wayland connections and their receive queues.
+
+// Rust guideline compliant 2026-10-07
+use super::*;
+use smithay::wayland::shm::ShmHandler as _;
+use std::{fs::File, io::Read, os::fd::AsRawFd, os::unix::net::UnixStream};
+
+/// Sampled live resources for one hosted application display.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceUsage {
+    /// Connections currently owned by this display.
+    pub connections: usize,
+    /// Live backend protocol objects across accepted connections.
+    pub protocol_objects: usize,
+    /// Backing bytes reserved by the SHM importer.
+    pub shm_bytes: usize,
+    /// Backing pools retained directly or by buffers.
+    pub shm_pools: usize,
+    /// Buffer descriptors retained by the SHM importer.
+    pub shm_buffers: usize,
+    /// Bytes in owned decoded surface images, excluding the composed canvas.
+    pub decoded_surface_bytes: usize,
+    /// Bytes retained in pending and committed surrounding text.
+    pub surrounding_text_bytes: usize,
+    /// Bytes Linux reports queued for receipt on these server-side sockets.
+    pub kernel_receive_bytes: u64,
+    /// Incoming SCM_RIGHTS descriptors queued on these sockets, when procfs reports all of them.
+    pub kernel_receive_descriptors: Option<u64>,
+}
+
+impl WaylandHost {
+    /// Samples this display's protocol state and Linux socket receive queues.
+    ///
+    /// The kernel can receive new messages between socket samples. This diagnostic
+    /// runs only when called and does not consume messages or duplicate descriptors.
+    /// Older kernels and restricted procfs mounts can omit the descriptor count.
+    ///
+    /// # Errors
+    /// Returns an error if the kernel cannot report a socket's queued bytes.
+    pub fn resource_usage(&self) -> io::Result<ResourceUsage> {
+        let backend = self.display.handle().backend_handle();
+        let shm = self
+            .state
+            .shm_state()
+            .usage()
+            .expect("nested display initializes bounded SHM");
+        let mut usage = ResourceUsage {
+            shm_bytes: shm.bytes,
+            shm_pools: shm.pools,
+            shm_buffers: shm.buffers,
+            connections: self.clients.len(),
+            decoded_surface_bytes: self.state.scene.decoded_bytes(),
+            surrounding_text_bytes: self.state.text_input.context_bytes(),
+            kernel_receive_descriptors: Some(0),
+            ..ResourceUsage::default()
+        };
+        for connection in &self.clients {
+            let _ = backend
+                .with_all_objects_for(connection.client.id(), |_| usage.protocol_objects += 1);
+            usage.kernel_receive_bytes += rustix::io::ioctl_fionread(connection.socket.as_ref())?;
+            usage.kernel_receive_descriptors = usage
+                .kernel_receive_descriptors
+                .and_then(|sum| queued_descriptors(&connection.socket)?.checked_add(sum));
+        }
+        Ok(usage)
+    }
+}
+
+fn queued_descriptors(socket: &UnixStream) -> Option<u64> {
+    let mut data = String::new();
+    File::open(format!("/proc/self/fdinfo/{}", socket.as_raw_fd()))
+        .ok()?
+        .take(4096)
+        .read_to_string(&mut data)
+        .ok()?;
+    data.lines()
+        .find_map(|line| line.strip_prefix("scm_fds:")?.trim().parse().ok())
+}

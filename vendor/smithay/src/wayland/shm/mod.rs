@@ -116,7 +116,7 @@ mod limits;
 mod pool;
 
 #[doc(inline)]
-pub use limits::ShmLimits;
+pub use limits::{ShmLimits, ShmUsage};
 
 use crate::{
     backend::allocator::format::get_bpp,
@@ -190,6 +190,11 @@ impl ShmState {
         let mut state = Self::new::<D>(display, formats);
         state.budget = Some(limits::Quota::new(limits));
         state
+    }
+
+    /// Snapshots the charges for this global if resource limits are enabled.
+    pub fn usage(&self) -> Option<ShmUsage> {
+        self.budget.as_ref().map(|budget| budget.usage())
     }
 
     /// Returns the id of the [`WlShm`] global.

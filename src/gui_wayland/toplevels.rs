@@ -1,12 +1,20 @@
 //! Additional windows on the hosted application's private display.
 
-use super::{scene, state::State};
+// Rust guideline compliant 2026-10-07
+
+use super::{Target, scene, state::State};
 use smithay::{
-    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    },
     utils::Serial,
     wayland::shell::xdg::ToplevelSurface,
 };
 use std::io;
+
+mod gesture;
+use gesture::Gesture;
 
 /// Includes the primary window. Every window also shares the display's SHM,
 /// surface, callback and object budgets.
@@ -16,12 +24,48 @@ pub(super) struct Window {
     pub(super) role: ToplevelSurface,
     pub(super) configure: Serial,
     pub(super) configured: bool,
+    // Once placed by the user, anchor each axis at its near or far edge.
+    placement: Option<([i32; 2], [bool; 2])>,
+    resize_serial: Option<Serial>,
+}
+
+impl Window {
+    pub(super) fn new(role: ToplevelSurface, configure: Serial) -> Self {
+        Self {
+            role,
+            configure,
+            configured: false,
+            placement: None,
+            resize_serial: None,
+        }
+    }
+    fn send_resize(&mut self) {
+        if self.resize_serial.is_none() {
+            self.resize_serial = self.role.send_pending_configure();
+        }
+    }
+    pub(super) fn ack_resize(&mut self, serial: Serial) {
+        if self.resize_serial.is_some_and(|sent| serial >= sent) {
+            self.resize_serial = None;
+            self.send_resize();
+        }
+    }
+    pub(super) fn unmap(&mut self) {
+        self.placement = None;
+        self.resize_serial = None;
+        self.role.with_pending_state(|state| {
+            state.size = None;
+            state.states.unset(xdg_toplevel::State::Resizing);
+        });
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Windows {
     pub(super) extra: Vec<Window>,
     active: Option<WlSurface>,
+    gesture: Option<Gesture>,
+    pub(super) press: Option<(Serial, Target, u32)>,
 }
 
 impl Windows {
@@ -40,6 +84,11 @@ impl Windows {
             .cloned()
     }
 
+    fn window_mut(&mut self, surface: &WlSurface) -> Option<&mut Window> {
+        self.extra
+            .iter_mut()
+            .find(|w| w.role.wl_surface() == surface)
+    }
     pub(super) fn activate(&mut self, surface: WlSurface) {
         self.active = Some(surface);
     }
@@ -101,6 +150,12 @@ impl Windows {
                     location = [
                         origin[0] + bounds.loc.x + (bounds.size.w - own.size.w) / 2,
                         origin[1] + bounds.loc.y + (bounds.size.h - own.size.h) / 2,
+                    ];
+                }
+                if let Some((edge, far)) = window.placement {
+                    location = [
+                        edge[0] - if far[0] { own.size.w } else { 0 },
+                        edge[1] - if far[1] { own.size.h } else { 0 },
                     ];
                 }
                 let origin = [

@@ -136,3 +136,72 @@ fn malformed_resize_cannot_panic_and_failed_mappings_cannot_leak_capacity() {
         .unwrap();
     good.apply(&mut host, Operation::Buffer(0)).unwrap();
 }
+
+#[test]
+fn resource_usage_observes_a_real_shm_descriptor_without_receiving_it() {
+    use std::time::{Duration, Instant};
+    let mut host = WaylandHost::new(8, 8).unwrap();
+    let owner = Peer::new(&host);
+    owner.apply(&mut host, Operation::Pool(4)).unwrap();
+    let mut other = WaylandHost::new(8, 8).unwrap();
+    let peer = Peer::new(&other);
+    peer.apply(&mut other, Operation::Pool(4)).unwrap();
+    let untouched = other.resource_usage().unwrap();
+    let baseline = host.resource_usage().unwrap();
+    assert_eq!(baseline.connections, 1);
+    assert_eq!((baseline.shm_pools, baseline.shm_bytes), (1, 4));
+    assert_eq!(baseline.protocol_objects, untouched.protocol_objects);
+    assert_eq!(baseline.kernel_receive_bytes, 0);
+    owner.queue(Operation::Pool(64));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let usage = host.resource_usage().unwrap();
+        if usage.kernel_receive_bytes != 0 {
+            if baseline.kernel_receive_descriptors.is_some() {
+                assert_eq!(usage.kernel_receive_descriptors, Some(1));
+                assert_eq!(
+                    host.resource_usage().unwrap().kernel_receive_descriptors,
+                    Some(1)
+                );
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    owner.finish(&mut host).unwrap();
+    let after = host.resource_usage().unwrap();
+    assert_eq!(after.protocol_objects, baseline.protocol_objects + 1);
+    assert_eq!(after.kernel_receive_bytes, 0);
+    assert_eq!((after.shm_pools, after.shm_bytes), (2, 68));
+    owner.apply(&mut host, Operation::Buffer(1)).unwrap();
+    owner.apply(&mut host, Operation::DropPool(1)).unwrap();
+    let held = host.resource_usage().unwrap();
+    assert_eq!(
+        (held.shm_buffers, held.shm_pools, held.shm_bytes),
+        (1, 2, 68)
+    );
+    owner.apply(&mut host, Operation::DropBuffer(0)).unwrap();
+    assert_eq!(host.resource_usage().unwrap().shm_bytes, 4);
+    assert_eq!(
+        after.kernel_receive_descriptors,
+        baseline.kernel_receive_descriptors
+    );
+    drop(owner);
+    let timeout = Instant::now() + Duration::from_secs(2);
+    while host.resource_usage().unwrap().connections != 0 {
+        host.dispatch().unwrap();
+        assert!(Instant::now() < timeout);
+    }
+    let retired = host.resource_usage().unwrap();
+    assert_eq!(
+        (
+            retired.protocol_objects,
+            retired.shm_bytes,
+            retired.shm_pools,
+            retired.shm_buffers
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(other.resource_usage().unwrap(), untouched);
+}

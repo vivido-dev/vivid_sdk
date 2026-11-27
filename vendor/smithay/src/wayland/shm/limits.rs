@@ -36,17 +36,21 @@ impl ShmLimits {
     }
 }
 
-#[derive(Debug, Default)]
-struct Usage {
-    bytes: usize,
-    pools: usize,
-    buffers: usize,
+/// Live charges retained by one bounded SHM global.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShmUsage {
+    /// Reserved backing bytes, including mappings held through a buffer.
+    pub bytes: usize,
+    /// Retained backing pools, including destroyed protocol pools still in use.
+    pub pools: usize,
+    /// Retained buffer descriptors.
+    pub buffers: usize,
 }
 
 #[derive(Debug)]
 pub(super) struct Quota {
     limits: ShmLimits,
-    usage: Mutex<Usage>,
+    usage: Mutex<ShmUsage>,
 }
 
 impl Quota {
@@ -55,6 +59,10 @@ impl Quota {
             limits,
             usage: Mutex::default(),
         })
+    }
+
+    pub(super) fn usage(&self) -> ShmUsage {
+        *self.usage.lock().expect("SHM quota poisoned")
     }
 
     pub(super) fn pool(self: &Arc<Self>, bytes: usize) -> Option<PoolPermit> {

@@ -135,6 +135,9 @@ across helpers, retained backing pools after resource destruction, unattached
 buffer budgets, reclamation and invalid-mapping rollback. The tree regressions
 also retain two rendered owners with reused local IDs, proving that a helper
 error leaves its root interactive and a rejected root's failure survives teardown.
+`ShmState::usage` reports current byte, pool and buffer reservations from the
+same ledger that admits allocations. The SDK checks live totals across buffer-held
+pool destruction, final release and an unrelated display.
 Private quota tests cover checked overflow, growth rollback and independent budgets.
 The tree suite also tests pending region/damage/callback limits, mixed cached and
 pending payloads, bounded snapshots with retained region copies, capacity reuse

@@ -255,7 +255,13 @@ impl Peer {
         }
     }
     pub(super) fn apply(&self, host: &mut WaylandHost, operation: Operation) -> Reply {
+        self.queue(operation);
+        self.finish(host)
+    }
+    pub(super) fn queue(&self, operation: Operation) {
         self.commands.as_ref().unwrap().send(operation).unwrap();
+    }
+    pub(super) fn finish(&self, host: &mut WaylandHost) -> Reply {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match self.replies.try_recv() {

@@ -11,6 +11,7 @@ mod cursor;
 mod dispatch;
 mod popups;
 mod readback;
+mod resources;
 mod scale;
 mod scene;
 mod shapes;
@@ -24,6 +25,8 @@ pub use cursor::{CursorImage, CursorSurface, MAX_CURSOR_DIMENSION, MAX_CURSOR_HO
 pub use dispatch::DispatchControl;
 #[doc(inline)]
 pub use readback::ReadbackStats;
+#[doc(inline)]
+pub use resources::ResourceUsage;
 #[doc(inline)]
 pub use scale::{MAX_OUTPUT_SCALE, SCALE_DENOMINATOR};
 #[doc(inline)]
@@ -450,6 +453,7 @@ impl WaylandHost {
             ));
         }
         self.state.refresh();
+        self.state.check_window_gesture();
         self.display.flush_clients().map_err(io::Error::other)?;
         if self
             .presented
@@ -531,6 +535,7 @@ impl WaylandHost {
         let active = active && !self.cancelled();
         if self.active != active {
             if !active {
+                self.state.cancel_window_gesture();
                 self.state.dismiss_popups();
             }
             self.revoke();
@@ -562,6 +567,7 @@ impl WaylandHost {
         if self.state.size == [width, height] && self.state.scales.units == scale_120 {
             return Ok(());
         }
+        self.state.cancel_window_gesture();
         self.state.dismiss_popups();
         self.revoke();
         self.presented = None;
@@ -573,11 +579,29 @@ impl WaylandHost {
     /// # Errors
     /// Returns an error for malformed key codes, geometry, or scroll magnitude.
     pub fn input(&mut self, target: Target, event: Input) -> io::Result<bool> {
-        if !self.active
-            || self.cancelled()
-            || self.presented != Some(target)
-            || self.state.target() != Some(target)
-        {
+        if !self.active || self.cancelled() {
+            return Ok(false);
+        }
+        let current = self.presented == Some(target) && self.state.target() == Some(target);
+        if let Some(admitted) = self.state.window_gesture_input(target, current, event)? {
+            if admitted
+                && let Input::Button {
+                    code,
+                    pressed: false,
+                } = event
+                && self.buttons.remove(&code)
+            {
+                self.button(code, false, self.origin.elapsed().as_millis() as u32);
+            }
+            if admitted && matches!(event, Input::Leave | Input::DismissPopups) {
+                let time = self.origin.elapsed().as_millis() as u32;
+                for code in std::mem::take(&mut self.buttons) {
+                    self.button(code, false, time);
+                }
+            }
+            return Ok(admitted);
+        }
+        if !current {
             return Ok(false);
         }
         let time = self.origin.elapsed().as_millis() as u32;
@@ -746,6 +770,11 @@ impl WaylandHost {
                 .popups
                 .note_press(serial, self.state.root_serial, pointer.current_focus());
         }
+        if pressed && self.buttons.len() == 1 {
+            self.state.windows.press = self.presented.map(|target| (serial, target, time));
+        } else if self.buttons.is_empty() {
+            self.state.windows.press = None;
+        }
         pointer.button(
             &mut self.state,
             &ButtonEvent {
@@ -762,6 +791,7 @@ impl WaylandHost {
         pointer.frame(&mut self.state);
     }
     fn revoke(&mut self) {
+        self.state.windows.press = None;
         let time = self.origin.elapsed().as_millis() as u32;
         let pointer = self.state.seat.get_pointer().expect("pointer");
         if !self.buttons.is_empty() {

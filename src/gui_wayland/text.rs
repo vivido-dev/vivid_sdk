@@ -1,4 +1,4 @@
-//! Bounded text-input-v3 bridge to an embedding platform's native input method.
+//! Bounded native text-input bridge to an embedding platform's native input method.
 //!
 //! Smithay's text-input helper requires a separate privileged input-method client.
 //! Here the embedding GUI is the input method, so only the ordinary client-side
@@ -6,6 +6,9 @@
 
 // Rust guideline compliant 2026-10-07
 use super::*;
+use smithay::reexports::wayland_protocols::wp::text_input::zv1::server::{
+    zwp_text_input_manager_v1::ZwpTextInputManagerV1, zwp_text_input_v1::ZwpTextInputV1,
+};
 use smithay::{
     input::Seat,
     reexports::{
@@ -20,6 +23,7 @@ use smithay::{
     },
 };
 use std::ops::Range;
+mod v1;
 
 /// Maximum UTF-8 bytes retained or sent in one native text-input string.
 pub const MAX_IME_BYTES: usize = 4000;
@@ -112,10 +116,38 @@ struct Pending {
     content: Option<(u32, u32)>,
     external: bool,
 }
+#[derive(PartialEq)]
+enum Object {
+    V1(ZwpTextInputV1),
+    V3(ZwpTextInputV3),
+}
+impl Object {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::V1(o) => o.is_alive(),
+            Self::V3(o) => o.is_alive(),
+        }
+    }
+    fn leave(&self, surface: &WlSurface) {
+        match self {
+            Self::V1(o) => o.leave(),
+            Self::V3(o) => o.leave(surface),
+        }
+    }
+    fn clear_preedit(&self, serial: u32) {
+        match self {
+            Self::V1(o) => o.preedit_string(serial, String::new(), String::new()),
+            Self::V3(o) => {
+                o.preedit_string(None, 0, 0);
+                o.done(serial);
+            }
+        }
+    }
+}
 struct Instance {
-    object: ZwpTextInputV3,
+    object: Object,
     entered: Option<WlSurface>,
-    // Native Wayland's done serial is the modulo-u32 number of object commits.
+    // V1 supplies the serial in commit_state; v3 counts commits modulo u32.
     serial: u32,
     editor: u64,
     revision: u64,
@@ -124,6 +156,20 @@ struct Instance {
     current: Values,
     pending: Pending,
 }
+impl Instance {
+    fn leave(&mut self) {
+        if let Some(old) = self.entered.take() {
+            if self.preedit && matches!(self.object, Object::V1(_)) {
+                self.object.clear_preedit(self.serial);
+            }
+            self.object.leave(&old);
+        }
+        self.enabled = false;
+        self.preedit = false;
+        self.current = Values::default();
+        self.pending = Pending::default();
+    }
+}
 #[derive(Default)]
 pub(super) struct TextInputs {
     instances: Vec<Instance>,
@@ -131,7 +177,16 @@ pub(super) struct TextInputs {
     next: u64,
 }
 impl TextInputs {
+    pub(super) fn context_bytes(&self) -> usize {
+        self.instances
+            .iter()
+            .flat_map(|i| [&i.current.context, &i.pending.context])
+            .flatten()
+            .map(|context| context.text.len())
+            .sum()
+    }
     pub(super) fn register(display: &DisplayHandle) {
+        display.create_global::<state::State, ZwpTextInputManagerV1, _>(1, ());
         display.create_global::<state::State, ZwpTextInputManagerV3, _>(1, ());
     }
     pub(super) fn focus(&mut self, focus: Option<&WlSurface>) {
@@ -139,18 +194,13 @@ impl TextInputs {
             return;
         }
         for instance in &mut self.instances {
-            if let Some(old) = instance.entered.take() {
-                instance.object.leave(&old);
-            }
-            instance.enabled = false;
-            instance.preedit = false;
-            instance.current = Values::default();
-            instance.pending = Pending::default();
-            if let Some(surface) =
-                focus.filter(|surface| instance.object.id().same_client_as(&surface.id()))
+            instance.leave();
+            if let Object::V3(object) = &instance.object
+                && let Some(surface) =
+                    focus.filter(|surface| object.id().same_client_as(&surface.id()))
             {
                 instance.entered = Some(surface.clone());
-                instance.object.enter(surface);
+                object.enter(surface);
             }
         }
         self.focus = focus.cloned();
@@ -292,25 +342,36 @@ impl TextInputs {
             Some((_, None)) => (-1, -1),
             None => (0, 0),
         };
-        if before != 0 || after != 0 {
-            instance.object.delete_surrounding_text(before, after);
-        }
-        if let Some(text) = edit.commit {
-            instance.object.commit_string(Some(text));
-        }
         instance.preedit = edit
             .preedit
             .as_ref()
             .is_some_and(|(text, _)| !text.is_empty());
-        instance.object.preedit_string(
-            edit.preedit.map(|(text, _)| text),
-            preedit_range.0,
-            preedit_range.1,
-        );
-        instance.object.done(instance.serial);
+        match &instance.object {
+            Object::V3(object) => {
+                if before != 0 || after != 0 {
+                    object.delete_surrounding_text(before, after);
+                }
+                if let Some(text) = edit.commit {
+                    object.commit_string(Some(text));
+                }
+                object.preedit_string(
+                    edit.preedit.map(|(text, _)| text),
+                    preedit_range.0,
+                    preedit_range.1,
+                );
+                object.done(instance.serial);
+            }
+            Object::V1(object) => v1::edit(
+                object,
+                instance.serial,
+                edit,
+                instance.current.context.as_ref(),
+                preedit_range,
+            ),
+        }
         Ok(true)
     }
-    fn request(&mut self, object: &ZwpTextInputV3, request: input::Request) -> io::Result<()> {
+    fn request(&mut self, object: &Object, request: input::Request) -> io::Result<()> {
         let Some(index) = self
             .instances
             .iter()
@@ -318,7 +379,7 @@ impl TextInputs {
         else {
             return Ok(());
         };
-        if matches!(request, input::Request::Commit) {
+        if matches!(object, Object::V3(_)) && matches!(request, input::Request::Commit) {
             self.instances[index].serial = self.instances[index].serial.wrapping_add(1);
         }
         if self.instances[index].entered.is_none() {
@@ -454,8 +515,7 @@ impl TextInputs {
                     instance.revision = revision;
                 }
                 if cancel_preedit {
-                    instance.object.preedit_string(None, 0, 0);
-                    instance.object.done(instance.serial);
+                    instance.object.clear_preedit(instance.serial);
                 }
             }
             input::Request::Destroy => (),
@@ -505,7 +565,7 @@ impl Dispatch<ZwpTextInputManagerV3, ()> for state::State {
                 object.enter(surface);
             }
             state.text_input.instances.push(Instance {
-                object,
+                object: Object::V3(object),
                 entered,
                 serial: 0,
                 editor: 0,
@@ -528,14 +588,19 @@ impl Dispatch<ZwpTextInputV3, ()> for state::State {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
-        if state.text_input.request(object, request).is_err() {
+        if state
+            .text_input
+            .request(&Object::V3(object.clone()), request)
+            .is_err()
+        {
             object.post_error(0u32, "native text input exceeds hosted bounds");
         }
     }
     fn destroyed(state: &mut Self, _: ClientId, object: &ZwpTextInputV3, _: &()) {
+        let key = Object::V3(object.clone());
         state
             .text_input
             .instances
-            .retain(|instance| instance.object != *object);
+            .retain(|instance| instance.object != key);
     }
 }

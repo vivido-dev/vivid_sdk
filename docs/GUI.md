@@ -828,6 +828,15 @@ the vendored `CompositorState::with_limits`; the SDK always uses this constructo
 Quota errors use the same exact-client no-memory/failure path as SHM admission.
 Unrelated, unrendered helper-surface cleanup cannot revoke the root's input target.
 
+`WaylandHost::resource_usage()` reports this display's live protocol objects,
+reserved SHM bytes/pools/buffers, decoded surface image bytes and retained
+surrounding-text byte count. Linux adds unread stream bytes through FIONREAD
+and queued incoming SCM_RIGHTS descriptors from each owned socket's
+`/proc/self/fdinfo` entry. The descriptor total is optional on kernels or
+procfs mounts that omit the field. Sampling consumes no messages, requires no
+desktop access, and does not read another display's sockets. Concurrent client
+writes may change the totals between socket samples.
+
 These bounds do not yet provide complete quotas for other protocol payloads,
 kernel-queued descriptors or the cost of individual callbacks. They do
 not constrain storage the child allocates outside the server's SHM mappings.
@@ -908,7 +917,7 @@ match. The regression defers the first client buffer behind a local test gate,
 activates the host, proves no keyboard enter arrived, then verifies clipboard
 transfer only after actual presentation and preserves a peer owner.
 
-The display also advertises text-input-v3 version 1. `text_input()` returns the
+The display advertises text-input-v1 and text-input-v3, both at version 1. `text_input()` returns the
 current presented editor's bounded surrounding text, selection, clipped candidate
 rectangle and platform assistance preferences. `text_edit()` submits an atomic
 preedit/commit/deletion transaction through an opaque `TextTarget`. Enable,
@@ -917,15 +926,18 @@ identity is distinct from surrounding-text revision: selection-relative queued
 edits can continue across their own replies, while absolute replacements require
 the exact context revision and must include the complete current selection.
 
-Only the ordinary text-input global is exposed; the embedding GUI supplies the
-input method. The SDK uses the existing typed Wayland dispatcher because
+The embedding GUI supplies the input method for both text-input globals. The SDK uses the existing typed Wayland dispatcher because
 Smithay's generic text-input helper requires an external privileged input-method
 client. No input-method service, virtual keyboard or Vivid input authority is
 advertised. The backend bounds instances to 16 per display, strings to 4000 UTF-8
 bytes and candidate inputs to 8192 logical units before checked clipping. Invalid
 byte boundaries, enum values and geometry disconnect only the offending native
 client. Destroyed objects release capacity without reusing editor authority.
-Native done counters use the protocol's per-object modulo-u32 commit count.
+V3 uses the protocol's per-object modulo-u32 commit count for `done`. V1
+echoes the client's latest `commit_state` serial and accepts activation only
+for the seat's focused surface. Its deletion offsets are relative to the
+cursor, and preedit selection, preview, commit and cancellation follow the v1
+event sequence. Both versions share the 16-object allowance.
 
 Focus, root mapping, editor replacement and external text changes invalidate old
 targets. External changes cancel an active preedit rather than leaving a preview
@@ -934,9 +946,11 @@ registers an immutable per-editor/focus input handler and uses the existing boun
 input queue/admission epoch. Old handlers cannot acquire a new editor after fast
 focus return. Candidate geometry maps through the actual painted native viewport,
 including letterbox offsets. Sensitive editors expose only their current preedit
-to platform text queries; assistance is suppressed. Physical input-method and
-secure-input behavior still require native platform acceptance. V1/v2 text-input
-and text-input-v3 version 2 behavior are not advertised.
+to platform text queries; assistance is suppressed. Weston 14.0.2's
+`weston-editor` has been exercised with two independent v1 clients, Unicode
+preedit, commit, range replacement and focus loss. Physical input-method and
+secure-input behavior still require native platform acceptance. The host
+does not advertise text-input-v2 or text-input-v3 version 2.
 
 Secondary windows share the primary canvas and the application resource budgets.
 Transient windows are centered over their mapped parent. Independent windows cascade
@@ -944,6 +958,14 @@ from the top left. A newly mapped window takes keyboard focus after presentation
 and pointer presses can focus another visible window. When the primary role is
 destroyed, a surviving window becomes the primary. Helper connections cannot
 claim additional windows on the application connection.
+
+A client decoration can move or resize a floating toplevel with the seat and
+serial of a live pointer press on that window. Its committed window geometry
+stays inside the primary canvas when it fits. Resize configures respect client
+size limits within the available space and preserve the opposite edge, with at
+most one unacknowledged interactive configure per window. Release completes the
+gesture. Deactivation, unmapping, reparenting, popup grab, or a change to the
+tiled canvas cancels it. The shell controls the primary window's tiled size.
 
 A Wayland application may expose app-defined model queries, commands or
 checkpoints alongside the display. Use `gui_process::Producer::with_methods`
