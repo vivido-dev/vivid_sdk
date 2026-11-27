@@ -170,3 +170,7 @@ scene. The renderer samples through its polychrome shader with the scene's mask,
 opacity and draw order. A separate single-sprite buffer keeps interleaved atlas
 batches intact. The provider receives the actual GUI device and records a
 completion fence after the synchronous sampling callback.
+
+Debug Windows builds embed the same HLSL source that FXC compiles for release.
+The D3D11 renderer passes it to `D3DCompile` in memory, so a moved executable
+can create its pipelines without access to the build checkout.
