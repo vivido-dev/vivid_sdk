@@ -6436,6 +6436,7 @@ dependencies = [
  "objc2-core-video",
  "objc2-metal 0.3.2",
  "wgpu 30.0.1",
+ "windows 0.62.2",
 ]
 
 [[package]]

@@ -11,6 +11,17 @@ default = []
 test-util = []
 gui = ["dep:gpui"]
 
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "dx12"] }
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Security",
+] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 wgpu = { version = "30", default-features = false, features = [
@@ -50,8 +61,13 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
 ] }
 gpui = { path = "../gui/crates/gpui", optional = true, default-features = false }
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dev-dependencies]
 pollster = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_Direct3D"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandEncoder"] }
 
 [workspace]

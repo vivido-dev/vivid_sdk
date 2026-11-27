@@ -40,8 +40,8 @@ pub use vivid_video as video;
 #[cfg(feature = "local-control")]
 pub use vivid_local_control as local_control;
 
-/// Experimental bounded Metal/IOSurface transfer without CPU pixel readback.
-#[cfg(all(feature = "gpu-share", target_os = "macos"))]
+/// Experimental bounded native GPU frame transfer for Metal or Direct3D hosts.
+#[cfg(all(feature = "gpu-share", any(target_os = "macos", windows)))]
 pub use vivid_gpu_share as gpu_share;
 
 /// Optional GPUI-derived desktop framework.

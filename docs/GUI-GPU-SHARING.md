@@ -1,11 +1,43 @@
 # Experimental native GPU frames
 
-The off-by-default `gpu-share` feature exposes `vivid_sdk::gpu_share` on macOS.
-It does not enable the GUI. Enabling both `gpu-share` and `gui` adds
-`Frame::paint` for the migrated GPUI runtime. Native FFI lives in the separate
-`vivid_gpu_share` constituent crate; the main SDK retains `forbid(unsafe_code)`.
-This is an in-process Metal/IOSurface prototype, with no cross-process protocol
-or Linux/Windows sharing implementation.
+The optional `gpu-share` feature exposes `vivid_sdk::gpu_share` on macOS and
+Windows. Native FFI lives in the separate `vivid_gpu_share` constituent. The
+SDK crate keeps `forbid(unsafe_code)`. Both paths operate within a single host
+process.
+
+## Windows DX12 to D3D11 embedding
+
+Create a `Dx12FrameBudget` for the host and a `Dx12FramePool` for each
+producer lifetime. On the Vivido render worker, `Display::begin_windows_shared_frame`
+exports the completed terminal render target. Raw wgpu producers can use
+`Dx12FramePool::begin_copy` directly. The source must be single-sample,
+single-mip 2D RGBA8Unorm or BGRA8Unorm with `COPY_SRC`. The limit is 16 MiB
+per frame, one to eight frames per producer and up to 64 across the host.
+Invalidate the pool on resize, hide or device replacement. Restarted producers
+get a fresh pool. Keep the host budget across all these transitions.
+
+On the GUI immediate-context thread, supply a caller-owned, shader-readable
+D3D11 default-usage texture matching `Dx12PendingFrame::layout()` to
+`Dx12FramePool::try_import`. A pending fence yields `Ok(false)`; after five
+seconds its ticket expires. A successful copy yields `Ok(true)` and the GUI
+can sample the destination on the same context. Unsupported formats, devices
+or adapters, stale tickets, and driver errors return an error so the embedder
+can choose readback. The source allocation stays charged during both producer
+work and the submitted consumer copy. GUI destinations use the host's own
+texture budget. The packaged compositor Terminal view still uses readback
+on Windows.
+
+Run the constituent check on a Windows graphics host with
+`cargo test --locked --manifest-path gpu-share/Cargo.toml held_owner_expires -- --ignored`
+from the SDK directory. It holds one real producer queue, samples an independent
+peer, forces the held ticket's deadline, verifies a replacement of a different
+size, then releases the old queue and checks retirement. Its staging readback
+is a pixel oracle. The Windows code and test cross-compile for MSVC; native
+driver execution and end-to-end Windows GPUI display qualification remain open.
+
+## macOS Metal and IOSurface
+
+Enabling both `gpu-share` and `gui` adds `Frame::paint` for the GPUI runtime.
 
 Create one `Pool` per producer and call `Pool::begin_copy(device, queue, source)`
 on its native renderer worker after drawing. Poll the returned `Pending` from
