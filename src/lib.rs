@@ -1157,6 +1157,22 @@ mod tests {
             "a duplicate settled event must not masquerade as new target truth"
         );
 
+        let mut stale_commit_snapshot = settled.clone();
+        stale_commit_snapshot.last_mut().unwrap().1 = Value::Unsigned(0);
+        assert_eq!(
+            session
+                .apply_target_changed(&stale_commit_snapshot)
+                .unwrap(),
+            TargetGeneration::new(2),
+            "a stale commit can re-announce the current settled descriptor"
+        );
+        stale_commit_snapshot[3].1 = Value::Unsigned(25);
+        assert!(
+            session
+                .apply_target_changed(&stale_commit_snapshot)
+                .is_err()
+        );
+
         let mut changed_without_generation = settled.clone();
         changed_without_generation[3].1 = Value::Unsigned(25);
         assert!(

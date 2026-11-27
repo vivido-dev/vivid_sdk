@@ -209,6 +209,16 @@ struct ClockProgress {
 }
 
 impl Shared {
+    fn stream_error(&self, error: cpal::Error) {
+        // CPAL prepares the Linux ALSA stream after an xrun and reports a separate error
+        // if recovery fails. The callback clock resumes when that same stream renders again.
+        #[cfg(target_os = "linux")]
+        if error.kind() == cpal::ErrorKind::Xrun {
+            return;
+        }
+        self.set_error(format!("audio output stream error: {error}"));
+    }
+
     fn set_error(&self, message: impl Into<String>) {
         let mut error = self
             .error
@@ -1579,7 +1589,7 @@ where
         .build_output_stream(
             *config,
             move |output: &mut [T], _| render_audio(output, &mut consumer, &shared),
-            move |error| error_shared.set_error(format!("audio output stream error: {error}")),
+            move |error| error_shared.stream_error(error),
             None,
         )
         .map_err(|error| io::Error::other(format!("could not build audio output: {error}")))
@@ -1797,6 +1807,22 @@ fn rendered_pts_us(origin_us: i64, samples: u64, sample_rate: u32, channels: u16
 mod tests {
     use super::*;
     use ringbuf::traits::Observer;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alsa_xrun_preserves_its_output_but_device_loss_stays_terminal() {
+        let output = Output::test_output();
+        let peer = Output::test_output();
+        output.shared.stream_error(cpal::ErrorKind::Xrun.into());
+        assert!(output.shared.error().is_none());
+        output
+            .shared
+            .stream_error(cpal::ErrorKind::DeviceNotAvailable.into());
+        let lost = output.shared.error().expect("device loss is terminal");
+        output.shared.stream_error(cpal::ErrorKind::Xrun.into());
+        assert_eq!(output.shared.error(), Some(lost));
+        assert!(peer.shared.error().is_none());
+    }
 
     #[test]
     fn paused_clock_waits_for_the_consuming_callback_commit_and_is_output_scoped() {

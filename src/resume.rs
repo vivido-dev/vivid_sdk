@@ -160,13 +160,13 @@ impl Session {
     /// # Errors
     ///
     /// Returns an error for invalid target fields, a backward generation, or reuse of a
-    /// generation for anything except its matching final settle.
+    /// generation for anything except its matching final settle or a terminal stale-commit snapshot.
     pub fn apply_target_changed(&mut self, payload: &PayloadMap) -> io::Result<TargetGeneration> {
         // The descriptor's extent depends on the negotiated target profile; the generation and
         // reason always sit immediately above it at keys 9 and 10.
         let last = last_descriptor_key(&self.info.target_profile);
         validate_payload_keys("TARGET_CHANGED", payload, 0..=last, &[9, 10])?;
-        required_u64(payload, 10)?;
+        let reason = required_u64(payload, 10)?;
         let generation = TargetGeneration::new(required_u64(payload, 9)?);
         generation.require_nonzero()?;
         let descriptor = payload
@@ -184,6 +184,11 @@ impl Session {
             let profile = self.info.target_profile.clone();
             let settle_key = settled_key(&profile);
             let current = &self.info.target_descriptor;
+            // Terminal §2: a stale scene commit re-announces the current target before its error.
+            // This reason-zero snapshot can already have been consumed from an earlier event.
+            if profile == TERMINAL_SURFACE && reason == 0 && *current == descriptor {
+                return Ok(generation);
+            }
             let current_settled = descriptor_settled(&profile, current)?;
             let next_settled = descriptor_settled(&profile, &descriptor)?;
             let same_geometry = current
