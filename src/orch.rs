@@ -341,6 +341,16 @@ impl TrackBuilder {
                 zstd_enabled: false,
             },
         ));
+        self.claim_raster_body(body);
+        self.decoded_pixels_per_second = self
+            .decoded_pixels_per_second
+            .max(pixels.saturating_mul(self.max_records_per_second));
+        self.retained_pixel_charge = self.retained_pixel_charge.max(pixels);
+        self.target_latency_us = self.target_latency_us.min(16_000);
+        Ok(self)
+    }
+
+    fn claim_raster_body(&mut self, body: u32) {
         self.maximum_record_body = self.maximum_record_body.max(body);
         self.maximum_inflight_body_bytes = self
             .maximum_inflight_body_bytes
@@ -350,12 +360,6 @@ impl TrackBuilder {
                 .saturating_mul(8)
                 .saturating_mul(self.max_records_per_second),
         );
-        self.decoded_pixels_per_second = self
-            .decoded_pixels_per_second
-            .max(pixels.saturating_mul(self.max_records_per_second));
-        self.retained_pixel_charge = self.retained_pixel_charge.max(pixels);
-        self.target_latency_us = self.target_latency_us.min(16_000);
-        Ok(self)
     }
 
     /// Enable raster delta frames against a previously accepted base frame.
@@ -367,6 +371,16 @@ impl TrackBuilder {
             raster.delta_enabled = maximum_operations > 0;
             raster.maximum_delta_operations = maximum_operations.max(1);
             raster.zstd_enabled = zstd_enabled;
+            if raster.delta_enabled {
+                // A whole-canvas overwrite has a larger descriptor than a full frame. Claim
+                // one canvas of changed pixels plus all requested descriptors. build() applies
+                // the session's actual record ceiling; subsequent explicit rate overrides win.
+                let pixels = u64::from(raster.width) * u64::from(raster.height);
+                let bytes = pixels.saturating_mul(4).saturating_add(u64::from(
+                    vivid_protocol::media::raster_delta_header_len(maximum_operations),
+                ));
+                self.claim_raster_body(u32::try_from(bytes).unwrap_or(u32::MAX));
+            }
         }
         self
     }
@@ -736,6 +750,10 @@ mod tests {
         .raster_deltas(8, true)
         .build(&contract, 7)
         .unwrap();
+        assert!(
+            track.maximum_record_body
+                >= 64 * 64 * 4 + vivid_protocol::media::raster_delta_header_len(8)
+        );
         assert!(matches!(
             track.kind,
             KindConfiguration::Raster(raster)

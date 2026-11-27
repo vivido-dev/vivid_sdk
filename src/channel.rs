@@ -14,7 +14,7 @@ use vivid_protocol::media::{AudioPacket, VideoPacket};
 use vivid_protocol::messages::{ChannelOpen, Envelope, TrackKind};
 use vivid_protocol::resource::{ChannelFlow, ResourceError, TokenBucket};
 use vivid_protocol::revision::{ChannelGeneration, TrackRevision};
-use vivid_protocol::track::{KindConfiguration, RasterConfiguration, TrackConfiguration};
+use vivid_protocol::track::{KindConfiguration, TrackConfiguration};
 use vivid_protocol::wire::{Connection, ConnectionReader, ConnectionWriter};
 use vivid_protocol::{media, messages};
 
@@ -606,63 +606,47 @@ impl TrackChannel {
         rgba: &[u8],
         compress: bool,
     ) -> io::Result<u64> {
+        self.send_full_raster(
+            epoch,
+            frame_id,
+            rgba,
+            if compress {
+                media::RasterEncoding::Zstd
+            } else {
+                media::RasterEncoding::Raw
+            },
+        )
+    }
+
+    fn send_full_raster(
+        &self,
+        epoch: u32,
+        frame_id: u64,
+        rgba: &[u8],
+        mut encoding: media::RasterEncoding,
+    ) -> io::Result<u64> {
         let configuration = self.track.shared_configuration()?;
         let KindConfiguration::Raster(raster) = &configuration.kind else {
             return Err(invalid_input("RASTER_FRAME requires a raster track"));
         };
-        if !compress {
-            return self.send_raw_raster(epoch, frame_id, raster, rgba);
-        }
         if !raster.zstd_enabled {
-            return Err(invalid_input(
-                "track configuration did not permit zstd raster frames",
-            ));
+            if encoding == media::RasterEncoding::Zstd {
+                return Err(invalid_input(
+                    "track configuration did not permit zstd raster frames",
+                ));
+            }
+            encoding = media::RasterEncoding::Raw;
         }
-        let body = media::raster_frame_body_with_compression(
-            &vivid_protocol::media::RasterFrame {
-                epoch,
-                frame_id,
-                width: raster.width,
-                height: raster.height,
-                rgba,
-            },
-            true,
-        )?;
-        self.send_media(
-            messages::RASTER_FRAME,
-            frame_id,
-            epoch,
-            true,
-            &[&body],
-            None,
-        )
-    }
-
-    /// Send a full uncompressed frame as its prefix followed by the caller's pixels.
-    ///
-    /// The pixels are written straight from `rgba`, so a raw frame never copies the framebuffer.
-    fn send_raw_raster(
-        &self,
-        epoch: u32,
-        frame_id: u64,
-        raster: &RasterConfiguration,
-        rgba: &[u8],
-    ) -> io::Result<u64> {
-        let prefix = media::raster_full_frame_prefix(&media::RasterFrame {
+        let frame = media::RasterFrame {
             epoch,
             frame_id,
             width: raster.width,
             height: raster.height,
             rgba,
-        })?;
-        self.send_media(
-            messages::RASTER_FRAME,
-            frame_id,
-            epoch,
-            true,
-            &[&prefix, rgba],
-            None,
-        )
+        };
+        media::with_raster_frame_parts(&frame, encoding, |parts| {
+            self.send_media(messages::RASTER_FRAME, frame_id, epoch, true, parts, None)
+        })?
     }
 
     /// Send a full raster frame using zstd only when the negotiated track permits it and the
@@ -678,47 +662,7 @@ impl TrackChannel {
     /// Returns an error for invalid pixels, a failed codec operation, an incompatible
     /// track or sequence, or a failed channel write.
     pub fn send_raster_adaptive(&self, epoch: u32, frame_id: u64, rgba: &[u8]) -> io::Result<u64> {
-        let configuration = self.track.shared_configuration()?;
-        let KindConfiguration::Raster(raster) = &configuration.kind else {
-            return Err(invalid_input("RASTER_FRAME requires a raster track"));
-        };
-        if raster.zstd_enabled {
-            let compressed = match media::raster_frame_body_with_compression(
-                &vivid_protocol::media::RasterFrame {
-                    epoch,
-                    frame_id,
-                    width: raster.width,
-                    height: raster.height,
-                    rgba,
-                },
-                true,
-            )
-            .map_err(io::Error::from)
-            {
-                Ok(body) => body,
-                Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                    return self.send_raw_raster(epoch, frame_id, raster, rgba);
-                }
-                Err(error) => return Err(error),
-            };
-            let raw_length = usize::try_from(
-                media::rgba8_raw_frame_body_len(raster.width, raster.height)
-                    .map_err(|error| invalid_input(error.to_string()))?,
-            )
-            .map_err(|_| invalid_input("raw raster body exceeds address space"))?;
-            if compressed.len() < raw_length {
-                return self.send_media(
-                    messages::RASTER_FRAME,
-                    frame_id,
-                    epoch,
-                    true,
-                    &[&compressed],
-                    None,
-                );
-            }
-        }
-        // Falling back costs only the prefix: the raw pixels are never re-encoded or copied.
-        self.send_raw_raster(epoch, frame_id, raster, rgba)
+        self.send_full_raster(epoch, frame_id, rgba, media::RasterEncoding::Adaptive)
     }
 
     /// Applies raster operations to the preceding accepted frame.
@@ -741,22 +685,18 @@ impl TrackChannel {
         operations: &[RasterDeltaOperation<'_>],
         compress: bool,
     ) -> io::Result<u64> {
-        let body = self.raster_delta_body(
+        self.send_delta(
             epoch,
             frame_id,
             base_frame_id,
             pts_us,
             duration_us,
             operations,
-            compress,
-        )?;
-        self.send_media(
-            messages::RASTER_FRAME,
-            frame_id,
-            epoch,
-            false,
-            &[&body],
-            None,
+            if compress {
+                media::RasterEncoding::Zstd
+            } else {
+                media::RasterEncoding::Raw
+            },
         )
     }
 
@@ -777,60 +717,14 @@ impl TrackChannel {
         duration_us: u64,
         operations: &[RasterDeltaOperation<'_>],
     ) -> io::Result<u64> {
-        // Copy descriptors contain no pixel payload for zstd to compress.
-        if operations.len() <= media::RASTER_DELTA_OPERATION_LIMIT as usize
-            && operations
-                .iter()
-                .all(|op| matches!(op, RasterDeltaOperation::Copy { .. }))
-        {
-            return self.send_raster_delta(
-                epoch,
-                frame_id,
-                base_frame_id,
-                pts_us,
-                duration_us,
-                operations,
-                false,
-            );
-        }
-        let raw = self.raster_delta_body(
+        self.send_delta(
             epoch,
             frame_id,
             base_frame_id,
             pts_us,
             duration_us,
             operations,
-            false,
-        )?;
-        let configuration = self.track.shared_configuration()?;
-        let KindConfiguration::Raster(raster) = &configuration.kind else {
-            return Err(invalid_input("RASTER_FRAME requires a raster track"));
-        };
-        let body = if raster.zstd_enabled {
-            match self.raster_delta_body(
-                epoch,
-                frame_id,
-                base_frame_id,
-                pts_us,
-                duration_us,
-                operations,
-                true,
-            ) {
-                Ok(compressed) if compressed.len() < raw.len() => compressed,
-                Ok(_) => raw,
-                Err(error) if error.kind() == io::ErrorKind::Unsupported => raw,
-                Err(error) => return Err(error),
-            }
-        } else {
-            raw
-        };
-        self.send_media(
-            messages::RASTER_FRAME,
-            frame_id,
-            epoch,
-            false,
-            &[&body],
-            None,
+            media::RasterEncoding::Adaptive,
         )
     }
 
@@ -838,7 +732,7 @@ impl TrackChannel {
         clippy::too_many_arguments,
         reason = "shares the RASTER_FRAME delta fields of its public callers"
     )]
-    fn raster_delta_body(
+    fn send_delta(
         &self,
         epoch: u32,
         frame_id: u64,
@@ -846,8 +740,8 @@ impl TrackChannel {
         pts_us: i64,
         duration_us: u64,
         operations: &[RasterDeltaOperation<'_>],
-        compress: bool,
-    ) -> io::Result<Vec<u8>> {
+        mut encoding: media::RasterEncoding,
+    ) -> io::Result<u64> {
         // Read only the two fields this needs; the track state also holds the claim map.
         let (configuration, delta_operation_limit) = {
             let state = lock(&self.track.inner, "track")?;
@@ -859,10 +753,13 @@ impl TrackChannel {
         let KindConfiguration::Raster(raster) = &configuration.kind else {
             return Err(invalid_input("RASTER_FRAME requires a raster track"));
         };
-        if compress && !raster.zstd_enabled {
+        if encoding == media::RasterEncoding::Zstd && !raster.zstd_enabled {
             return Err(invalid_input(
                 "track configuration did not permit zstd raster frames",
             ));
+        }
+        if !raster.zstd_enabled {
+            encoding = media::RasterEncoding::Raw;
         }
         if !raster.delta_enabled || delta_operation_limit == 0 {
             return Err(invalid_input(
@@ -879,7 +776,7 @@ impl TrackChannel {
                 "raster delta base must be the immediately preceding accepted frame",
             ));
         }
-        media::raster_delta_frame_body(
+        media::with_raster_delta_frame_parts(
             &vivid_protocol::media::RasterDeltaFrame {
                 epoch,
                 frame_id,
@@ -891,9 +788,9 @@ impl TrackChannel {
                 operations,
             },
             delta_operation_limit,
-            compress,
-        )
-        .map_err(io::Error::from)
+            encoding,
+            |parts| self.send_media(messages::RASTER_FRAME, frame_id, epoch, false, parts, None),
+        )?
     }
 
     /// Sends an encoded image on an image track.

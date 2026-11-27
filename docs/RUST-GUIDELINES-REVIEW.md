@@ -54,19 +54,23 @@ packets, and audio packets as a prefix followed by the caller's bytes, so they a
 Track waits park on a condition variable that every mutation they read wakes, with a 100 ms recheck
 only as a backstop.
 
-**Remaining send allocations (M-MEM-REUSE).** Compressed full frames and every delta frame still
-allocate a body, and `send_raster_delta_adaptive` builds both the raw and the compressed delta for overwrites to
-compare their sizes. A copy-only delta skips compression because it has no payload. The send benchmark measures
-this case alongside raw and compressed full frames.
+**Raster send allocations (M-MEM-REUSE).** The codec validates all rectangles and lengths
+before sending, then supplies the header and overwrite payloads separately. Raw payloads
+borrow the caller's pixels. An adaptive record keeps zstd only when its aggregate encoded
+size is smaller. A 720p single-overwrite send used one Rust allocation (3,700,800 bytes)
+for flat and random pixels, down from seven (7,387,976 and 11,074,113 bytes). Adaptive full
+frames also used one allocation and copy-only deltas used zero. Each zstd overwrite still
+needs its own compressed workspace. The benchmark counts Rust allocations and excludes
+allocations internal to the native zstd library.
 
 **Remaining polling loop (M-THROUGHPUT).** `accept_loop` in `presenter/service.rs` sleeps 10 ms
-whenever `accept` returns `WouldBlock`. Custom nonblocking listeners such as vvmux use this fallback. The SDK socket listener parks
-on native readiness and implements the optional shutdown hook to interrupt an idle accept.
+whenever `accept` returns `WouldBlock`. Custom nonblocking listeners without a shutdown hook use this fallback. The SDK and vvmux
+socket listeners park on native readiness and wake when their presenter shuts down.
 
 ## Documentation
 
-With `clippy::missing_errors_doc` and `clippy::missing_panics_doc` enabled, 218 public functions
-that return `Result` have no `# Errors` section, and 32 that can panic have no `# Panics` section
+With `clippy::missing_errors_doc` and `clippy::missing_panics_doc` enabled, 188 public functions
+that return `Result` have no `# Errors` section, and one function that can panic lacks a `# Panics` section
 (M-CANONICAL-DOCS). To reproduce:
 
 ```sh

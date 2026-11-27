@@ -134,6 +134,23 @@ fn main() -> io::Result<()> {
         adaptive.send_raster_delta_adaptive(0, frame_id, frame_id - 1, 0, 0, &[copy])
     })?;
 
+    for (label, pixels) in [
+        ("delta overwrite, flat", &solid),
+        ("delta overwrite, noise", &noise),
+    ] {
+        let overwrite = RasterDeltaOperation::Overwrite {
+            x: 0,
+            y: 0,
+            width: RASTER_WIDTH,
+            height: RASTER_HEIGHT,
+            rgba: pixels,
+        };
+        run(label, 20, || {
+            frame_id += 1;
+            adaptive.send_raster_delta_adaptive(0, frame_id, frame_id - 1, 0, 0, &[overwrite])
+        })?;
+    }
+
     let configuration = TrackBuilder::new(
         &surface,
         SLOT_PRIMARY_VIDEO,
