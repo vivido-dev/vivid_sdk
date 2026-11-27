@@ -178,7 +178,7 @@ Custom release handlers can inspect `Window::is_input_cancelled` before
 committing a release-triggered action.
 A Mac raster launch captures the host keyboard layout. When the host receives a
 layout-change notification, it revokes the old grant and sends the new map with the next
-grant on the owner-private input-method channel (version 4). The child holds queued input
+grant on the owner-private input-method channel (currently version 11). The child holds queued input
 until the map matches its authenticated grant. Native character events
 carry the actual USB keyboard position and physical modifiers. The producer
 interprets that position using the captured base, Shift, Option, Shift-Option,
@@ -220,15 +220,29 @@ Embedders can publish live policy through
 `configure_system` retains producer-side sampling.
 Short timers use the supported minimum. Zero or over-limit timers disable repeat.
 `run` and `run_persistent` validate this strict bounded JSON envelope before
-starting GUI or transport workers. This is a local launch policy, not wire layout
-negotiation; remote GUI pacing can make observed intervals longer than requested.
+starting GUI or transport workers. Remote GUI pacing can make observed intervals longer than requested.
 The local-process clipboard and native composition bridges are described below.
 In a native text field, character insertion comes from the host's input method;
 producer physical repeats do not synthesize duplicate text. Native text repeat
-still follows the input method/OS policy. Cross-machine layout and repeat-policy negotiation,
-popups and multiple windows remain unsupported by this remote backend. Raster accessibility supports inspection, control actions and directed selection
+still follows the input method/OS policy. The one-canvas remote backend still lacks popups and multiple windows. Raster accessibility supports inspection, control actions and directed selection
 in opted-in text editors under the current input grant.
 Linked/native applications retain their native platform services.
+
+### Keyboard layout and repeat over SSH
+
+Set `keyboard_only = true` in the compositor's raster `sdk-app` options and launch
+`vvssh --raster-keyboard HOST /absolute/path/to/raster-app` as its command. On Unix,
+vvssh forwards the owner-private keyboard socket into a mode-0700 directory on a POSIX
+SSH server. The keyboard owner token and Vivid root are provisioned over SSH stdin.
+The application receives private environment variables. The remote app command uses
+a non-PTY SSH channel. This launcher supports root-authenticated raster apps.
+
+An SDK child requests `keyboard_hello` version 1 and must receive `keyboard_ready`
+version 1 before opening its Vivid input session. The host sends layout, repeat and lock
+metadata under the full Vivid grant tuple. Key transitions continue to use authenticated
+Vivid input. The service rejects composition, editor snapshots and accessibility data.
+A pre-extension child ignores keyboard discovery and retains its own launch policy
+and layout. The existing local composition service still uses version 11.
 
 ### Raster window prompts
 
@@ -428,8 +442,8 @@ and typing during that refresh remain physical acceptance gates. Native-first
 components must leave printable insertion to their input handler; asynchronous
 producer key-disposition/shortcut negotiation remains separate work.
 A layout switch cancels held keys and repeat under the old grant. New input is admitted
-after the presenter establishes the replacement grant. Cross-machine layout and repeat
-negotiation remain open.
+after the presenter establishes the replacement grant. The SSH keyboard service follows
+the same grant replacement and re-arms repeat only for current input.
 
 The compositor's `--sdk-editor` child demonstrates a bounded text model. Developer
 `--remote-ime-render-check OUTPUT` uses actual independent GUI processes and Metal

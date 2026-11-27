@@ -21,6 +21,10 @@ use std::{
 const VERSION: u32 = 11;
 const ENDPOINT: &str = "VIVID_GUI_IME_ENDPOINT";
 const OWNER: &str = "VIVID_GUI_IME_OWNER";
+// Independently negotiated service. Older raster children ignore its discovery.
+const KEYBOARD_VERSION: u32 = 1;
+const KEYBOARD_ENDPOINT: &str = "VIVID_GUI_KEYBOARD_ENDPOINT";
+const KEYBOARD_OWNER: &str = "VIVID_GUI_KEYBOARD_OWNER";
 const POLL: Duration = Duration::from_millis(10);
 const BUDGET: Duration = Duration::from_secs(1);
 const STARTUP: Duration = Duration::from_secs(15);
@@ -232,6 +236,13 @@ struct Job {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 enum Message {
+    KeyboardHello {
+        version: u32,
+        owner: [u8; 16],
+    },
+    KeyboardReady {
+        version: u32,
+    },
     Hello {
         version: u32,
         owner: [u8; 16],
@@ -342,6 +353,8 @@ impl Default for Bound {
 }
 #[derive(Default)]
 struct State {
+    keyboard_only: bool,
+    negotiated: AtomicBool,
     bound: Mutex<Bound>,
     stopped: AtomicBool,
     stream: Mutex<Option<LocalStream>>,
@@ -349,6 +362,7 @@ struct State {
 impl State {
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.negotiated.store(false, Ordering::Release);
         let mut bound = self.bound.lock().expect("composition mutex");
         bound.snapshot = None;
         bound.assist.clear();
@@ -388,11 +402,30 @@ impl Host {
     /// # Errors
     /// Returns invalid-path, entropy, transport or worker creation errors.
     pub fn bind(endpoint: &Path) -> io::Result<(Self, Service)> {
+        Self::bind_service(endpoint, false)
+    }
+
+    /// Binds keyboard layout and repeat for one securely forwarded raster producer.
+    ///
+    /// Configure the child with [`Self::configure`] and forward only these keyboard
+    /// discovery variables and this private socket through an authenticated carrier.
+    /// A legacy child ignores this optional service and keeps its launch mapping.
+    ///
+    /// # Errors
+    /// Returns invalid-path, entropy, transport or worker creation errors.
+    pub fn bind_keyboard(endpoint: &Path) -> io::Result<(Self, Service)> {
+        Self::bind_service(endpoint, true)
+    }
+
+    fn bind_service(endpoint: &Path, keyboard_only: bool) -> io::Result<(Self, Service)> {
         local::validate_endpoint(endpoint)?;
         let mut owner = zeroize::Zeroizing::new([0; 16]);
         getrandom::fill(owner.as_mut()).map_err(io::Error::other)?;
         let listener = LocalListener::bind(endpoint)?;
-        let state = Arc::new(State::default());
+        let state = Arc::new(State {
+            keyboard_only,
+            ..State::default()
+        });
         let shared = state.clone();
         let secret = owner.clone();
         let worker = thread::Builder::new()
@@ -421,9 +454,14 @@ impl Host {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
         );
+        let (endpoint, owner) = if self.state.keyboard_only {
+            (KEYBOARD_ENDPOINT, KEYBOARD_OWNER)
+        } else {
+            (ENDPOINT, OWNER)
+        };
         command
-            .env(ENDPOINT, &self.endpoint)
-            .env(OWNER, secret.as_str());
+            .env(endpoint, &self.endpoint)
+            .env(owner, secret.as_str());
     }
     /// Installs an actually presented input binding, or revokes queued operations.
     pub fn set_binding(&self, tag: Option<crate::InputTuple>) {
@@ -479,6 +517,9 @@ impl Host {
         caps_lock: bool,
     ) -> io::Result<()> {
         let mut bound = self.state.bound.lock().expect("composition mutex");
+        if self.state.keyboard_only && !self.state.negotiated.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if bound.tag != Some(binding(tag)) || !matches!(bound.layout, Mapping::HostWithLocks(_)) {
             return Ok(());
         }
@@ -732,11 +773,34 @@ fn serve(listener: LocalListener, owner: &[u8; 16], state: &State) -> io::Result
         }
     };
     state.install(&stream)?;
-    if !matches!(local::receive::<Message>(&mut stream,1024,end)?, Message::Hello { version:VERSION, owner: got } if vivid_protocol::auth::verify_tag(owner,&got))
-    {
+    let hello = local::receive::<Message>(&mut stream, 1024, end)?;
+    let (received, ready) = match (state.keyboard_only, hello) {
+        (
+            true,
+            Message::KeyboardHello {
+                version: KEYBOARD_VERSION,
+                owner,
+            },
+        ) => (
+            owner,
+            Message::KeyboardReady {
+                version: KEYBOARD_VERSION,
+            },
+        ),
+        (
+            false,
+            Message::Hello {
+                version: VERSION,
+                owner,
+            },
+        ) => (owner, Message::Ready { version: VERSION }),
+        _ => return Err(invalid()),
+    };
+    if !vivid_protocol::auth::verify_tag(owner, &received) {
         return Err(invalid());
     }
-    local::send(&mut stream, &Message::Ready { version: VERSION }, 1024, end)?;
+    state.negotiated.store(true, Ordering::Release);
+    local::send(&mut stream, &ready, 1024, end)?;
     let mut id = 1u64;
     let mut sent_generation = None;
     let mut previous_tree = None;
@@ -764,7 +828,7 @@ fn serve(listener: LocalListener, owner: &[u8; 16], state: &State) -> io::Result
                 bound.repeat,
                 bound.keyboard.drain(..count).collect(),
                 bound.jobs.pop_front().map(|j| j.operation),
-                bound.request_tree,
+                bound.request_tree && !state.keyboard_only,
                 bound.assist.pop_front().map(|job| job.request),
             )
         };
@@ -779,9 +843,9 @@ fn serve(listener: LocalListener, owner: &[u8; 16], state: &State) -> io::Result
                 layout,
                 repeat,
                 keyboard,
-                edit,
+                edit: edit.filter(|_| !state.keyboard_only),
                 request_tree,
-                tree_action,
+                tree_action: tree_action.filter(|_| !state.keyboard_only),
             },
             MAX_TICK,
             end,
@@ -801,6 +865,7 @@ fn serve(listener: LocalListener, owner: &[u8; 16], state: &State) -> io::Result
             || scope != generation
             || keyboard_credit > INPUT_CAPACITY
             || (!matches!(tree, TreePublication::Empty) && !request_tree)
+            || (state.keyboard_only && editor.is_some())
             || reply_tag != tag
             || editor.as_ref().is_some_and(|s: &Native| !s.valid())
         {

@@ -664,3 +664,51 @@ fn assistive_actions_require_the_original_owner_publication_and_live_grant() {
     assert!(request.remaining().is_some());
     assert!(tick(&mut b, TreePublication::Retained).is_none());
 }
+
+#[test]
+fn negotiated_keyboard_cannot_upgrade_to_editor_or_publish_context() {
+    let dir = directory();
+    let (first, _service_a) = Host::bind_keyboard(&dir.path().join("one")).unwrap();
+    let (peer, _service_b) = Host::bind_keyboard(&dir.path().join("two")).unwrap();
+    for host in [&first, &peer] {
+        host.set_binding_with_keyboard_policy(Some(tag()), None, false, KeyRepeat::default());
+    }
+    let mut wrong = LocalStream::connect(&first.endpoint).unwrap();
+    let deadline = Instant::now() + BUDGET;
+    local::send(
+        &mut wrong,
+        &Message::Hello {
+            version: VERSION,
+            owner: *first.owner,
+        },
+        1024,
+        deadline,
+    )
+    .unwrap();
+    assert!(local::receive::<Message>(&mut wrong, 1024, deadline).is_err());
+    let mut valid = producer::connect(
+        &peer.endpoint,
+        &peer.owner,
+        &State {
+            keyboard_only: true,
+            ..State::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        exchange(&mut valid, None, 0).repeat,
+        Some(KeyRepeat::default())
+    );
+    let _ = exchange(
+        &mut valid,
+        Some(Native {
+            editor: 1,
+            reset: 1,
+            caret: None,
+            document: None,
+        }),
+        0,
+    );
+    wait(|| peer.state.stopped.load(Ordering::Acquire));
+    assert!(peer.state.bound.lock().unwrap().last_editor.is_none());
+}

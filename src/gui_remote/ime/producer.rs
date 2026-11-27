@@ -21,9 +21,23 @@ pub(crate) struct Producer {
 }
 impl Producer {
     pub(in crate::gui_remote) fn from_env() -> io::Result<(Self, Option<Service>)> {
-        let endpoint = std::env::var_os(ENDPOINT);
-        let owner = std::env::var_os(OWNER);
-        let state = Arc::new(State::default());
+        let keyboard_only = std::env::var_os(KEYBOARD_ENDPOINT).is_some()
+            || std::env::var_os(KEYBOARD_OWNER).is_some();
+        let (endpoint, owner) = if keyboard_only {
+            if std::env::var_os(ENDPOINT).is_some() || std::env::var_os(OWNER).is_some() {
+                return Err(invalid());
+            }
+            (
+                std::env::var_os(KEYBOARD_ENDPOINT),
+                std::env::var_os(KEYBOARD_OWNER),
+            )
+        } else {
+            (std::env::var_os(ENDPOINT), std::env::var_os(OWNER))
+        };
+        let state = Arc::new(State {
+            keyboard_only,
+            ..State::default()
+        });
         let configured = endpoint.is_some() || owner.is_some();
         let service = match (endpoint, owner) {
             (None, None) => None,
@@ -37,11 +51,21 @@ impl Producer {
                     *out = u8::from_str_radix(std::str::from_utf8(hex).map_err(|_| invalid())?, 16)
                         .map_err(|_| invalid())?;
                 }
+                // Establish the optional keyboard contract before the Vivid input grant
+                // can deliver the first physical transition.
+                let endpoint = PathBuf::from(endpoint);
+                let keyboard = if keyboard_only {
+                    Some(connect(&endpoint, &secret, &state)?)
+                } else {
+                    None
+                };
                 let shared = state.clone();
                 let worker = thread::Builder::new()
                     .name("vivid-gui-ime-app".into())
                     .spawn(move || {
-                        let _ = connected(&PathBuf::from(endpoint), &secret, &shared);
+                        let stream =
+                            keyboard.map_or_else(|| connect(&endpoint, &secret, &shared), Ok);
+                        let _ = stream.and_then(|stream| connected(stream, &shared));
                         shared.stop();
                     })?;
                 Some(Service {
@@ -69,7 +93,7 @@ impl Producer {
         ))
     }
     pub(in crate::gui_remote) fn enabled(&self) -> bool {
-        self.configured
+        self.configured && !self.state.keyboard_only
     }
 
     pub(in crate::gui_remote) fn mapping(
@@ -153,6 +177,9 @@ impl Producer {
         if self.state.stopped.load(Ordering::Acquire) {
             self.cancel(window, cx);
             return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if self.state.keyboard_only {
+            return Ok(());
         }
         let state = self.state.clone();
         let mut bound = state.bound.lock().expect("composition mutex");
@@ -388,25 +415,42 @@ impl Producer {
     }
 }
 
-fn connected(endpoint: &Path, secret: &[u8; 16], state: &State) -> io::Result<()> {
+pub(super) fn connect(
+    endpoint: &Path,
+    secret: &[u8; 16],
+    state: &State,
+) -> io::Result<LocalStream> {
     let mut stream = LocalStream::connect(endpoint)?;
     state.install(&stream)?;
     let end = Instant::now() + BUDGET;
-    local::send(
-        &mut stream,
-        &Message::Hello {
+    let hello = if state.keyboard_only {
+        Message::KeyboardHello {
+            version: KEYBOARD_VERSION,
+            owner: *secret,
+        }
+    } else {
+        Message::Hello {
             version: VERSION,
             owner: *secret,
-        },
-        1024,
-        end,
-    )?;
-    if !matches!(
+        }
+    };
+    local::send(&mut stream, &hello, 1024, end)?;
+    match (
+        state.keyboard_only,
         local::receive::<Message>(&mut stream, 1024, end)?,
-        Message::Ready { version: VERSION }
     ) {
-        return Err(invalid());
+        (
+            true,
+            Message::KeyboardReady {
+                version: KEYBOARD_VERSION,
+            },
+        )
+        | (false, Message::Ready { version: VERSION }) => Ok(stream),
+        _ => Err(invalid()),
     }
+}
+
+fn connected(mut stream: LocalStream, state: &State) -> io::Result<()> {
     let mut expected = 1u64;
     let mut previous_tree: Option<Arc<AccessibilityTree>> = None;
     while !state.stopped.load(Ordering::Acquire) {
@@ -428,6 +472,9 @@ fn connected(endpoint: &Path, secret: &[u8; 16], state: &State) -> io::Result<()
         else {
             return Err(invalid());
         };
+        if state.keyboard_only && (edit.is_some() || request_tree || tree_action.is_some()) {
+            return Err(invalid());
+        }
         if id != expected || generation == 0 || binding.is_some_and(|tag| tag.contains(&0)) {
             return Err(invalid());
         }
