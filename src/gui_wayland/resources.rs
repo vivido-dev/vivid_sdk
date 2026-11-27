@@ -5,7 +5,7 @@ use super::*;
 use smithay::wayland::shm::ShmHandler as _;
 use std::{fs::File, io::Read, os::fd::AsRawFd, os::unix::net::UnixStream};
 
-/// Sampled live resources for one hosted application display.
+/// Resource usage and capacity refusals for one hosted application display.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResourceUsage {
     /// Connections currently owned by this display.
@@ -22,6 +22,16 @@ pub struct ResourceUsage {
     pub decoded_surface_bytes: usize,
     /// Bytes retained in pending and committed surrounding text.
     pub surrounding_text_bytes: usize,
+    /// Active native clipboard and primary selection jobs.
+    pub selection_jobs: usize,
+    /// Issued source writers awaiting transfer completion and peer hangup or disconnect.
+    pub selection_source_endpoints: usize,
+    /// Unique server-side I/O descriptors held by native selection transfers and endpoint records.
+    pub selection_io_descriptors: usize,
+    /// Payload bytes buffered by copy/paste jobs, excluding platform queues and PNG decoding.
+    pub selection_buffered_bytes: usize,
+    /// Cumulative native selection requests declined at a job or issued-endpoint limit.
+    pub selection_refusals: u64,
     /// Bytes Linux reports queued for receipt on these server-side sockets.
     pub kernel_receive_bytes: u64,
     /// Incoming SCM_RIGHTS descriptors queued on these sockets, when procfs reports all of them.
@@ -54,6 +64,9 @@ impl WaylandHost {
             kernel_receive_descriptors: Some(0),
             ..ResourceUsage::default()
         };
+        if let Some(clipboard) = &self.state.clipboard {
+            clipboard.account(&mut usage);
+        }
         for connection in &self.clients {
             let _ = backend
                 .with_all_objects_for(connection.client.id(), |_| usage.protocol_objects += 1);

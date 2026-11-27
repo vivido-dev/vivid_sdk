@@ -49,6 +49,8 @@ pub(super) struct ClipboardFixture {
 }
 #[path = "gui_wayland_bitmap.rs"]
 mod bitmap;
+#[path = "gui_wayland_selection_endpoints.rs"]
+mod endpoints;
 struct Platform {
     text: [String; 2],
     reads: usize,
@@ -683,6 +685,32 @@ impl Fixture {
             code
         };
         match code {
+            105 if self.clipboard.device.is_some() => {
+                let root = self.root.as_ref().unwrap().id().protocol_id();
+                let device = self.clipboard.device.as_ref().unwrap().id().protocol_id();
+                self.root_color = Some([
+                    105,
+                    u8::try_from(root).unwrap(),
+                    u8::try_from(device).unwrap(),
+                    255,
+                ]);
+                self.draw(qh);
+            }
+            104 if std::env::var_os("VIVID_TEST_SELECTION_GATE").is_some() => {
+                self.queue_test_selections(serial, connection, qh)
+            }
+            107 if std::env::var_os("VIVID_TEST_SELECTION_GATE").is_some() => {
+                self.receive_test_pastes(connection, qh);
+            }
+            108 if std::env::var_os("VIVID_TEST_SELECTION_GATE").is_some() => {
+                let mut revoked = File::from(self.clipboard.held.remove(0));
+                assert_eq!(
+                    revoked.write(b"late").unwrap_err().kind(),
+                    std::io::ErrorKind::BrokenPipe
+                );
+                self.root_color = Some([108, self.clipboard.held.len() as u8, 0, 255]);
+                self.draw(qh);
+            }
             103 => {
                 self.clipboard.late_bind = true;
                 self.clipboard_setup(qh);
@@ -952,11 +980,13 @@ impl Dispatch<wl_data_source::WlDataSource, u32> for Fixture {
         event: wl_data_source::Event,
         code: &u32,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             wl_data_source::Event::Send { fd, .. } => {
-                if (231..=232).contains(code) || *code == 235 {
+                if *code == 104 {
+                    state.hold_test_writer(fd, qh);
+                } else if (231..=232).contains(code) || *code == 235 {
                     let mut writer = File::from(fd);
                     let _ = match *code {
                         231 => writer.write_all(bitmap::PNG),
@@ -987,16 +1017,20 @@ impl Dispatch<wl_data_source::WlDataSource, u32> for Fixture {
 }
 impl Dispatch<primary_source::ZwpPrimarySelectionSourceV1, u32> for Fixture {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         source: &primary_source::ZwpPrimarySelectionSourceV1,
         event: primary_source::Event,
-        _: &u32,
+        code: &u32,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             primary_source::Event::Send { fd, .. } => {
-                let _ = File::from(fd).write_all(NATIVE_TEXT.as_bytes());
+                if *code == 104 {
+                    state.hold_test_writer(fd, qh);
+                } else {
+                    let _ = File::from(fd).write_all(NATIVE_TEXT.as_bytes());
+                }
             }
             primary_source::Event::Cancelled => source.destroy(),
             _ => (),

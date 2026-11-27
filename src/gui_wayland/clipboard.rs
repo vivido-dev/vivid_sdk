@@ -7,7 +7,6 @@ use smithay::{
     input::Seat,
     reexports::wayland_server::{
         Client, DisplayHandle,
-        backend::ClientId,
         protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface},
     },
     utils::Serial,
@@ -102,7 +101,7 @@ pub(super) struct Stamp {
     kind: platform::Target,
 }
 struct Focus {
-    owner: ClientId,
+    owner: Client,
     target: Target,
     _scope: platform::Scope,
     client: platform::Client,
@@ -113,9 +112,40 @@ struct Buffer {
     scope: Option<(platform::Scope, platform::Client)>,
     publish: bool,
 }
+/// Revocation stops native writes immediately, including while a record of
+/// the issued endpoint still accounts for an undelivered or held writer.
+struct CopyReader(Arc<UnixStream>);
+impl Drop for CopyReader {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Read);
+    }
+}
+struct IssuedWriter {
+    owner: Client,
+    reader: Arc<UnixStream>,
+}
+impl IssuedWriter {
+    fn pending(&self) -> bool {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        // The active job and this record share a single file description.
+        if Arc::strong_count(&self.reader) > 1 {
+            return true;
+        }
+        if self
+            .owner
+            .get_data::<state::ClientState>()
+            .is_some_and(|client| client.closed.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return false;
+        }
+        let mut fds = [PollFd::new(self.reader.as_ref(), PollFlags::empty())];
+        !matches!(poll(&mut fds, Some(&Timespec::default())), Ok(1)
+            if fds[0].revents().contains(PollFlags::HUP))
+    }
+}
 enum Transfer {
     Copy {
-        reader: UnixStream,
+        reader: CopyReader,
         bytes: Vec<u8>,
         format: CopyFormat,
     },
@@ -142,6 +172,10 @@ pub(super) struct Clipboard {
     buffers: [Buffer; 2],
     serials: Vec<(Serial, Instant)>,
     jobs: Vec<Job>,
+    // Cancellation invalidates jobs immediately. Endpoint records additionally
+    // cover the period before the native owner receives or closes its writer.
+    issued: Vec<IssuedWriter>,
+    refused: u64,
     files_available: bool,
     image_available: bool,
 }
@@ -161,8 +195,26 @@ impl Clipboard {
             buffers: Default::default(),
             serials: Vec::new(),
             jobs: Vec::new(),
+            issued: Vec::new(),
+            refused: 0,
             files_available,
             image_available,
+        }
+    }
+    pub(super) fn account(&self, usage: &mut ResourceUsage) {
+        usage.selection_jobs = self.jobs.len();
+        usage.selection_source_endpoints = self.issued.len();
+        usage.selection_io_descriptors = self.issued.len();
+        usage.selection_refusals = self.refused;
+        for job in &self.jobs {
+            match &job.transfer {
+                Transfer::Copy { bytes, .. } => usage.selection_buffered_bytes += bytes.len(),
+                Transfer::Paste { bytes, .. } => {
+                    usage.selection_io_descriptors += 1;
+                    usage.selection_buffered_bytes += bytes.as_ref().map_or(0, Vec::len);
+                }
+                Transfer::Decode(_) => (),
+            }
         }
     }
     pub(super) fn focus(
@@ -174,7 +226,7 @@ impl Clipboard {
         if self
             .focus
             .as_ref()
-            .map(|focus| (focus.owner.clone(), focus.target))
+            .map(|focus| (focus.owner.id(), focus.target))
             == client
                 .as_ref()
                 .zip(target)
@@ -196,7 +248,7 @@ impl Clipboard {
             && let Ok((scope, scoped)) = self.base.scoped()
         {
             self.focus = Some(Focus {
-                owner: client.id(),
+                owner: client.clone(),
                 target,
                 _scope: scope,
                 client: scoped,
@@ -240,7 +292,7 @@ impl Clipboard {
     ) -> bool {
         self.focus
             .as_ref()
-            .is_some_and(|focus| focus.owner == client.id() && Some(focus.target) == current)
+            .is_some_and(|focus| focus.owner.id() == client.id() && Some(focus.target) == current)
             && self
                 .serials
                 .iter()
@@ -310,20 +362,28 @@ impl Clipboard {
             self.buffers[index(kind)].publish = true;
             return;
         };
-        if self.jobs.len() >= MAX_TRANSFERS {
+        self.issued.retain(IssuedWriter::pending);
+        if self.jobs.len() >= MAX_TRANSFERS || self.issued.len() >= MAX_TRANSFERS {
+            self.refused = self.refused.saturating_add(1);
             self.buffers[index(kind)].publish = true;
             return;
         }
         if let Ok((reader, writer)) = UnixStream::pair()
             && reader.set_nonblocking(true).is_ok()
-            && source.request_data(mime.to_string(), writer.into())
             && let Some(stamp) = self.stamp(kind)
+            && let Some(focus) = &self.focus
+            && source.request_data(mime.to_string(), writer.into())
         {
+            let reader = Arc::new(reader);
+            self.issued.push(IssuedWriter {
+                owner: focus.owner.clone(),
+                reader: reader.clone(),
+            });
             self.jobs.push(Job {
                 stamp,
                 deadline: Instant::now() + TRANSFER_TIMEOUT,
                 transfer: Transfer::Copy {
-                    reader,
+                    reader: CopyReader(reader),
                     bytes: Vec::new(),
                     format,
                 },
@@ -342,8 +402,11 @@ impl Clipboard {
         if !self.current(stamp)
             || stamp.kind != target(kind)
             || (!files && !png && !MIME_TYPES.contains(&mime))
-            || self.jobs.len() >= MAX_TRANSFERS
         {
+            return;
+        }
+        if self.jobs.len() >= MAX_TRANSFERS {
+            self.refused = self.refused.saturating_add(1);
             return;
         }
         let Ok(writer) = nonblocking_writer(fd) else {
@@ -400,7 +463,7 @@ impl Clipboard {
                     format,
                 } => {
                     let mut chunk = [0; IO_BUDGET];
-                    match reader.read(&mut chunk) {
+                    match reader.0.as_ref().read(&mut chunk) {
                         Ok(0) if *format == CopyFormat::Png => {
                             if let Ok(decoded) = decode_png(std::mem::take(bytes)) {
                                 job.transfer = Transfer::Decode(decoded);
@@ -492,6 +555,7 @@ impl Clipboard {
                 self.buffers[index(job.stamp.kind)].publish = true;
             }
         }
+        self.issued.retain(IssuedWriter::pending);
         self.publish(seat);
     }
     fn publish(&mut self, seat: &Seat<state::State>) {
