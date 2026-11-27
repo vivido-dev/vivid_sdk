@@ -387,6 +387,7 @@ pub(crate) struct WaylandClientState {
     output_globals: HashMap<u32, ObjectId>,
     keyboard_layout: LinuxKeyboardLayout,
     keymap_state: Option<xkb::State>,
+    pending_modifiers: Option<ModifierMask>,
     compose_state: Option<xkb::compose::State>,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
@@ -543,6 +544,13 @@ pub struct ClickState {
     current_count: usize,
 }
 
+struct ModifierMask {
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+    group: u32,
+}
+
 pub(crate) struct KeyRepeat {
     characters_per_second: u32,
     delay: Duration,
@@ -560,6 +568,14 @@ pub(crate) enum PendingActivation {
 }
 
 impl WaylandClientState {
+    fn clear_keymap(&mut self) {
+        self.keymap_state = None;
+        self.compose_state = None;
+        self.repeat.current_keycode = None;
+        self.modifiers = Modifiers::default();
+        self.capslock = Capslock::default();
+    }
+
     fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
         let Some(startup_activation_token) = self.startup_activation_token.take() else {
             return;
@@ -762,6 +778,34 @@ impl WaylandClientStatePtr {
             return;
         };
         update_ime_cursor_rectangle(&text_input, &mut state.last_ime_cursor_rectangle, bounds);
+    }
+
+    fn update_keyboard_modifiers(&self, mask: ModifierMask) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let Some(keymap) = state.keymap_state.as_mut() else {
+            // Sway can focus a surface and send the seat's mask before installing an XKB map.
+            state.pending_modifiers = Some(mask);
+            return;
+        };
+        let old_layout = keymap.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);
+        keymap.update_mask(mask.depressed, mask.latched, mask.locked, 0, 0, mask.group);
+        let changed = keymap.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE) != old_layout;
+        let modifiers = modifiers_from_xkb(keymap);
+        let capslock = capslock_from_xkb(keymap);
+        state.modifiers = modifiers;
+        state.capslock = capslock;
+        let window = state.keyboard_focused_window.clone();
+        drop(state);
+        if let Some(window) = window {
+            window.handle_input(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                modifiers,
+                capslock,
+            }));
+        }
+        if changed {
+            self.handle_keyboard_layout_change();
+        }
     }
 
     pub fn handle_keyboard_layout_change(&self) {
@@ -1095,6 +1139,7 @@ impl WaylandConnection {
             common,
             keyboard_layout: LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME),
             keymap_state: None,
+            pending_modifiers: None,
             compose_state: None,
             drag: DragState {
                 data_offer: None,
@@ -2085,6 +2130,8 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     wl_keyboard.release();
                 }
 
+                state.pending_modifiers = None;
+                state.clear_keymap();
                 state.wl_keyboard = Some(keyboard);
             }
             if capabilities.contains(wl_seat::Capability::Pointer) {
@@ -2119,7 +2166,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _: &(),
         _: &Connection,
@@ -2127,44 +2174,42 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
+        if state.wl_keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.repeat.characters_per_second = u32::try_from(rate).unwrap_or(0);
                 state.repeat.delay = Duration::from_millis(u64::try_from(delay).unwrap_or(0));
             }
             wl_keyboard::Event::Keymap {
-                format: WEnum::Value(format),
-                fd,
-                size,
-                ..
+                format, fd, size, ..
             } => {
-                if format != wl_keyboard::KeymapFormat::XkbV1 {
-                    log::error!("Received keymap format {:?}, expected XkbV1", format);
-                    return;
-                }
-                let xkb_context = match new_xkb_context() {
-                    Ok(context) => context,
-                    Err(error) => {
-                        log::error!("Failed to process Wayland keymap: {error:#}");
-                        return;
+                state.clear_keymap();
+                if size > 0
+                    && format == WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)
+                    && let Some(context) = new_xkb_context().log_err()
+                {
+                    // SAFETY: wl_keyboard transfers the owned keymap fd and its mapped byte length.
+                    let keymap = unsafe {
+                        xkb::Keymap::new_from_fd(
+                            &context,
+                            fd,
+                            size as usize,
+                            XKB_KEYMAP_FORMAT_TEXT_V1,
+                            KEYMAP_COMPILE_NO_FLAGS,
+                        )
+                    };
+                    if let Some(keymap) = keymap.log_err().flatten() {
+                        state.keymap_state = Some(xkb::State::new(&keymap));
+                        state.compose_state = get_xkb_compose_state(&context);
                     }
-                };
-                let keymap = unsafe {
-                    xkb::Keymap::new_from_fd(
-                        &xkb_context,
-                        fd,
-                        size as usize,
-                        XKB_KEYMAP_FORMAT_TEXT_V1,
-                        KEYMAP_COMPILE_NO_FLAGS,
-                    )
-                    .log_err()
-                    .flatten()
-                    .expect("Failed to create keymap")
-                };
-                state.keymap_state = Some(xkb::State::new(&keymap));
-                state.compose_state = get_xkb_compose_state(&xkb_context);
+                }
+                let pending = state.pending_modifiers.take();
                 drop(state);
-
+                if let Some(mask) = pending {
+                    this.update_keyboard_modifiers(mask);
+                }
                 this.handle_keyboard_layout_change();
             }
             wl_keyboard::Event::Enter { surface, .. } => {
@@ -2201,29 +2246,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 group,
                 ..
             } => {
-                let focused_window = state.keyboard_focused_window.clone();
-
-                let keymap_state = state.keymap_state.as_mut().unwrap();
-                let old_layout =
-                    keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
-                keymap_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                state.modifiers = modifiers_from_xkb(keymap_state);
-                let keymap_state = state.keymap_state.as_mut().unwrap();
-                state.capslock = capslock_from_xkb(keymap_state);
-
-                let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: state.modifiers,
-                    capslock: state.capslock,
-                });
                 drop(state);
-
-                if let Some(focused_window) = focused_window {
-                    focused_window.handle_input(input);
-                }
-
-                if group != old_layout {
-                    this.handle_keyboard_layout_change();
-                }
+                this.update_keyboard_modifiers(ModifierMask {
+                    depressed: mods_depressed,
+                    latched: mods_latched,
+                    locked: mods_locked,
+                    group,
+                });
             }
             wl_keyboard::Event::Key {
                 serial,
@@ -2231,6 +2260,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state: WEnum::Value(key_state),
                 ..
             } => {
+                if state.keymap_state.is_none() {
+                    return;
+                }
                 if key_state == wl_keyboard::KeyState::Pressed {
                     let focused_surface = state
                         .keyboard_focused_window
