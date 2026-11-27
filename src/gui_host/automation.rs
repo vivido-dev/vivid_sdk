@@ -291,7 +291,7 @@ impl<T> fmt::Debug for Responder<T> {
     }
 }
 impl<T> Responder<T> {
-    #[cfg(feature = "gui-remote")]
+    #[cfg(feature = "gui-process")]
     pub(crate) fn admission_deadline(&self) -> Result<Instant, Error> {
         self.state.valid().map(|()| self.state.deadline)
     }

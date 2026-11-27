@@ -19,6 +19,9 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[cfg(feature = "gui-process")]
+#[path = "support/gui_wayland_model.rs"]
+mod model;
 #[path = "support/gui_wayland_weston_drag.rs"]
 mod weston_drag;
 #[path = "support/gui_wayland_windows.rs"]
@@ -65,6 +68,30 @@ fn present(host: &mut WaylandHost, frame: &Frame) {
 }
 fn color(frame: &Frame) -> [u8; 4] {
     frame.rgba[..4].try_into().unwrap()
+}
+
+#[test]
+fn deferred_startup_dispatch_preserves_frame_callbacks_and_first_presentation() {
+    let mut host = WaylandHost::new(64, 48).unwrap();
+    host.set_active(true);
+    let _owner = client(&host);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !host.is_mapped() {
+        host.dispatch_without_frame().unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "native model startup did not map"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(host.input_target().is_none());
+    for _ in 0..3 {
+        host.dispatch_without_frame().unwrap();
+    }
+    let first = next(&mut host);
+    assert_eq!(color(&first), [10, 20, 30, 255]);
+    present(&mut host, &first);
+    assert_eq!(color(&next(&mut host)), [11, 20, 30, 255]);
 }
 
 #[test]
@@ -456,17 +483,7 @@ fn wayland_child_fixture() {
     let mut queue = connection.new_event_queue();
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
-    let mut state = Fixture {
-        windows: Default::default(),
-        surface: None,
-        shm: None,
-        shell: None,
-        xdg: None,
-        size: [64, 48],
-        color: [10, 20, 30, 255],
-        configured_once: false,
-        pointer: (-1., -1.),
-    };
+    let mut state = Fixture::new();
     loop {
         if queue.blocking_dispatch(&mut state).is_err() {
             break;
@@ -486,6 +503,20 @@ struct Fixture {
     pointer: (f64, f64),
 }
 impl Fixture {
+    fn new() -> Self {
+        Self {
+            windows: Default::default(),
+            surface: None,
+            shm: None,
+            shell: None,
+            xdg: None,
+            size: [64, 48],
+            color: [10, 20, 30, 255],
+            configured_once: false,
+            pointer: (-1., -1.),
+        }
+    }
+
     fn setup(&mut self, qh: &QueueHandle<Self>) {
         if self.xdg.is_none()
             && let (Some(surface), Some(shell)) = (&self.surface, &self.shell)

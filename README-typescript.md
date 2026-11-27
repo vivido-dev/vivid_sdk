@@ -4,7 +4,7 @@ See [pane overlays](docs/OVERLAYS.md) for interactive windows, submission receip
 
 See the [progressive examples](examples/README.md) for six runnable tutorials in each language, from displaying an image to a producer/presenter round trip.
 
-`@vivido/vivid-sdk` is the TypeScript SDK for Vivid Protocol 1.5, for both roles. On macOS arm64, a clean install of the local 2.0.0 wrapper and matching addon tarballs passed a producer/presenter pixel round trip with Node 20, 22 and 24, Bun 1.3.14 and Deno 2.9.6. Other native targets require their own packed-install qualification.
+`@vivido/vivid-sdk` is the TypeScript SDK for Vivid Protocol 1.5, for both roles. The local 2.0.0 wrapper and matching addon tarballs passed a producer/presenter pixel round trip on macOS arm64 and Linux arm64 with glibc or musl. All three targets used clean installs under Node 20, 22 and 24 and Bun 1.3.14. Deno passed at 2.9.6 on macOS and Debian and at 2.3.1 on Alpine. Linux x64, macOS x64 and Windows builds still need their own packed-install checks.
 
 The package produces media. Its `presenter` export accepts it. One
 artifact carries both, so a program can be either end of a session — or, as the tests do, both at

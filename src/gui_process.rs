@@ -4,8 +4,10 @@
 //! share bounded native I/O and a monotonic transaction sequence.
 
 // Rust guideline compliant 2026-10-07
+pub(crate) mod local;
+#[cfg(feature = "gui-remote")]
+use crate::gui::{self, Entity, Render};
 use crate::{
-    gui::{self, Entity, Render},
     gui_host::{
         AppState, StateResponder,
         automation::{self, Data, Error, Method, Request, Responder},
@@ -131,10 +133,10 @@ fn invalid() -> io::Error {
         "invalid application state channel",
     )
 }
-use super::local::remaining;
+use local::remaining;
 use vivid_protocol::auth::verify_tag;
 fn write_message(stream: &mut LocalStream, message: Message, end: Instant) -> io::Result<()> {
-    super::local::send(
+    local::send(
         stream,
         &Envelope {
             version: 1,
@@ -145,14 +147,14 @@ fn write_message(stream: &mut LocalStream, message: Message, end: Instant) -> io
     )
 }
 fn read_message(stream: &mut LocalStream, end: Instant) -> io::Result<Message> {
-    let envelope: Envelope = super::local::receive(stream, MAX_FRAME, end)?;
+    let envelope: Envelope = local::receive(stream, MAX_FRAME, end)?;
     if envelope.version != 1 {
         return Err(invalid());
     }
     Ok(envelope.message)
 }
 fn read_idle(stream: &mut LocalStream) -> io::Result<Option<Message>> {
-    let envelope: Option<Envelope> = super::local::receive_idle(stream, MAX_FRAME, BUDGET)?;
+    let envelope: Option<Envelope> = local::receive_idle(stream, MAX_FRAME, BUDGET)?;
     envelope
         .map(|envelope| {
             if envelope.version != 1 {
@@ -243,7 +245,7 @@ impl Host {
     /// # Errors
     /// Returns an error for invalid/private-directory policy, entropy, bind or worker failure.
     pub fn bind(endpoint: &Path, initial: Option<AppState>) -> io::Result<(Self, Service)> {
-        super::local::validate_endpoint(endpoint)?;
+        local::validate_endpoint(endpoint)?;
         let mut owner = [0; 16];
         getrandom::fill(&mut owner).map_err(io::Error::other)?;
         let listener = LocalListener::bind(endpoint)?;
@@ -514,14 +516,14 @@ fn host_call(
     Ok(())
 }
 
-pub(super) struct Connection {
+pub(crate) struct Connection {
     owner: [u8; 16],
     stream: LocalStream,
     pub initial: Option<AppState>,
     methods_enabled: bool,
 }
 impl Connection {
-    pub(super) fn from_env() -> io::Result<Option<Self>> {
+    pub(crate) fn from_env() -> io::Result<Option<Self>> {
         let endpoint = std::env::var_os(ENDPOINT_ENV);
         let owner = std::env::var_os(OWNER_ENV);
         let (endpoint, owner) = match (endpoint, owner) {
@@ -555,7 +557,8 @@ impl Connection {
             _ => Err(invalid()),
         }
     }
-    pub(super) fn attach<V: Render + 'static>(
+    #[cfg(feature = "gui-remote")]
+    pub(crate) fn attach<V: Render + 'static>(
         self,
         view: Entity<V>,
         capture: impl Fn(&V, &gui::App) -> io::Result<Option<AppState>> + 'static,

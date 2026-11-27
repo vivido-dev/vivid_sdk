@@ -97,7 +97,20 @@ The built-in raster SDK counter supports this by default. Set
 `persistent = true` on direct or gateway launches. State belongs to the original
 producer process. The sample persists its count, received-byte total, committed
 text and selection. Restoring creates fresh editor and session identities.
-Wayland clients still require a state contract. The compositor validates generic
+Native Wayland clients use `vivid_sdk::gui_process::Producer::with_methods`.
+The `gui-process` feature exposes the model service independently of offscreen
+rendering. Wayland apps add it alongside their chosen client toolkit. The earlier `gui_remote::state`
+path remains available to remote GUI clients.
+
+Both `wayland-app` options default to false. Set `automation = true` for
+registered model operations, and `persistent = true` for explicit checkpoints.
+A participating client validates its versioned initial model in the restore
+callback and services `poll_with_methods` on its model loop, including while
+hidden. The supervisor creates a fresh channel inside that instance's private
+runtime directory. Readiness, first pixels and input require a successful initial
+handshake and a mapped window. Restarting from a checkpoint launches a new
+client with its saved model; surface IDs, input authority and process IDs are
+never serialized by the adapter. The compositor validates generic
 envelopes locally; the producer validates its schema before declaring readiness.
 Ordinary terminals still start fresh rather than persisting PTYs or presenter
 sessions.

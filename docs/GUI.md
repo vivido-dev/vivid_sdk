@@ -945,6 +945,13 @@ and pointer presses can focus another visible window. When the primary role is
 destroyed, a surviving window becomes the primary. Helper connections cannot
 claim additional windows on the application connection.
 
+A Wayland application may expose app-defined model queries, commands or
+checkpoints alongside the display. Use `gui_process::Producer::with_methods`
+at startup. Validate the saved model in its restore callback and service
+`poll_with_methods` from the owner thread while hidden or visible. The
+host's `automation` and `persistent` options default to false. Session
+files contain only explicit application data. [Process state contract](GUI-STATE.md)
+
 A `gui_host::clipboard::Host::with_bitmap` provider can offer `image/png` on
 the ordinary clipboard. File-list support is independent. Providers publish
 bitmap availability from native metadata using `set_image_available`. Withdrawn

@@ -8,10 +8,10 @@ pub mod clipboard;
 pub mod ime;
 mod input;
 mod keyboard;
-mod local;
+pub(crate) use crate::gui_process::local;
 mod reconnect;
 mod recovery;
-pub mod state;
+pub use crate::gui_process as state;
 #[cfg(test)]
 mod tests;
 mod transport;

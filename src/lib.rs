@@ -52,6 +52,8 @@ pub use gpui as gui;
 pub use gpui_platform as gui_platform;
 #[cfg(feature = "gui")]
 pub mod gui_host;
+#[cfg(feature = "gui-process")]
+pub mod gui_process;
 #[cfg(feature = "gui-remote")]
 pub mod gui_remote;
 #[cfg(all(feature = "gui-wayland", target_os = "linux"))]

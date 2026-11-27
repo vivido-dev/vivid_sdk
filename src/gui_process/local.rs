@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 const POLL: Duration = Duration::from_millis(25);
-pub(super) fn validate_endpoint(endpoint: &std::path::Path) -> io::Result<()> {
+pub(crate) fn validate_endpoint(endpoint: &std::path::Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -37,7 +37,7 @@ fn invalid() -> io::Error {
         "invalid local GUI service frame",
     )
 }
-pub(super) fn remaining(end: Instant) -> io::Result<Duration> {
+pub(crate) fn remaining(end: Instant) -> io::Result<Duration> {
     let time = end.saturating_duration_since(Instant::now());
     if time.is_zero() {
         Err(io::ErrorKind::TimedOut.into())
@@ -45,7 +45,7 @@ pub(super) fn remaining(end: Instant) -> io::Result<Duration> {
         Ok(time)
     }
 }
-pub(super) fn read_exact(
+pub(crate) fn read_exact(
     stream: &mut LocalStream,
     mut bytes: &mut [u8],
     end: Instant,
@@ -71,7 +71,7 @@ pub(super) fn read_exact(
     }
     Ok(())
 }
-pub(super) fn send<T: Serialize>(
+pub(crate) fn send<T: Serialize>(
     stream: &mut LocalStream,
     value: &T,
     max: usize,
@@ -88,7 +88,7 @@ pub(super) fn send<T: Serialize>(
     write_all(stream, &header, end)?;
     write_all(stream, &body, end)
 }
-pub(super) fn write_all(
+pub(crate) fn write_all(
     stream: &mut LocalStream,
     mut bytes: &[u8],
     end: Instant,
@@ -114,7 +114,7 @@ pub(super) fn write_all(
     }
     Ok(())
 }
-pub(super) fn receive<T: DeserializeOwned>(
+pub(crate) fn receive<T: DeserializeOwned>(
     stream: &mut LocalStream,
     max: usize,
     end: Instant,
@@ -141,7 +141,7 @@ fn read_body<T: DeserializeOwned>(
     read_exact(stream, &mut body, end)?;
     serde_json::from_slice(&body).map_err(|_| invalid())
 }
-pub(super) fn receive_idle<T: DeserializeOwned>(
+pub(crate) fn receive_idle<T: DeserializeOwned>(
     stream: &mut LocalStream,
     max: usize,
     budget: Duration,

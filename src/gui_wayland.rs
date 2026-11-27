@@ -315,6 +315,21 @@ impl WaylandHost {
     /// Returns an error for display I/O, rendering failure, exhausted identities,
     /// root dispatch timeout, or permanent cancellation (`Interrupted`).
     pub fn dispatch(&mut self) -> io::Result<Option<Frame>> {
+        self.dispatch_frame(true)
+    }
+
+    /// Dispatches native protocol events while deferring presentation.
+    ///
+    /// Use during optional model startup. The latest window tree remains
+    /// available for a subsequent `dispatch`, including its frame callbacks.
+    ///
+    /// # Errors
+    /// Reports the same native display and cancellation failures as `dispatch`.
+    pub fn dispatch_without_frame(&mut self) -> io::Result<()> {
+        self.dispatch_frame(false).map(|_| ())
+    }
+
+    fn dispatch_frame(&mut self, deliver: bool) -> io::Result<Option<Frame>> {
         if self.cancelled() {
             self.revoke();
             self.presented = None;
@@ -456,7 +471,7 @@ impl WaylandHost {
         {
             self.pending = None;
         }
-        if self.pending.is_some() {
+        if !deliver || self.pending.is_some() {
             return Ok(None);
         }
         let Some(mut frame) = self.state.frame.take() else {

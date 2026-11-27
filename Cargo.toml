@@ -88,8 +88,10 @@ gui = [
 gui-runtime-shaders = ["gui", "gpui_platform/runtime_shaders"]
 # Production frame readback without enabling deterministic test runtimes.
 gui-offscreen = ["gui", "gpui/offscreen", "gpui_platform/offscreen"]
+# Optional app-defined methods and checkpoints on an independent process channel.
+gui-process = ["gui", "local-control"]
 # Production GUI application rendered into an authenticated desktop surface.
-gui-remote = ["gui-offscreen", "local-control", "dep:url", "dep:futures-channel"]
+gui-remote = ["gui-offscreen", "gui-process", "dep:url", "dep:futures-channel"]
 # Optional Linux nested Wayland server; independent of Vivid wire authority.
 gui-wayland = [
   "gui",

@@ -1,5 +1,6 @@
 // Copy into a fresh consumer directory before running, so resolution starts at the install.
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { PaneSession, presenter } from "@vivido/vivid-sdk";
 const host = await presenter.Presenter.start({ endpoint: "tcp:127.0.0.1:0" });
 try {
