@@ -1932,6 +1932,14 @@ impl App {
         self.platform.supports_uri_list_clipboard()
     }
 
+    /// Reports a native bitmap offer without reading clipboard data.
+    pub fn clipboard_has_image(&self) -> bool {
+        if let Some(provider) = &self.hosted_clipboard {
+            return provider.has_image_offer();
+        }
+        self.platform.clipboard_has_image()
+    }
+
     /// Reports an explicit file-list offer without reading external clipboard data.
     pub fn clipboard_has_file_list(&self) -> bool {
         if let Some(provider) = &self.hosted_clipboard {

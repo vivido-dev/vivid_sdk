@@ -68,7 +68,7 @@ where
                 serial,
             } => {
                 let serial = Serial::from(serial);
-                if !handler.allow_drag(client, &seat, serial) {
+                if !handler.allow_drag_origin(client, &seat, serial, &origin) {
                     if let Some(source) = source {
                         source.cancelled();
                     }

@@ -5,7 +5,11 @@ use super::*;
 use crate::gui_host::clipboard as platform;
 use smithay::{
     input::Seat,
-    reexports::wayland_server::{Client, DisplayHandle, backend::ClientId},
+    reexports::wayland_server::{
+        Client, DisplayHandle,
+        backend::ClientId,
+        protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface},
+    },
     utils::Serial,
     wayland::selection::{
         SelectionSource, SelectionTarget,
@@ -32,17 +36,60 @@ pub(super) const MIME_TYPES: [&str; 4] = [
     "text/plain",
 ];
 const FILE_MIME: &str = "text/uri-list";
+const PNG_MIME: &str = "image/png";
+const MAX_PNG_BYTES: usize = 1024 * 1024;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyFormat {
+    Text,
+    Files,
+    Png,
+}
+impl CopyFormat {
+    fn limit(self) -> usize {
+        if self == Self::Png {
+            MAX_PNG_BYTES
+        } else {
+            platform::MAX_TEXT_BYTES
+        }
+    }
+}
+type Decoded = std::sync::mpsc::Receiver<Option<gpui::ClipboardPng>>;
+fn decode_png(bytes: Vec<u8>) -> io::Result<Decoded> {
+    static DECODERS: std::sync::LazyLock<crate::gui_host::ResourceBudget> =
+        std::sync::LazyLock::new(|| crate::gui_host::ResourceBudget::new(2));
+    let permit = DECODERS.try_acquire()?;
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("wayland-clipboard-png".into())
+        .spawn(move || {
+            let _permit = permit;
+            let image = gpui::ClipboardPng::from_encoded(gpui::ImageFormat::Png, &bytes)
+                .ok()
+                .filter(|image| image.as_bytes().len() <= MAX_PNG_BYTES);
+            let _ = send.send(image);
+        })?;
+    Ok(receive)
+}
 enum Pending {
     Text(platform::PendingRead),
     Files(platform::PendingFileRead),
+    Png(platform::PendingRead<Option<gpui::ClipboardPasteMedia>>),
 }
 impl Pending {
-    fn poll(&mut self) -> Option<io::Result<String>> {
+    fn poll(&mut self) -> Option<io::Result<Vec<u8>>> {
         match self {
-            Self::Text(read) => read.poll(),
+            Self::Text(read) => read.poll().map(|r| r.map(String::into_bytes)),
             Self::Files(read) => read
                 .poll()
-                .map(|result| result.map(platform::FileList::into_uri_list)),
+                .map(|result| result.map(|files| files.into_uri_list().into_bytes())),
+            Self::Png(read) => read.poll().map(|r| match r? {
+                Some(gpui::ClipboardPasteMedia::Image(image))
+                    if image.as_bytes().len() <= MAX_PNG_BYTES =>
+                {
+                    Ok(image.into_bytes())
+                }
+                _ => Err(invalid("bounded clipboard image unavailable")),
+            }),
         }
     }
 }
@@ -70,12 +117,13 @@ enum Transfer {
     Copy {
         reader: UnixStream,
         bytes: Vec<u8>,
-        files: bool,
+        format: CopyFormat,
     },
+    Decode(Decoded),
     Paste {
         writer: File,
         pending: Option<Pending>,
-        bytes: Option<String>,
+        bytes: Option<Vec<u8>>,
         offset: usize,
     },
 }
@@ -95,10 +143,12 @@ pub(super) struct Clipboard {
     serials: Vec<(Serial, Instant)>,
     jobs: Vec<Job>,
     files_available: bool,
+    image_available: bool,
 }
 impl Clipboard {
     pub(super) fn new(display: &DisplayHandle, client: platform::Client) -> Self {
         let files_available = client.file_list_available();
+        let image_available = client.image_available();
         Self {
             device: DataDeviceState::new::<state::State>(display),
             primary: client
@@ -112,6 +162,7 @@ impl Clipboard {
             serials: Vec::new(),
             jobs: Vec::new(),
             files_available,
+            image_available,
         }
     }
     pub(super) fn focus(
@@ -243,14 +294,19 @@ impl Clipboard {
         let files = kind == platform::Target::Clipboard
             && self.base.has_file_lists()
             && types.iter().any(|mime| mime == FILE_MIME);
-        let Some(mime) = (if files {
-            Some(FILE_MIME)
+        let (format, mime) = if files {
+            (CopyFormat::Files, FILE_MIME)
+        } else if kind == platform::Target::Clipboard
+            && self.base.has_media()
+            && types.iter().any(|mime| mime == PNG_MIME)
+        {
+            (CopyFormat::Png, PNG_MIME)
+        } else if let Some(mime) = MIME_TYPES
+            .iter()
+            .find(|mime| types.iter().any(|offered| offered == **mime))
+        {
+            (CopyFormat::Text, *mime)
         } else {
-            MIME_TYPES
-                .iter()
-                .find(|mime| types.iter().any(|offered| offered == **mime))
-                .copied()
-        }) else {
             self.buffers[index(kind)].publish = true;
             return;
         };
@@ -269,7 +325,7 @@ impl Clipboard {
                 transfer: Transfer::Copy {
                     reader,
                     bytes: Vec::new(),
-                    files,
+                    format,
                 },
             });
         } else {
@@ -280,9 +336,12 @@ impl Clipboard {
         let files = mime == FILE_MIME
             && self.base.file_list_available()
             && stamp.kind == platform::Target::Clipboard;
+        let png = mime == PNG_MIME
+            && self.base.image_available()
+            && stamp.kind == platform::Target::Clipboard;
         if !self.current(stamp)
             || stamp.kind != target(kind)
-            || (!files && !MIME_TYPES.contains(&mime))
+            || (!files && !png && !MIME_TYPES.contains(&mime))
             || self.jobs.len() >= MAX_TRANSFERS
         {
             return;
@@ -293,7 +352,9 @@ impl Clipboard {
         let Some((_, client)) = &self.buffers[index(stamp.kind)].scope else {
             return;
         };
-        let pending = if files {
+        let pending = if png {
+            client.begin_read_media().map(Pending::Png)
+        } else if files {
             client.begin_read_files().map(Pending::Files)
         } else {
             client.begin_read(stamp.kind).map(Pending::Text)
@@ -314,9 +375,11 @@ impl Clipboard {
     }
     pub(super) fn poll(&mut self, seat: &Seat<state::State>) {
         let files_available = self.base.file_list_available();
-        if self.files_available != files_available {
+        let image_available = self.base.image_available();
+        if self.files_available != files_available || self.image_available != image_available {
+            self.image_available = image_available;
             self.files_available = files_available;
-            // A withdrawn file offer must not regain authority if files return.
+            // A withdrawn MIME offer cannot regain authority if its format returns.
             self.renew_buffer(platform::Target::Clipboard);
         }
         let mut jobs = std::mem::take(&mut self.jobs);
@@ -325,7 +388,7 @@ impl Clipboard {
                 continue;
             }
             if Instant::now() >= job.deadline {
-                if matches!(job.transfer, Transfer::Copy { .. }) {
+                if matches!(job.transfer, Transfer::Copy { .. } | Transfer::Decode(_)) {
                     self.buffers[index(job.stamp.kind)].publish = true;
                 }
                 continue;
@@ -334,16 +397,24 @@ impl Clipboard {
                 Transfer::Copy {
                     reader,
                     bytes,
-                    files,
+                    format,
                 } => {
                     let mut chunk = [0; IO_BUDGET];
                     match reader.read(&mut chunk) {
+                        Ok(0) if *format == CopyFormat::Png => {
+                            if let Ok(decoded) = decode_png(std::mem::take(bytes)) {
+                                job.transfer = Transfer::Decode(decoded);
+                                self.jobs.push(job);
+                                continue;
+                            }
+                            true
+                        }
                         Ok(0) => {
                             if let Ok(text) = String::from_utf8(std::mem::take(bytes))
                                 && let Some((_, client)) =
                                     &self.buffers[index(job.stamp.kind)].scope
                             {
-                                if *files {
+                                if *format == CopyFormat::Files {
                                     if let Ok(files) = platform::FileList::from_uri_list(&text) {
                                         let _ = client.write_files(files);
                                     }
@@ -358,7 +429,7 @@ impl Clipboard {
                             if bytes
                                 .len()
                                 .checked_add(count)
-                                .is_none_or(|size| size > platform::MAX_TEXT_BYTES)
+                                .is_none_or(|size| size > format.limit())
                             {
                                 true
                             } else {
@@ -372,6 +443,16 @@ impl Clipboard {
                         }
                     }
                 }
+                Transfer::Decode(decoded) => match decoded.try_recv() {
+                    Ok(Some(image)) => {
+                        if let Some((_, client)) = &self.buffers[index(job.stamp.kind)].scope {
+                            let _ = client.write_image(image);
+                        }
+                        true
+                    }
+                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => false,
+                },
                 Transfer::Paste {
                     writer,
                     pending,
@@ -389,7 +470,7 @@ impl Clipboard {
                     }
                     if let Some(text) = bytes {
                         let end = offset.saturating_add(IO_BUDGET).min(text.len());
-                        match writer.write(&text.as_bytes()[*offset..end]) {
+                        match writer.write(&text[*offset..end]) {
                             Ok(0) => true,
                             Ok(count) => {
                                 *offset += count;
@@ -407,7 +488,7 @@ impl Clipboard {
             };
             if !complete {
                 self.jobs.push(job);
-            } else if matches!(job.transfer, Transfer::Copy { .. }) {
+            } else if matches!(job.transfer, Transfer::Copy { .. } | Transfer::Decode(_)) {
                 self.buffers[index(job.stamp.kind)].publish = true;
             }
         }
@@ -425,6 +506,9 @@ impl Clipboard {
                     MIME_TYPES.iter().map(|mime| (*mime).to_string()).collect();
                 if kind == platform::Target::Clipboard && self.base.file_list_available() {
                     types.push(FILE_MIME.into());
+                }
+                if kind == platform::Target::Clipboard && self.base.image_available() {
+                    types.push(PNG_MIME.into());
                 }
                 match kind {
                     platform::Target::Clipboard => {
@@ -534,11 +618,45 @@ impl smithay::wayland::selection::data_device::DataDeviceHandler for state::Stat
             .expect("registered clipboard backend")
             .device
     }
-    fn allow_drag(&mut self, _: &Client, _: &Seat<Self>, _: Serial) -> bool {
-        false
+    fn allow_drag_origin(
+        &mut self,
+        client: &Client,
+        seat: &Seat<Self>,
+        serial: Serial,
+        origin: &WlSurface,
+    ) -> bool {
+        !self.dragging
+            && seat == &self.seat
+            && self.scene.has_tree(origin)
+            && self
+                .clipboard
+                .as_ref()
+                .is_some_and(|clipboard| clipboard.allow_selection(client, serial, self.target()))
+            && seat.get_pointer().is_some_and(|pointer| {
+                pointer.has_grab(serial)
+                    && pointer
+                        .grab_start_data()
+                        .and_then(|start| start.focus)
+                        .is_some_and(|(surface, _)| &surface == origin)
+            })
     }
 }
-impl smithay::wayland::selection::data_device::ClientDndGrabHandler for state::State {}
+impl smithay::wayland::selection::data_device::ClientDndGrabHandler for state::State {
+    fn started(&mut self, _: Option<WlDataSource>, icon: Option<WlSurface>, _: Seat<Self>) {
+        self.dragging = true;
+        self.dirty = true;
+        if self.cursor.drag_icon(icon).is_err() {
+            self.error = Some("Wayland cursor revision exhausted");
+        }
+    }
+    fn dropped(&mut self, _: Option<WlSurface>, _: bool, _: Seat<Self>) {
+        self.dragging = false;
+        self.dirty = true;
+        if self.cursor.drag_icon(None).is_err() {
+            self.error = Some("Wayland cursor revision exhausted");
+        }
+    }
+}
 impl smithay::wayland::selection::data_device::ServerDndGrabHandler for state::State {}
 impl smithay::wayland::selection::primary_selection::PrimarySelectionHandler for state::State {
     fn primary_selection_state(&self) -> &PrimarySelectionState {

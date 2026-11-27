@@ -866,8 +866,13 @@ a one-second absolute deadline; stalled, malformed and oversized sources do not
 block input or update the platform clipboard. Output descriptors must be pipes
 or sockets. Source MIME metadata admits at most 32 ASCII names of 128 bytes each.
 The SDK re-originates completed content through the platform service; it does not
-forward another owner's native offers. DnD is refused before installing a grab,
-and data-control globals are absent.
+forward another owner's native offers. The same application can drag between
+surfaces on its private display. The source needs the exact serial and origin
+of a delivered pointer press on the presented application. Native data-device
+peers negotiate their own MIME types and exchange the payload directly.
+The host presents the SHM drag icon with the cursor's 256-pixel and hotspot
+bounds. Losing the active pane cancels the grab and its pending offer.
+Cross-pane and OS drag-and-drop are unavailable. Data-control globals are absent.
 
 A provider created with `gui_host::clipboard::Host::with_file_lists` can bridge
 `text/uri-list` on the ordinary clipboard. Primary selection remains text-only.
@@ -926,7 +931,16 @@ and pointer presses can focus another visible window. When the primary role is
 destroyed, a surviving window becomes the primary. Helper connections cannot
 claim additional windows on the application connection.
 
-Image clipboard transfers, drag-and-drop,
+A `gui_host::clipboard::Host::with_bitmap` provider can offer `image/png` on
+the ordinary clipboard. File-list support is independent. Providers publish
+bitmap availability from native metadata using `set_image_available`. Withdrawn
+offers lose their old authority across focus changes and later re-publication.
+Native copies use the same four bounded jobs, 16 KiB per dispatch and one-second
+deadline as text. Both directions cap PNG bytes at 1 MiB. Up to two background
+workers normalize copies using the 8192-pixel dimension and 32 MiB decoded
+image limits. Primary selection remains text-only.
+
+Cross-pane and OS drag-and-drop,
 DMA-BUF, end-to-end damage
 optimization, full protocol-object/resource quotas, physical desktop acceptance, and a direct
 seat/display backend remain later milestones.

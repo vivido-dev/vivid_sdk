@@ -644,6 +644,10 @@ pub trait Platform: 'static {
         false
     }
 
+    /// Reports a supported ordinary-clipboard bitmap from native offer metadata.
+    fn clipboard_has_image(&self) -> bool {
+        false
+    }
     /// Reports an explicit file-list offer without reading external clipboard data.
     fn clipboard_has_file_list(&self) -> bool {
         false
@@ -3337,6 +3341,10 @@ pub trait HostedClipboard: std::fmt::Debug {
     fn read(&self, cx: &crate::App) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>>;
     /// Whether the host accepts explicit file-list operations.
     fn supports_file_lists(&self) -> bool {
+        false
+    }
+    /// Whether the hosted provider has an explicit bitmap offer.
+    fn has_image_offer(&self) -> bool {
         false
     }
     /// Reports the current owner's latest file-offer snapshot without native I/O.

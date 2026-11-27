@@ -77,6 +77,10 @@ impl ClipboardPng {
             .map_err(|_| invalid)?;
         Ok(Self(crate::Image::from_bytes(ImageFormat::Png, output.0)))
     }
+    /// Borrows the normalized PNG encoding.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0.bytes
+    }
     /// Transfers the owned PNG bytes to the paste receiver.
     pub fn into_bytes(self) -> Vec<u8> {
         self.0.bytes

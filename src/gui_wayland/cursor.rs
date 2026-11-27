@@ -57,27 +57,20 @@ impl fmt::Debug for CursorSurface {
 pub(super) struct Cursor {
     status: CursorImageStatus,
     revision: u64,
+    drag_icon: Option<(WlSurface, [i32; 2])>,
 }
 impl Default for Cursor {
     fn default() -> Self {
         Self {
             status: CursorImageStatus::default_named(),
             revision: 0,
+            drag_icon: None,
         }
     }
 }
 impl Cursor {
     pub(super) fn offset(surface: &WlSurface, offset: [i32; 2]) -> io::Result<()> {
-        let old = hotspot(surface)?;
-        let x = old[0]
-            .checked_sub(offset[0])
-            .ok_or_else(|| invalid("cursor offset overflow"))?;
-        let y = old[1]
-            .checked_sub(offset[1])
-            .ok_or_else(|| invalid("cursor offset overflow"))?;
-        if x.unsigned_abs() > MAX_CURSOR_HOTSPOT || y.unsigned_abs() > MAX_CURSOR_HOTSPOT {
-            return Err(invalid("cursor offset exceeds hosted bounds"));
-        }
+        let [x, y] = shifted(hotspot(surface)?, offset)?;
         with_states(surface, |states| {
             states
                 .data_map
@@ -89,7 +82,35 @@ impl Cursor {
         });
         Ok(())
     }
+    pub(super) fn drag_icon(&mut self, surface: Option<WlSurface>) -> io::Result<()> {
+        self.bump_revision()?;
+        self.drag_icon = surface.map(|surface| (surface, [0; 2]));
+        Ok(())
+    }
+    pub(super) fn remove_drag_icon(&mut self, surface: &WlSurface) {
+        if self
+            .drag_icon
+            .as_ref()
+            .is_some_and(|(icon, _)| icon == surface)
+        {
+            self.drag_icon = None;
+        }
+    }
+    pub(super) fn dragging_icon(&self) -> bool {
+        self.drag_icon.is_some()
+    }
+    pub(super) fn drag_offset(&mut self, surface: &WlSurface, offset: [i32; 2]) -> io::Result<()> {
+        if let Some((icon, point)) = &mut self.drag_icon
+            && icon == surface
+        {
+            *point = shifted(*point, offset)?;
+        }
+        Ok(())
+    }
     pub(super) fn surface(&self) -> Option<&WlSurface> {
+        if let Some((surface, _)) = &self.drag_icon {
+            return Some(surface);
+        }
         match &self.status {
             CursorImageStatus::Surface(surface) => Some(surface),
             _ => None,
@@ -102,23 +123,30 @@ impl Cursor {
         if let CursorImageStatus::Surface(surface) = &status {
             hotspot(surface)?;
         }
+        self.bump_revision()?;
+        self.status = status;
+        Ok(true)
+    }
+    fn bump_revision(&mut self) -> io::Result<()> {
         self.revision = self
             .revision
             .checked_add(1)
             .ok_or_else(|| io::Error::other("cursor revision exhausted"))?;
-        self.status = status;
-        Ok(true)
+        Ok(())
     }
     pub(super) fn committed(&mut self, surface: &WlSurface) -> io::Result<()> {
         if self
             .surface()
             .is_some_and(|root| super::scene::belongs_to(surface, root))
         {
-            self.change(self.status.clone())?;
+            self.bump_revision()?;
         }
         Ok(())
     }
     pub(super) fn snapshot(&self, scene: &super::scene::Scene) -> CursorImage {
+        if let Some((surface, hotspot)) = &self.drag_icon {
+            return self.surface_image(scene, surface, *hotspot);
+        }
         match &self.status {
             CursorImageStatus::Hidden => CursorImage::Hidden,
             CursorImageStatus::Named(icon) => {
@@ -129,34 +157,40 @@ impl Cursor {
                     CursorImage::Named(style)
                 }
             }
-            CursorImageStatus::Surface(surface) => {
-                let frame = match scene.cursor_frame(surface) {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => return CursorImage::Hidden,
-                    Err(_) => {
-                        surface.post_error(
-                            wl_surface::Error::InvalidSize,
-                            "cursor tree exceeds hosted bounds",
-                        );
-                        return CursorImage::Default;
-                    }
-                };
-                let Ok(hotspot) = hotspot(surface) else {
-                    return CursorImage::Default;
-                };
-                if frame.width > MAX_CURSOR_DIMENSION || frame.height > MAX_CURSOR_DIMENSION {
-                    return CursorImage::Default;
-                }
-                CursorImage::Surface(CursorSurface {
-                    revision: self.revision,
-                    width: frame.width,
-                    height: frame.height,
-                    logical_size: frame.logical_size,
-                    hotspot,
-                    rgba: frame.rgba.clone(),
-                })
-            }
+            CursorImageStatus::Surface(surface) => hotspot(surface)
+                .map_or(CursorImage::Default, |point| {
+                    self.surface_image(scene, surface, point)
+                }),
         }
+    }
+    fn surface_image(
+        &self,
+        scene: &super::scene::Scene,
+        surface: &WlSurface,
+        hotspot: [i32; 2],
+    ) -> CursorImage {
+        let frame = match scene.cursor_frame(surface) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return CursorImage::Hidden,
+            Err(_) => {
+                surface.post_error(
+                    wl_surface::Error::InvalidSize,
+                    "cursor tree exceeds hosted bounds",
+                );
+                return CursorImage::Default;
+            }
+        };
+        if frame.width > MAX_CURSOR_DIMENSION || frame.height > MAX_CURSOR_DIMENSION {
+            return CursorImage::Default;
+        }
+        CursorImage::Surface(CursorSurface {
+            revision: self.revision,
+            width: frame.width,
+            height: frame.height,
+            logical_size: frame.logical_size,
+            hotspot,
+            rgba: frame.rgba.clone(),
+        })
     }
 }
 fn hotspot(surface: &WlSurface) -> io::Result<[i32; 2]> {
@@ -171,4 +205,17 @@ fn hotspot(surface: &WlSurface) -> io::Result<[i32; 2]> {
         return Err(invalid("cursor hotspot exceeds hosted bounds"));
     }
     Ok([point.x, point.y])
+}
+
+fn shifted(old: [i32; 2], offset: [i32; 2]) -> io::Result<[i32; 2]> {
+    let x = old[0]
+        .checked_sub(offset[0])
+        .ok_or_else(|| invalid("cursor offset overflow"))?;
+    let y = old[1]
+        .checked_sub(offset[1])
+        .ok_or_else(|| invalid("cursor offset overflow"))?;
+    if x.unsigned_abs() > MAX_CURSOR_HOTSPOT || y.unsigned_abs() > MAX_CURSOR_HOTSPOT {
+        return Err(invalid("cursor offset exceeds hosted bounds"));
+    }
+    Ok([x, y])
 }

@@ -1245,6 +1245,9 @@ impl Platform for LinuxPlatform {
     fn supports_uri_list_clipboard(&self) -> bool {
         self.connection.borrow().supports_uri_list_clipboard()
     }
+    fn clipboard_has_image(&self) -> bool {
+        self.connection.borrow().clipboard_has_image()
+    }
     fn clipboard_has_file_list(&self) -> bool {
         self.connection.borrow().clipboard_has_file_list()
     }

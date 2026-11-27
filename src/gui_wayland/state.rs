@@ -129,7 +129,8 @@ pub(super) struct State {
     pub(super) text_input: super::text::TextInputs,
     pub(super) popups: super::popups::Popups,
     pub(super) clipboard: Option<super::clipboard::Clipboard>,
-    dirty: bool,
+    pub(super) dirty: bool,
+    pub(super) dragging: bool,
     pub(super) error: Option<&'static str>,
     identity: [u8; 16],
     pub(super) root_serial: u64,
@@ -279,6 +280,7 @@ impl State {
             popups: super::popups::Popups::default(),
             clipboard: None,
             dirty: false,
+            dragging: false,
             error: None,
             identity,
             root_serial: 0,
@@ -445,9 +447,13 @@ impl State {
     ) -> io::Result<(Frame, super::readback::Layout)> {
         let layout =
             super::readback::Layout::from_buffer(surface, buffer, scale, transform.into())?;
-        if smithay::wayland::compositor::get_role(surface)
-            == Some(smithay::wayland::seat::CURSOR_IMAGE_ROLE)
-            && (layout.width > MAX_CURSOR_DIMENSION || layout.height > MAX_CURSOR_DIMENSION)
+        if matches!(
+            smithay::wayland::compositor::get_role(surface),
+            Some(
+                smithay::wayland::seat::CURSOR_IMAGE_ROLE
+                    | smithay::wayland::selection::data_device::DND_ICON_ROLE
+            )
+        ) && (layout.width > MAX_CURSOR_DIMENSION || layout.height > MAX_CURSOR_DIMENSION)
         {
             return Err(invalid("cursor dimensions exceed hosted bounds"));
         }
@@ -543,6 +549,7 @@ impl CompositorHandler for State {
             .cursor
             .surface()
             .is_some_and(|root| super::scene::belongs_to(surface, root));
+        self.cursor.remove_drag_icon(surface);
         if self.cursor.surface() == Some(surface) {
             self.cursor_image(&self.seat.clone(), CursorImageStatus::default_named());
         }
@@ -601,11 +608,14 @@ impl CompositorHandler for State {
             surface.post_error(0u32, "hosted frame callback limit exceeded");
             return;
         }
-        let cursor_role = smithay::wayland::compositor::get_role(surface)
-            == Some(smithay::wayland::seat::CURSOR_IMAGE_ROLE);
+        let role = smithay::wayland::compositor::get_role(surface);
         let offset_ok = offset.is_none_or(|offset| {
-            if cursor_role {
+            if role == Some(smithay::wayland::seat::CURSOR_IMAGE_ROLE) {
                 super::cursor::Cursor::offset(surface, [offset.x, offset.y]).is_ok()
+            } else if role == Some(smithay::wayland::selection::data_device::DND_ICON_ROLE) {
+                self.cursor
+                    .drag_offset(surface, [offset.x, offset.y])
+                    .is_ok()
             } else {
                 offset.x == 0 && offset.y == 0
             }

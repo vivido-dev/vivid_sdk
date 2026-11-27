@@ -467,15 +467,10 @@ impl WaylandHost {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Wayland frame identity exhausted"))?;
         frame.id = self.next_frame;
+        let pointer = self.state.seat.get_pointer().expect("pointer");
         let cursor_visible = self.active
             && self.presented == Some(frame.target)
-            && self
-                .state
-                .seat
-                .get_pointer()
-                .expect("pointer")
-                .current_focus()
-                .is_some();
+            && (pointer.current_focus().is_some() || self.state.cursor.dragging_icon());
         frame.cursor = if cursor_visible {
             self.state.cursor.snapshot(&self.state.scene)
         } else {

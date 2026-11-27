@@ -79,6 +79,11 @@ let hosts advertise files only while a real file-list offer exists. Native
 macOS, Windows and X11 bounded file transfers remain unavailable; test contexts
 support explicit file entries for isolated acceptance.
 
+`App::clipboard_has_image` reports supported image metadata from a Wayland
+offer or a test clipboard. Hosted clipboard providers can opt in through
+`has_image_offer`. File-list media retain precedence. The query performs no
+external data reads.
+
 Wayland clipboard output uses the existing Smol runtime outside the GUI thread,
 with four retained task handles, a 1 MiB byte ceiling and a one-second absolute
 deadline shared by ordinary/primary clipboard output and drag-source sends.

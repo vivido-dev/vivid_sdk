@@ -19,6 +19,11 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[path = "support/gui_wayland_weston_drag.rs"]
+mod weston_drag;
+#[path = "support/gui_wayland_windows.rs"]
+mod window_tests;
+
 struct Client(Child);
 impl Drop for Client {
     fn drop(&mut self) {
@@ -452,6 +457,7 @@ fn wayland_child_fixture() {
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
     let mut state = Fixture {
+        windows: Default::default(),
         surface: None,
         shm: None,
         shell: None,
@@ -469,6 +475,7 @@ fn wayland_child_fixture() {
 }
 
 struct Fixture {
+    windows: window_tests::Windows,
     surface: Option<wl_surface::WlSurface>,
     shm: Option<wl_shm::WlShm>,
     shell: Option<xdg_wm_base::XdgWmBase>,
@@ -484,7 +491,7 @@ impl Fixture {
             && let (Some(surface), Some(shell)) = (&self.surface, &self.shell)
         {
             let xdg = shell.get_xdg_surface(surface, qh, ());
-            xdg.get_toplevel(qh, ());
+            self.windows.primary = Some(xdg.get_toplevel(qh, ()));
             self.xdg = Some(xdg);
             surface.commit();
         }
@@ -495,17 +502,27 @@ impl Fixture {
         } else {
             (self.size[0], self.size[1])
         };
+        self.draw_surface(
+            qh,
+            self.surface.as_ref().unwrap(),
+            [width, height],
+            self.color,
+            callback,
+        );
+    }
+    fn draw_surface(
+        &self,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        [width, height]: [u32; 2],
+        color: [u8; 4],
+        callback: bool,
+    ) {
         let bytes = width as usize * height as usize * 4;
         let mut file = tempfile::tempfile().unwrap();
-        let pixel = [self.color[2], self.color[1], self.color[0], self.color[3]];
+        let pixel = [color[2], color[1], color[0], color[3]];
         let mut pixels = pixel.repeat(bytes / 4);
-        let protocol_id = self
-            .surface
-            .as_ref()
-            .unwrap()
-            .id()
-            .protocol_id()
-            .to_le_bytes();
+        let protocol_id = surface.id().protocol_id().to_le_bytes();
         // Distinguish full server identity from a client's reused object IDs.
         pixels[4..8].copy_from_slice(&[protocol_id[2], protocol_id[1], protocol_id[0], 255]);
         file.write_all(&pixels).unwrap();
@@ -524,7 +541,6 @@ impl Fixture {
             (),
         );
         pool.destroy();
-        let surface = self.surface.as_ref().unwrap();
         surface.attach(Some(&buffer), 0, 0);
         surface.damage(0, 0, width as i32, height as i32);
         if callback {
@@ -557,6 +573,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Fixture {
                         (),
                     );
                     state.surface = Some(compositor.create_surface(qh, ()));
+                    state.windows.compositor = Some(compositor);
                 }
                 "wl_shm" => {
                     state.shm = Some(registry.bind(name, 1, qh, ()));
@@ -598,6 +615,12 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Fixture {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             surface.ack_configure(serial);
+            if let Some(window) = &state.windows.additional
+                && &window.xdg == surface
+            {
+                state.draw_additional(qh);
+                return;
+            }
             if state.configured_once && std::env::var_os("VIVID_TEST_WAYLAND_KEEP_BUFFER").is_some()
             {
                 state.surface.as_ref().unwrap().commit();
@@ -659,6 +682,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Fixture {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let wl_keyboard::Event::Enter { ref surface, .. } = event {
+            state.windows.focus = Some(surface.clone());
+        }
+        if let wl_keyboard::Event::Key {
+            key,
+            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            ..
+        } = event
+            && state.window_command(qh, key)
+        {
+            return;
+        }
         if let wl_keyboard::Event::Key {
             key: 31,
             state: WEnum::Value(wl_keyboard::KeyState::Pressed),

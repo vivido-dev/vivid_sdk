@@ -119,6 +119,7 @@ struct State {
     files: bool,
     media: bool,
     files_available: AtomicBool,
+    image_available: AtomicBool,
 }
 impl State {
     fn current(&self, generation: u64) -> bool {
@@ -365,6 +366,9 @@ impl Request {
         }
         if let Some(Reply::Media(reply)) = self.data.reply.take() {
             let result = result.and_then(|media| match media {
+                Some(gpui::ClipboardPasteMedia::Files(_)) if !self.data.lease.state.files => {
+                    Ok(None)
+                }
                 Some(gpui::ClipboardPasteMedia::Files(uris)) => FileList::from_uri_list(&uris)
                     .map(|files| Some(gpui::ClipboardPasteMedia::Files(files.into_uri_list()))),
                 other => Ok(other),
@@ -398,7 +402,12 @@ impl Host {
     }
     /// Creates a provider for explicit media paste, file lists and text.
     pub fn with_media(primary: bool) -> (Self, Client) {
-        Self::create(primary, true, true)
+        Self::with_bitmap(primary, true)
+    }
+    /// Creates a bitmap provider with independently selected primary and file-list support.
+    /// Primary selections remain text-only.
+    pub fn with_bitmap(primary: bool, files: bool) -> (Self, Client) {
+        Self::create(primary, files, true)
     }
     fn create(primary: bool, files: bool, media: bool) -> (Self, Client) {
         let state = Arc::new(State {
@@ -412,6 +421,7 @@ impl Host {
             files,
             media,
             files_available: AtomicBool::new(false),
+            image_available: AtomicBool::new(false),
         });
         (
             Self {
@@ -422,6 +432,17 @@ impl Host {
                 scopes: Vec::new(),
             },
         )
+    }
+    /// Whether the provider explicitly supports bitmap operations.
+    #[must_use]
+    pub fn has_media(&self) -> bool {
+        self.state.media
+    }
+    /// Publishes image MIME availability from native metadata on media-capable providers.
+    pub fn set_image_available(&self, available: bool) {
+        self.state
+            .image_available
+            .store(self.state.media && available, Ordering::SeqCst);
     }
     /// Updates file MIME availability without reading or granting clipboard access.
     ///
@@ -571,6 +592,16 @@ impl Client {
     /// Whether this host provides a primary selection.
     pub fn has_primary(&self) -> bool {
         self.state.primary
+    }
+    /// Whether this provider accepts bounded bitmap reads and writes.
+    #[must_use]
+    pub fn has_media(&self) -> bool {
+        self.state.media
+    }
+    /// Whether the ordinary clipboard currently offers a supported bitmap.
+    #[must_use]
+    pub fn image_available(&self) -> bool {
+        self.state.image_available.load(Ordering::SeqCst)
     }
     /// Whether this provider explicitly supports bounded local file lists.
     pub fn has_file_lists(&self) -> bool {
@@ -820,6 +851,18 @@ mod tests {
         current.complete(Ok("second owner contents".into()));
         assert!(worker_a.join().unwrap().is_err());
         assert_eq!(worker_b.join().unwrap().unwrap(), "second owner contents");
+    }
+    #[test]
+    fn bitmap_only_provider_does_not_expose_file_metadata_through_media_reads() {
+        let (host, client) = Host::with_bitmap(false, false);
+        host.set_active(true);
+        host.set_file_list_available(true);
+        assert!(!client.file_list_available());
+        let mut read = client.begin_read_media().unwrap();
+        next(&host).complete_media(Ok(Some(gpui::ClipboardPasteMedia::Files(
+            "file:///tmp/example".into(),
+        ))));
+        assert!(read.poll().unwrap().unwrap().is_none());
     }
     #[test]
     fn a_stale_media_reply_cannot_cross_focus_or_cancel_the_peer_read() {

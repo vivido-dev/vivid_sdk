@@ -58,6 +58,11 @@ pub(crate) struct DataOffer<T: ReceiveData> {
 }
 
 impl<T: ReceiveData> DataOffer<T> {
+    fn image_format(&self) -> Option<ImageFormat> {
+        [ImageFormat::Png, ImageFormat::Tiff, ImageFormat::Jpeg]
+            .into_iter()
+            .find(|format| self.has_mime_type(format.mime_type()))
+    }
     fn prepare_media(
         &self,
         connection: &Connection,
@@ -72,10 +77,7 @@ impl<T: ReceiveData> DataOffer<T> {
                 Ok(read(deadline)?.map(gpui::ClipboardPasteMedia::Files))
             }));
         }
-        let Some(format) = [ImageFormat::Png, ImageFormat::Tiff, ImageFormat::Jpeg]
-            .into_iter()
-            .find(|format| self.has_mime_type(format.mime_type()))
-        else {
+        let Some(format) = self.image_format() else {
             return Ok(Box::new(|_| Ok(None)));
         };
         let pipe = Pipe::new().map_err(|_| gpui::ClipboardReadError::Unavailable)?;
@@ -237,6 +239,11 @@ impl Clipboard {
             Some(offer) => offer.prepare_media(&self.connection),
             None => Ok(Box::new(|_| Ok(None))),
         }
+    }
+    pub(crate) fn has_image(&self) -> bool {
+        self.current_offer.as_ref().is_some_and(|offer| {
+            !offer.has_mime_type(FILE_LIST_MIME_TYPE) && offer.image_format().is_some()
+        })
     }
     pub(crate) fn has_file_list(&self) -> bool {
         self.current_offer

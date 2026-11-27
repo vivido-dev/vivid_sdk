@@ -835,6 +835,21 @@ impl Platform for TestPlatform {
     fn supports_uri_list_clipboard(&self) -> bool {
         true
     }
+    fn clipboard_has_image(&self) -> bool {
+        self.current_clipboard_item
+            .lock()
+            .as_ref()
+            .is_some_and(|item| {
+                !item
+                    .entries
+                    .iter()
+                    .any(|e| matches!(e, crate::ClipboardEntry::ExternalPaths(_)))
+                    && item
+                        .entries
+                        .iter()
+                        .any(|e| matches!(e, crate::ClipboardEntry::Image(image) if matches!(image.format, crate::ImageFormat::Png | crate::ImageFormat::Tiff | crate::ImageFormat::Jpeg | crate::ImageFormat::Bmp)))
+            })
+    }
     fn clipboard_has_file_list(&self) -> bool {
         self.read_from_clipboard().is_some_and(|item| {
             item.entries

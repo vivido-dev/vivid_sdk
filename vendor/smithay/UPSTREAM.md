@@ -76,8 +76,8 @@ extracted GUI crates requires a release arrangement.
   button, bitmap/shape replacement and independently rendered owners.
 - Add default-compatible policy hooks for selection serials, MIME metadata and
   starting a drag. The SDK validates actual delivered serials, bounds source MIME
-  lists before retention, and refuses DnD before the generic handler installs a
-  grab. No privileged data-control protocols are advertised by the SDK.
+  lists before retention, and checks the origin against the presented surface
+  receiving the pointer press before the generic handler installs a grab. No privileged data-control protocols are advertised by the SDK.
 - Expose `SelectionSource::request_data` for the exact live provider and offered
   MIME type. The SDK can read a native source asynchronously and re-originate
   bounded text through its platform service without replacing it prematurely.
@@ -107,7 +107,7 @@ extracted GUI crates requires a release arrangement.
 - Handle backend object-allocation failure when constructing selection and DnD
   offers. Exhausted server-created ID slots disconnect that client through the
   backend's core no-memory error; offer propagation skips the rejected allocation
-  instead of panicking on an unwrap. The SDK refuses DnD before installing a grab.
+  instead of panicking on an unwrap. The SDK checks drag ownership before installing a grab.
 - Remove two unused tracing imports and spell the existing SIGBUS handler's
   function-pointer cast explicitly for Rust 1.95. No new unsafe blocks are added.
 - Resolve upstream Clippy findings for Rust 1.95: provide `Id::default`, derive

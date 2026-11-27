@@ -120,6 +120,17 @@ pub trait DataDeviceHandler: Sized + SelectionHandler + ClientDndGrabHandler + S
         true
     }
 
+    /// Checks the requested origin before installing a client drag grab.
+    fn allow_drag_origin(
+        &mut self,
+        client: &Client,
+        seat: &Seat<Self>,
+        serial: Serial,
+        _origin: &WlSurface,
+    ) -> bool {
+        self.allow_drag(client, seat, serial)
+    }
+
     /// Action chooser for DnD negociation
     fn action_choice(&mut self, available: DndAction, preferred: DndAction) -> DndAction {
         default_action_chooser(available, preferred)

@@ -204,6 +204,13 @@ impl DisplayConnection {
             _ => false,
         }
     }
+    pub(crate) fn clipboard_has_image(&self) -> bool {
+        match self {
+            #[cfg(feature = "wayland")]
+            Self::Wayland(c) => c.clipboard_has_image(),
+            _ => false,
+        }
+    }
     pub(crate) fn clipboard_has_file_list(&self) -> bool {
         match self {
             #[cfg(feature = "wayland")]

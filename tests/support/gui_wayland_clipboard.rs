@@ -37,6 +37,8 @@ pub(super) struct ClipboardFixture {
     primary_device: Option<primary_device::ZwpPrimarySelectionDeviceV1>,
     offer: Option<wl_data_offer::WlDataOffer>,
     file_offer: Option<wl_data_offer::WlDataOffer>,
+    image_offer: Option<wl_data_offer::WlDataOffer>,
+    image_advertised: bool,
     file_handshake: FileHandshake,
     late_bind: bool,
     late_ready: bool,
@@ -45,11 +47,15 @@ pub(super) struct ClipboardFixture {
     serial: u32,
     held: Vec<OwnedFd>,
 }
+#[path = "gui_wayland_bitmap.rs"]
+mod bitmap;
 struct Platform {
     text: [String; 2],
     reads: usize,
     writes: usize,
     files: platform::FileList,
+    image_writes: usize,
+    image_reads: usize,
     file_reads: usize,
     file_writes: usize,
 }
@@ -60,12 +66,28 @@ impl Platform {
             reads: 0,
             writes: 0,
             files: platform::FileList::from_uri_list(FILE_URIS).unwrap(),
+            image_reads: 0,
+            image_writes: 0,
             file_reads: 0,
             file_writes: 0,
         }
     }
     fn service(&mut self, host: &platform::Host) {
-        while let Some(request) = host.next_request() {
+        while let Some(mut request) = host.next_request() {
+            if request.format() == platform::Format::Media {
+                assert_eq!(request.target(), platform::Target::Clipboard);
+                if let Some(image) = request.take_write_image() {
+                    assert_eq!(image.bytes, bitmap::png().into_bytes());
+                    self.image_writes += 1;
+                    request.complete(Ok(String::new()));
+                } else {
+                    self.image_reads += 1;
+                    request.complete_media(Ok(Some(vivid_sdk::gui::ClipboardPasteMedia::Image(
+                        bitmap::png(),
+                    ))));
+                }
+                continue;
+            }
             if request.format() == platform::Format::Files {
                 assert_eq!(request.target(), platform::Target::Clipboard);
                 if let Some(files) = request.write_files() {
@@ -643,6 +665,12 @@ impl Fixture {
         qh: &QueueHandle<Self>,
     ) -> bool {
         // Rendered shell acceptance uses ordinary supported function keys.
+        if (2..=10).contains(&code)
+            && std::env::var_os("VIVID_WAYLAND_CHECK_BITMAP").is_some()
+            && self.bitmap_key(code + 228, serial, connection, qh)
+        {
+            return true;
+        }
         let code = if self.clipboard.manager.is_some() {
             match code {
                 62 if std::env::var_os("VIVID_WAYLAND_CHECK_FILES").is_some() => 215,
@@ -851,6 +879,16 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for Fixture {
                 );
             }
             state.clipboard_late_ready(qh);
+            if std::env::var_os("VIVID_WAYLAND_CHECK_BITMAP").is_some()
+                && state.clipboard.offer.is_some()
+            {
+                let image = state.clipboard.offer == state.clipboard.image_offer;
+                if state.clipboard.image_advertised != image {
+                    state.clipboard.image_advertised = image;
+                    state.root_color = Some([238, 0, u8::from(image), 255]);
+                    state.draw(qh);
+                }
+            }
             if (std::env::var_os("VIVID_WAYLAND_CHECK_FILES").is_some()
                 || std::env::var_os("VIVID_WAYLAND_CHECK_CLIPBOARD").is_some())
                 && state.clipboard.offer.is_some()
@@ -918,7 +956,14 @@ impl Dispatch<wl_data_source::WlDataSource, u32> for Fixture {
     ) {
         match event {
             wl_data_source::Event::Send { fd, .. } => {
-                if *code == 94 || *code == 218 {
+                if (231..=232).contains(code) || *code == 235 {
+                    let mut writer = File::from(fd);
+                    let _ = match *code {
+                        231 => writer.write_all(bitmap::PNG),
+                        232 => writer.write_all(b"invalid png"),
+                        _ => writer.write_all(&vec![0; 1024 * 1024 + 1]),
+                    };
+                } else if *code == 94 || *code == 218 || *code == 236 {
                     state.clipboard.held.push(fd);
                 } else {
                     let bytes = if *code == 95 {
@@ -968,10 +1013,13 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for Fixture {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event
-            && mime_type == FILE_MIME
-        {
-            state.clipboard.file_offer = Some(offer.clone());
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            if mime_type == FILE_MIME {
+                state.clipboard.file_offer = Some(offer.clone());
+            }
+            if mime_type == "image/png" {
+                state.clipboard.image_offer = Some(offer.clone());
+            }
         }
     }
 }

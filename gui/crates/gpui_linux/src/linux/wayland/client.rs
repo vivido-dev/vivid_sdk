@@ -1543,6 +1543,9 @@ impl WaylandConnection {
     > {
         self.0.borrow().clipboard.prepare_media()
     }
+    pub(crate) fn clipboard_has_image(&self) -> bool {
+        self.0.borrow().clipboard.has_image()
+    }
     pub(crate) fn clipboard_has_file_list(&self) -> bool {
         self.0.borrow().clipboard.has_file_list()
     }
