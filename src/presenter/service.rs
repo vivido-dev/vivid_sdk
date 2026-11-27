@@ -3,6 +3,9 @@
 //! This module terminates the inner session. Nothing secret-bearing or authoritative is relayed:
 //! projection snapshots contain validated semantic state and portable media bodies only.
 
+#[path = "bridge_file_drop.rs"]
+mod bridge_file_drop;
+pub use bridge_file_drop::{BridgeFileDropBinding, BridgeFileDropOffer};
 #[path = "bridge_recovery.rs"]
 mod bridge_recovery;
 #[path = "desktop_input.rs"]
@@ -859,6 +862,8 @@ struct TargetState {
 }
 
 struct State {
+    file_drops: bridge_file_drop::Drops,
+    maintenance_started: bool,
     #[cfg(feature = "vector-audio")]
     audio_drains: HashMap<(u64, [u8; 16]), native_audio::PendingDrain>,
     #[cfg(feature = "vector-audio")]
@@ -1490,6 +1495,16 @@ impl VirtualVivid {
                     "presenter connection capacity overflows usize",
                 )
             })?;
+        if config
+            .supported_profiles
+            .iter()
+            .any(|p| matches!(p.as_str(), registry::FILE_DROP | registry::FILE_DROP_PATH))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "terminating file drops require a live relay",
+            ));
+        }
         config.supported_profiles.sort();
         config.supported_profiles.dedup();
         if !config.overlay
@@ -1552,6 +1567,8 @@ impl VirtualVivid {
         let mut presenter = [0_u8; 16];
         getrandom::fill(&mut presenter).map_err(io::Error::other)?;
         let state = Arc::new(Mutex::new(State {
+            file_drops: Default::default(),
+            maintenance_started: false,
             #[cfg(feature = "vector-audio")]
             audio_drains: HashMap::new(),
             #[cfg(feature = "vector-audio")]
@@ -1640,6 +1657,7 @@ impl VirtualVivid {
         };
         if needs_maintenance {
             desktop_input::start_maintenance(state.clone(), shutdown.clone())?;
+            lock(&state).maintenance_started = true;
         }
         thread::Builder::new()
             .name("vivid-presenter-listener".into())
@@ -1936,6 +1954,7 @@ impl VirtualVivid {
 }
 
 fn announce_target_change(state: &mut State, pane: PaneId, target: &TargetState, reason_mask: u64) {
+    bridge_file_drop::retire_target(state, pane);
     let owners: Vec<_> = state
         .sessions
         .iter()
@@ -1978,6 +1997,12 @@ impl VirtualVivid {
         Ok(1)
     }
 
+    /// Records the location of a verified terminal anchor in its owning pane.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the authenticated session disappears between marker verification and insertion
+    /// while the presenter lock is held.
     pub fn observe_marker(
         &self,
         pane: PaneId,
@@ -3594,21 +3619,7 @@ fn handle_connection(
                 Ok(())
             }
         }
-        ConnectionKind::FileTransfer => {
-            let writer = reader.writer();
-            let first = reader.read_record(ConnectionKind::FileTransfer)?;
-            writer.write_record(
-                messages::ERROR,
-                first.object_id,
-                &protocol_error(
-                    0,
-                    messages::ERROR_UNSUPPORTED_PROFILE,
-                    true,
-                    "file-drop-v1 is not implemented by this presenter",
-                )?,
-            )?;
-            Ok(())
-        }
+        ConnectionKind::FileTransfer => bridge_file_drop::serve(&mut reader, state),
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "unsupported Vivid connection kind",
@@ -5549,6 +5560,15 @@ fn dispatch_control_for_connection(
         }
     }
     let reply = match record.record_type {
+        messages::SET_FILE_DROP_BINDING
+        | messages::ACCEPT_FILE_DROP
+        | messages::CANCEL_FILE_DROP
+        | messages::QUERY_FILE_DROP
+        | messages::ADVANCE_FILE_TRANSFER => {
+            let (kind, object, fields) =
+                bridge_file_drop::control(&mut state, session_id, record, &value)?;
+            (kind, object, Envelope::new(request_id, fields).encode())
+        }
         messages::CREATE_SESSION_LEASE => {
             let payload = pane_leases::create(&mut state, session_id, record.object_id, &value)?;
             (
@@ -5667,6 +5687,7 @@ fn dispatch_control_for_connection(
                 )
                 .map_err(|_| ControlError::state("stale surface revision or generation"))?;
             if updated.generation != state.surfaces[&key].state.generation {
+                bridge_file_drop::retire_surface(&mut state, key);
                 desktop_input::invalidate_surface(&mut state, key, 4);
                 for (track_key, track) in &mut state.tracks {
                     if track_key.surface == key {
@@ -9224,6 +9245,7 @@ fn cancel_overlay_host_requests(state: &mut State, matches: impl Fn(BridgeSurfac
 }
 
 fn remove_surface_children(state: &mut State, surface: SurfaceKey) {
+    bridge_file_drop::retire_surface(state, surface);
     if let Ok(id) = super::overlay_host::owner(surface.session)
         .context(surface.context)
         .and_then(|context| context.surface(surface.surface))
@@ -9310,6 +9332,7 @@ fn retire_pane_sessions(state: &mut State, pane: PaneId) {
 }
 
 fn cleanup_session(state: &mut State, session: u64) {
+    bridge_file_drop::retire_session(state, session);
     pane_leases::retire_children(state, session);
     cancel_overlay_host_requests(state, |key| key.producer == session);
     desktop_input::revoke(state, session, 5, true);
@@ -9357,6 +9380,7 @@ fn suspend_session(
     session_id: u64,
     lease_key: LeaseKey,
 ) -> Option<(LeaseKey, u64, Instant)> {
+    bridge_file_drop::retire_session(state, session_id);
     #[cfg(feature = "vector-render")]
     state.overlays.suspend_native(session_id);
     cancel_overlay_host_requests(state, |key| key.producer == session_id);
@@ -9494,6 +9518,7 @@ fn spawn_lease_expiry(
 }
 
 fn detach_session(state: &mut State, session: u64) {
+    bridge_file_drop::retire_session(state, session);
     pane_leases::retire_children(state, session);
     cancel_overlay_host_requests(state, |key| key.producer == session);
     desktop_input::revoke(state, session, 10, true);

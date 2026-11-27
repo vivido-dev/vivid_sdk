@@ -98,6 +98,11 @@ impl OverlayClipboardWrite {
     /// # Errors
     /// Refuses retired requests, expired gestures, changed focus, hidden or stale
     /// geometry, replaced input lanes, session loss, or a failed platform write.
+    ///
+    /// # Panics
+    ///
+    /// A panic in the platform write callback propagates to the caller. Each write handle owns
+    /// one request ID until it is performed or dropped.
     pub fn perform(mut self, write: impl FnOnce(&str) -> io::Result<()>) -> io::Result<()> {
         let id = self.id.take().expect("unconsumed clipboard request");
         let mut state = lock(&self.state);

@@ -45,6 +45,12 @@ impl FileDropBindingGuard {
         self.grant
     }
 
+    /// Build the next enable request for this binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an exhausted epoch, an invalid destination identity, or limits
+    /// outside the protocol bounds.
     #[expect(
         clippy::too_many_arguments,
         reason = "public signature carries the file-drop binding fields; grouping them would break callers"
@@ -83,6 +89,12 @@ impl FileDropBindingGuard {
         Ok(binding)
     }
 
+    /// Build a disable request for the current binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the binding is absent or already disabled, or its epoch is
+    /// exhausted.
     pub fn disable(&mut self) -> io::Result<FileDropBinding> {
         let current = self
             .requested
@@ -109,6 +121,12 @@ impl FileDropBindingGuard {
         Ok(binding)
     }
 
+    /// Apply the presenter’s reply to the outstanding binding request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unsolicited reply, mismatched owner or epoch, or a grant
+    /// inconsistent with the requested destination or limits.
     pub fn handle_bound(&mut self, grant: FileDropGrant) -> io::Result<()> {
         let requested = self
             .requested
@@ -222,6 +240,11 @@ impl IncomingFileTransfer {
     /// A transfer connection is read from a dedicated worker by every binding, and a peer that
     /// stops sending must not pin that worker forever. Native socket transports honour the
     /// deadline at the socket; anything else reports `Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an offline reader, an unsupported transport or a failed deadline
+    /// update.
     pub fn set_read_deadline(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         let reader = self.reader.as_mut().ok_or_else(|| {
             io::Error::new(
@@ -232,6 +255,12 @@ impl IncomingFileTransfer {
         reader.set_read_deadline(timeout)
     }
 
+    /// Read and validate the next data, finish or abort record for this transfer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on an offline reader, transport failure, presenter refusal, unexpected
+    /// record, invalid identity, offset, credit or length.
     pub fn read_event(&mut self) -> io::Result<IncomingFileTransferEvent> {
         let reader = self.reader.as_mut().ok_or_else(|| {
             io::Error::new(
@@ -250,10 +279,12 @@ impl IncomingFileTransfer {
                 let data = file_drop::parse_file_data(&record.body)?;
                 let payload_length = u32::try_from(data.data.len())
                     .map_err(|_| invalid_data("FILE_DATA payload exceeds u32"))?;
-                self.flow.admit(data.offset, payload_length)?;
-                if self.flow.next_offset() > self.request.declared_length {
+                if u64::from(payload_length)
+                    > self.request.declared_length.saturating_sub(data.offset)
+                {
                     return Err(invalid_data("FILE_DATA exceeds the declared file length"));
                 }
+                self.flow.admit(data.offset, payload_length)?;
                 Ok(IncomingFileTransferEvent::Data {
                     offset: data.offset,
                     bytes: data.data.to_vec(),
@@ -286,6 +317,11 @@ impl IncomingFileTransfer {
         }
     }
 
+    /// Advertise cumulative byte and record credit to the sender.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the credit record cannot be encoded or written on this connection.
     pub fn grant(&mut self, maximum_body_bytes: u64, maximum_records: u64) -> io::Result<()> {
         let maximum = MaximumFileData {
             transfer_id: self.request.transfer_id,
@@ -303,6 +339,12 @@ impl IncomingFileTransfer {
         Ok(())
     }
 
+    /// Send the terminal result for this transfer generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale transfer identity, an unnegotiated committed path, an
+    /// invalid result or a failed write.
     pub fn send_result(&self, result: &FileResult) -> io::Result<()> {
         self.validate_generation(result.transfer_id, result.transfer_generation)?;
         // A presenter that never negotiated the profile rejects key 5 outright, which would fail
@@ -323,6 +365,11 @@ impl IncomingFileTransfer {
         Ok(())
     }
 
+    /// Abort this transfer generation at its current read offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the abort record cannot be encoded or written.
     pub fn abort(&self, reason: u64) -> io::Result<()> {
         let abort = FileTransferAbort {
             transfer_id: self.request.transfer_id,
@@ -355,7 +402,206 @@ impl IncomingFileTransfer {
     }
 }
 
+/// File-transfer operations on one authenticated producer session.
+///
+/// A worker may wait on its independent bulk connection while the session owner continues
+/// to drive media and input. Dropping the owning session revokes this handle.
+#[derive(Clone)]
+pub struct FileDropReceiver {
+    control: ControlPlane,
+    lifecycle: Arc<SessionLifecycle>,
+    next_request_id: Arc<std::sync::atomic::AtomicU64>,
+    session_id: u64,
+    channel_key: vivid_protocol::auth::Secret32,
+    bulk: Option<vivid_protocol::wire::Endpoint>,
+    connection_factory: Option<Arc<dyn ConnectionFactory>>,
+    trace_dir: Option<std::path::PathBuf>,
+    enabled: bool,
+    paths: bool,
+    control_deadline: Option<Duration>,
+}
+
+impl std::fmt::Debug for FileDropReceiver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileDropReceiver")
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Session {
+    /// Returns a worker handle scoped to this authenticated session.
+    #[must_use]
+    pub fn file_drop_receiver(&self) -> FileDropReceiver {
+        self.file_receiver(Some(Duration::from_secs(5)))
+    }
+
+    fn file_receiver(&self, control_deadline: Option<Duration>) -> FileDropReceiver {
+        FileDropReceiver {
+            control_deadline,
+            control: self.control.clone(),
+            lifecycle: Arc::clone(&self.lifecycle),
+            next_request_id: Arc::clone(&self.next_request_id),
+            session_id: self.info.session_id,
+            channel_key: self.channel_key.clone(),
+            bulk: self.endpoints.bulk.clone(),
+            connection_factory: self.connection_factory.clone(),
+            trace_dir: self.trace_dir.clone(),
+            enabled: self.supports(FILE_DROP),
+            paths: self.supports(FILE_DROP_PATH),
+        }
+    }
+    /// See [`FileDropReceiver::set_file_drop_binding`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a closed session, missing file-drop profile, invalid request,
+    /// presenter refusal, transport failure or malformed grant.
+    pub fn set_file_drop_binding(
+        &self,
+        binding: &FileDropBinding,
+        metadata: &RequestMetadata,
+    ) -> io::Result<FileDropGrant> {
+        self.file_receiver(None)
+            .set_file_drop_binding(binding, metadata)
+    }
+
+    /// See [`FileDropReceiver::accept_file_drop`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session cannot issue the request, the acceptance is invalid or
+    /// refused, or the presenter returns an invalid acceptance reply.
+    pub fn accept_file_drop(
+        &self,
+        acceptance: AcceptFileDrop,
+        metadata: &RequestMetadata,
+    ) -> io::Result<FileDropAccepted> {
+        self.file_receiver(None)
+            .accept_file_drop(acceptance, metadata)
+    }
+
+    /// Confirms acceptance or reconciles a lost reply before opening a bulk connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the session, timeout and status-validation errors described by
+    /// [`FileDropReceiver::confirm_file_drop_acceptance`].
+    pub fn confirm_file_drop_acceptance(
+        &self,
+        acceptance: AcceptFileDrop,
+        metadata: &RequestMetadata,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        self.file_receiver(None)
+            .confirm_file_drop_acceptance(acceptance, metadata, timeout)
+    }
+
+    /// See [`FileDropReceiver::cancel_file_drop`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session cannot issue the cancellation or the presenter refuses
+    /// it or returns an invalid reply.
+    pub fn cancel_file_drop(
+        &self,
+        cancellation: CancelFileDrop,
+        metadata: &RequestMetadata,
+    ) -> io::Result<()> {
+        self.file_receiver(None)
+            .cancel_file_drop(cancellation, metadata)
+    }
+
+    /// See [`FileDropReceiver::advance_file_transfer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session cannot issue the request, the advance is invalid or
+    /// refused, or the reply is malformed.
+    pub fn advance_file_transfer(
+        &self,
+        advance: AdvanceFileTransfer,
+        metadata: &RequestMetadata,
+    ) -> io::Result<file_drop::FileTransferAdvanced> {
+        self.file_receiver(None)
+            .advance_file_transfer(advance, metadata)
+    }
+
+    /// See [`FileDropReceiver::query_file_drop`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an offline session, an unavailable or refused query, or a reply
+    /// that cannot be decoded for this drop.
+    pub fn query_file_drop(
+        &self,
+        query: QueryFileDrop,
+        metadata: &RequestMetadata,
+    ) -> io::Result<FileDropStatus> {
+        self.file_receiver(None).query_file_drop(query, metadata)
+    }
+
+    /// See [`FileDropReceiver::open_incoming_file_transfer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a closed session, missing profile, invalid resume offset or credit,
+    /// nonce generation failure, or unsuccessful transport establishment or authentication.
+    pub fn open_incoming_file_transfer(
+        &self,
+        request: IncomingFileTransferRequest,
+    ) -> io::Result<IncomingFileTransfer> {
+        self.file_receiver(None)
+            .open_incoming_file_transfer(request)
+    }
+}
+
+impl FileDropReceiver {
+    fn next_request(&self) -> io::Result<u64> {
+        crate::session::allocate_request_id(&self.next_request_id)
+    }
+
+    fn request(
+        &self,
+        kind: u16,
+        object: u64,
+        payload: messages::PayloadMap,
+        metadata: &RequestMetadata,
+    ) -> io::Result<Option<vivid_protocol::wire::Record>> {
+        let id = self.next_request()?;
+        let mut envelope = messages::Envelope::correlated(id, payload)?;
+        metadata.apply(&mut envelope)?;
+        let expected = match kind {
+            records::SET_FILE_DROP_BINDING => records::FILE_DROP_BOUND,
+            records::ACCEPT_FILE_DROP => records::FILE_DROP_ACCEPTED,
+            records::CANCEL_FILE_DROP => records::OK,
+            records::ADVANCE_FILE_TRANSFER => records::FILE_TRANSFER_ADVANCED,
+            records::QUERY_FILE_DROP => records::FILE_DROP_STATUS,
+            _ => return Err(invalid_input("unsupported file control request")),
+        };
+        let reply = self.control.request_wait(
+            id,
+            kind,
+            object,
+            &envelope.encode()?,
+            self.control_deadline.map(|timeout| (timeout, expected)),
+        )?;
+        if let Some(record) = &reply {
+            if record.record_type == messages::ERROR {
+                return Err(presenter_error(&record.body)?);
+            }
+            if messages::decode_control(&record.body)?.request_id != id {
+                return Err(invalid_data("file control reply has another request ID"));
+            }
+        }
+        Ok(reply)
+    }
+    /// Request a destination binding and its effective limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a closed session, missing file-drop profile, invalid request,
+    /// presenter refusal, transport failure or malformed grant.
     pub fn set_file_drop_binding(
         &self,
         binding: &FileDropBinding,
@@ -367,8 +613,6 @@ impl Session {
             binding.surface_id,
             binding.payload()?,
             metadata,
-            None,
-            None,
         )?;
         if let Some(record) = reply {
             expect_record(&record, records::FILE_DROP_BOUND, binding.surface_id)?;
@@ -380,6 +624,12 @@ impl Session {
         Ok(offline_grant(binding))
     }
 
+    /// Accept an offer and allocate an independent bulk transfer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session cannot issue the request, the acceptance is invalid or
+    /// refused, or the presenter returns an invalid acceptance reply.
     pub fn accept_file_drop(
         &self,
         acceptance: AcceptFileDrop,
@@ -391,8 +641,6 @@ impl Session {
             acceptance.binding.drop_id,
             acceptance.payload()?,
             metadata,
-            None,
-            None,
         )?;
         if let Some(record) = reply {
             expect_record(
@@ -505,6 +753,12 @@ impl Session {
         Ok(())
     }
 
+    /// Cancel the offer identified by its binding tuple.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session cannot issue the cancellation or the presenter refuses
+    /// it or returns an invalid reply.
     pub fn cancel_file_drop(
         &self,
         cancellation: CancelFileDrop,
@@ -516,8 +770,6 @@ impl Session {
             cancellation.binding.drop_id,
             cancellation.payload()?,
             metadata,
-            None,
-            None,
         )?;
         if let Some(record) = reply {
             if record.record_type == messages::OK {
@@ -538,6 +790,12 @@ impl Session {
         Ok(())
     }
 
+    /// Request a replacement connection generation at a committed offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session cannot issue the request, the advance is invalid or
+    /// refused, or the reply is malformed.
     pub fn advance_file_transfer(
         &self,
         advance: AdvanceFileTransfer,
@@ -549,8 +807,6 @@ impl Session {
             advance.transfer_id,
             advance.payload()?,
             metadata,
-            None,
-            None,
         )?;
         if let Some(record) = reply {
             expect_record(
@@ -571,6 +827,12 @@ impl Session {
         })
     }
 
+    /// Read the state and final basename of this drop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an offline session, an unavailable or refused query, or a reply
+    /// that cannot be decoded for this drop.
     pub fn query_file_drop(
         &self,
         query: QueryFileDrop,
@@ -583,8 +845,6 @@ impl Session {
                 query.drop_id,
                 query.payload()?,
                 metadata,
-                None,
-                None,
             )?
             .ok_or_else(|| {
                 io::Error::new(
@@ -599,6 +859,12 @@ impl Session {
         )?)
     }
 
+    /// Open the authenticated bulk lane for an accepted generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a closed session, missing profile, invalid resume offset or credit,
+    /// nonce generation failure, or unsuccessful transport establishment or authentication.
     pub fn open_incoming_file_transfer(
         &self,
         request: IncomingFileTransferRequest,
@@ -612,7 +878,7 @@ impl Session {
         let mut nonce = [0; file_drop::FILE_TRANSFER_NONCE_BYTES];
         random_bytes(&mut nonce)?;
         let mut open = FileTransferOpen {
-            session_id: self.info.session_id,
+            session_id: self.session_id,
             context_id: request.context_id,
             surface_id: request.surface_id,
             producer_epoch: request.producer_epoch,
@@ -647,8 +913,7 @@ impl Session {
             factory.open(ConnectionKind::FileTransfer, Some(LaneClass::Bulk))?
         } else {
             Connection::open(
-                self.endpoints
-                    .bulk
+                self.bulk
                     .as_ref()
                     .ok_or_else(|| invalid_input("missing Vivid bulk endpoint"))?,
                 ConnectionKind::FileTransfer,
@@ -686,7 +951,7 @@ impl Session {
             reader,
             writer,
             request,
-            committed_path_allowed: self.supports(FILE_DROP_PATH),
+            committed_path_allowed: self.paths,
             flow: FileTransferFlow::new(
                 request.transfer_generation,
                 request.resume_offset,
@@ -700,7 +965,7 @@ impl Session {
 
     fn require_file_drop_profile(&self) -> io::Result<()> {
         self.lifecycle.ensure_active()?;
-        if self.supports(FILE_DROP) {
+        if self.enabled {
             Ok(())
         } else {
             Err(io::Error::new(

@@ -129,6 +129,25 @@ mod platform {
         }
     }
 
+    /// Waits for input or closure on a Unix stream without changing kernel socket timeouts.
+    ///
+    /// # Errors
+    /// Returns the poll error, including an interrupted wait.
+    pub fn wait_unix_readable(stream: &UnixStream, timeout: Duration) -> io::Result<bool> {
+        let mut descriptor = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = i32::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+        // SAFETY: descriptor is a writable pollfd and stream keeps the descriptor live.
+        match unsafe { libc::poll(&raw mut descriptor, 1, ms) } {
+            -1 => Err(io::Error::last_os_error()),
+            0 => Ok(false),
+            _ => Ok(true),
+        }
+    }
+
     /// A local automation connection with blocking reads and explicit shutdown.
     pub struct LocalStream(UnixStream);
 
@@ -221,7 +240,10 @@ mod platform {
     }
 
     /// Refuse a peer that is not the effective user running this process.
-    fn require_peer_owner(stream: &UnixStream) -> io::Result<()> {
+    ///
+    /// # Errors
+    /// Returns an error when credentials cannot be read or the effective owners differ.
+    pub fn require_peer_owner(stream: &UnixStream) -> io::Result<()> {
         let peer = peer_uid(stream.as_raw_fd())?;
         // SAFETY: geteuid has no preconditions.
         let owner = unsafe { libc::geteuid() };
@@ -1019,9 +1041,9 @@ mod platform {
     }
 }
 
-#[cfg(unix)]
-pub use platform::peer_uid;
 pub use platform::{LocalListener, LocalStream};
+#[cfg(unix)]
+pub use platform::{peer_uid, require_peer_owner, wait_unix_readable};
 
 // Debug omits user content and native resources, and never acquires application locks.
 impl std::fmt::Debug for LocalListener {

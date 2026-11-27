@@ -198,7 +198,14 @@ impl SocketListener {
     fn accept_ready(&self) -> io::Result<Transport> {
         match &self.kind {
             Bound::Tcp(listener) => {
-                let (stream, _) = listener.accept()?;
+                let (stream, peer) = listener.accept()?;
+                if !matches!(peer, std::net::SocketAddr::V4(peer) if *peer.ip() == std::net::Ipv4Addr::LOCALHOST)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "presenter requires an exact IPv4 loopback peer",
+                    ));
+                }
                 #[cfg(any(unix, windows))]
                 let stream = TcpStream::from(stream);
                 stream.set_nonblocking(false)?;
@@ -209,19 +216,60 @@ impl SocketListener {
                 let (stream, _) = listener.accept()?;
                 let stream = std::os::unix::net::UnixStream::from(stream);
                 stream.set_nonblocking(false)?;
-                let reader = stream.try_clone()?;
-                let deadline = stream.try_clone()?;
-                let cancel = stream.try_clone()?;
-                Ok(Transport::new(
-                    Box::new(reader),
-                    Box::new(stream),
-                    ConnectionCancel::new(move || {
-                        let _ = cancel.shutdown(Shutdown::Both);
-                    }),
-                    Arc::new(move |timeout| deadline.set_read_timeout(timeout)),
-                ))
+                vivid_local_control::require_peer_owner(&stream)?;
+                Transport::from_unix(stream)
             }
         }
+    }
+}
+
+#[cfg(unix)]
+struct UnixReader {
+    stream: std::os::unix::net::UnixStream,
+    timeout: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
+}
+
+#[cfg(unix)]
+impl io::Read for UnixReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let timeout = *self.timeout.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(wait) = timeout
+            && !vivid_local_control::wait_unix_readable(&self.stream, wait)?
+        {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.read(buffer)
+    }
+}
+
+#[cfg(unix)]
+impl Transport {
+    /// Wraps a connected blocking Unix socket with cancellable reads and handshake deadlines.
+    /// The caller checks peer credentials before handing over the socket.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the socket handles cannot be duplicated.
+    pub fn from_unix(stream: std::os::unix::net::UnixStream) -> io::Result<Self> {
+        let reader = stream.try_clone()?;
+        let cancel = stream.try_clone()?;
+        let timeout = Arc::new(std::sync::Mutex::new(None));
+        Ok(Self::new(
+            Box::new(UnixReader {
+                stream: reader,
+                timeout: Arc::clone(&timeout),
+            }),
+            Box::new(stream),
+            ConnectionCancel::new(move || {
+                let _ = cancel.shutdown(Shutdown::Both);
+            }),
+            Arc::new(move |duration| {
+                *timeout.lock().unwrap_or_else(|e| e.into_inner()) = duration;
+                Ok(())
+            }),
+        ))
     }
 }
 

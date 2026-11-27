@@ -121,6 +121,10 @@ impl Script {
     }
 
     /// Arm a fault. Faults compose: arming two drops of the same record type drops twice.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a test thread panicked while holding the script lock.
     pub fn arm(&self, fault: Fault) -> &Self {
         self.state.lock().expect("script").arm(fault);
         self

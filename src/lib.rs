@@ -131,7 +131,7 @@ pub use controller::{
 };
 pub use desktop::DesktopSession;
 pub use file_drop::{
-    FileDropBindingGuard, IncomingFileTransfer, IncomingFileTransferEvent,
+    FileDropBindingGuard, FileDropReceiver, IncomingFileTransfer, IncomingFileTransferEvent,
     IncomingFileTransferRequest,
 };
 pub use guard::{ActiveGrant, DesktopPreconditions, InputBindingGuard, InputQueue};

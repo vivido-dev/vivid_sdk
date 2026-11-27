@@ -54,6 +54,10 @@ impl FakeAdmin {
     }
 
     /// How many leases are currently live.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a test thread panicked while holding the administrative state lock.
     pub fn live_leases(&self) -> usize {
         self.state
             .lock()

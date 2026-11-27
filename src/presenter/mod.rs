@@ -59,12 +59,12 @@ pub use service::overlay_presentations::{
     OverlayPresentationRoute,
 };
 pub use service::{
-    AudioSourceConfig, BridgeProjection, CaptureContent, CaptureLayer, ClipRect, GatewayLeaseReady,
-    KeyframeRequestOutcome, MediaEvent, NodeConfig, OuterMediaProjection, OverlayDocumentTarget,
-    PaneCapture, PaneMediaSummary, PaneTrackSummary, PlayRequest, ProducerId, ProjectionSnapshot,
-    RetainedRaster, SceneNode, SceneNodeConfig, SemanticDescriptor, SkipReason, SkippedSource,
-    SnapshotOverlayWindow, SnapshotSource, SnapshotSurface, SourceDescriptor, SourceKey,
-    VirtualVivid,
+    AudioSourceConfig, BridgeFileDropBinding, BridgeFileDropOffer, BridgeProjection,
+    CaptureContent, CaptureLayer, ClipRect, GatewayLeaseReady, KeyframeRequestOutcome, MediaEvent,
+    NodeConfig, OuterMediaProjection, OverlayDocumentTarget, PaneCapture, PaneMediaSummary,
+    PaneTrackSummary, PlayRequest, ProducerId, ProjectionSnapshot, RetainedRaster, SceneNode,
+    SceneNodeConfig, SemanticDescriptor, SkipReason, SkippedSource, SnapshotOverlayWindow,
+    SnapshotSource, SnapshotSurface, SourceDescriptor, SourceKey, VirtualVivid,
 };
 pub use socket::SocketListener;
 pub use transport::{Reader, Writer};

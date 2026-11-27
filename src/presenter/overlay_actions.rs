@@ -639,6 +639,11 @@ impl OverlayActionRequest {
     /// Center rechecks the captured viewport revision. Close requires window control
     /// authority and no input grant. This authorizes one dispatch, not its outcome
     /// or any subsequent input.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a validated action disappears from the admission table while this call holds the
+    /// presenter lock.
     pub fn claim(self) -> bool {
         let (Some(state), Some(scope)) = (self.state.upgrade(), self.scope.upgrade()) else {
             return false;

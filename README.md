@@ -239,6 +239,17 @@ owner-qualified `DesktopInputTarget`; selection alone never grants input. See
 [desktop presenter input](docs/DESKTOP-INPUT.md) for admission, revocation,
 generation, reconnect, and producer injection requirements.
 
+A terminating gateway enables inner file-drop negotiation with
+`VirtualVivid::enable_file_drop_relay(true)` once its attached foreground can
+complete the outer copy. The gateway selects the visible destination from
+`file_drop_bindings()` and passes that complete descriptor, a basename and
+validated bytes to `offer_file_drop()`. Each grant admits one file of up to
+1 MiB. A producer can retain two files across grants so an accepted copy can
+finish when the focused destination changes. Poll `file_drop_result()` for the
+terminal code and committed basename. Detaching the foreground disables the
+relay and cancels outstanding copies. Each hop authenticates and accounts for
+its own bulk connection. [Presenter implementation](src/presenter/bridge_file_drop.rs)
+
 See [MIGRATING-1.1-TO-1.5.md](MIGRATING-1.1-TO-1.5.md) for the old-to-new API mapping.
 
 ## Physical playback observations

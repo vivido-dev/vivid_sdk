@@ -47,6 +47,26 @@ pub enum TargetKind {
 }
 
 impl TargetKind {
+    fn validate(self) -> io::Result<()> {
+        let valid = match self {
+            Self::Terminal { columns, rows } => {
+                columns != 0
+                    && rows != 0
+                    && columns.checked_mul(10).is_some()
+                    && rows.checked_mul(20).is_some()
+            }
+            Self::Desktop { width, height } => width != 0 && height != 0,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target has a zero or overflowing pixel extent",
+            ))
+        }
+    }
+
     fn profile(self) -> &'static str {
         match self {
             Self::Terminal { .. } => registry::TERMINAL_SURFACE,
@@ -58,14 +78,20 @@ impl TargetKind {
     /// fixed 8x16 size so a test's geometry is arithmetic rather than font-dependent.
     fn overlay_width(self) -> u32 {
         match self {
-            Self::Terminal { columns, .. } => (columns as u32).saturating_mul(8).max(1),
+            Self::Terminal { columns, .. } => u32::try_from(columns)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(8)
+                .max(1),
             Self::Desktop { width, .. } => width.max(1),
         }
     }
 
     fn overlay_height(self) -> u32 {
         match self {
-            Self::Terminal { rows, .. } => (rows as u32).saturating_mul(16).max(1),
+            Self::Terminal { rows, .. } => u32::try_from(rows)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(16)
+                .max(1),
             Self::Desktop { height, .. } => height.max(1),
         }
     }
@@ -217,17 +243,31 @@ impl TestPresenter {
     ///
     /// Each session gets its own numeric ID space, which lets two owners deliberately reuse the
     /// same object numbers — the only way to catch a scoped-identity bug.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for zero or overflowing dimensions, or failure to start the listener or thread.
     pub fn start(columns: u64, rows: u64) -> io::Result<Self> {
         Self::start_with(TargetKind::Terminal { columns, rows }, Script::new())
     }
 
     /// Start a presenter presenting a desktop of the given logical size.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for zero dimensions, or failure to start the listener or its serving thread.
     pub fn start_desktop(width: u32, height: u32) -> io::Result<Self> {
         Self::start_with(TargetKind::Desktop { width, height }, Script::new())
     }
 
     /// Start a presenter with a target and an armed fault script.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for zero or overflowing dimensions, an unavailable loopback socket,
+    /// or failure to start the serving thread.
     pub fn start_with(kind: TargetKind, script: Script) -> io::Result<Self> {
+        kind.validate()?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let endpoint = format!("tcp:{}", listener.local_addr()?);
         let shared = Arc::new(Mutex::new(Shared::default()));
@@ -287,27 +327,51 @@ impl TestPresenter {
     }
 
     /// Input bindings this presenter observed on the interactive lane, in arrival order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn input_bindings(&self) -> Vec<ObservedBinding> {
         self.shared.lock().expect("shared").input_bindings.clone()
     }
 
     /// Interactive lane generations this presenter accepted, in arrival order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn lanes(&self) -> Vec<u64> {
         self.shared.lock().expect("shared").lanes.clone()
     }
 
+    /// The loopback control endpoint for this test session.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
+    /// Control requests in the order the presenter received them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn observed(&self) -> Vec<Observed> {
         self.shared.lock().expect("shared").observed.clone()
     }
 
+    /// Media channel observations for tracks opened by the producer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn channels(&self) -> Vec<TrackChannelLog> {
         self.shared.lock().expect("shared").channels.clone()
     }
 
+    /// Track destruction observations, including whether transport EOF arrived first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn destroys(&self) -> Vec<DestroyObservation> {
         self.shared.lock().expect("shared").destroys.clone()
     }
@@ -316,13 +380,26 @@ impl TestPresenter {
     ///
     /// The generation advances before the announcement is written, so a commit already planned
     /// against the previous target is rejected as stale until the producer catches up.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for zero or overflowing dimensions, an exhausted target generation,
+    /// or failure to encode or write the announcement to the control connection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fault script, target, control writer or sequence mutex is poisoned.
     pub fn change_target(&self, kind: TargetKind, settled: bool) -> io::Result<()> {
         if self.script.state.lock().expect("script").target_frozen() {
             return Ok(());
         }
+        kind.validate()?;
         let target = {
             let mut guard = self.target.lock().expect("target");
-            guard.generation += 1;
+            guard.generation = guard
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("target generation exhausted"))?;
             guard.kind = kind;
             *guard
         };
@@ -336,11 +413,28 @@ impl TestPresenter {
     }
 
     /// Resize a terminal target, the common case for a terminal producer's regressions.
+    ///
+    /// # Errors
+    ///
+    /// Returns the control error from [`change_target`](Self::change_target).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fault script, target, control writer or sequence mutex is poisoned.
     pub fn resize_terminal(&self, columns: u64, rows: u64, settled: bool) -> io::Result<()> {
         self.change_target(TargetKind::Terminal { columns, rows }, settled)
     }
 
     /// Revoke the current input grant, as focus loss or local policy would.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no recorded grant, its termination cannot be encoded, or the
+    /// interactive lane is unavailable.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shared presenter state or the interactive lane writer is poisoned.
     pub fn revoke_input(&self, reason: u64) -> io::Result<()> {
         let binding = self
             .shared
@@ -355,6 +449,15 @@ impl TestPresenter {
     }
 
     /// Push an uncorrelated `TRACK_LOST` for a complete owner identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the loss event cannot be encoded or written to an open control
+    /// connection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the control writer or sequence mutex is poisoned.
     pub fn lose_track(&self, context_id: u64, surface_id: u64, track_id: u64) -> io::Result<()> {
         let body = Envelope::new(
             0,
@@ -376,16 +479,28 @@ impl TestPresenter {
     // ---- headless overlays -----------------------------------------------------------------
 
     /// Every display list this presenter accepted, keyed by the window that published it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn overlay_scenes(&self) -> Vec<crate::testing::overlay::PresentedScene> {
         self.shared.lock().expect("shared").overlays.scenes()
     }
 
     /// Retained images still reachable by a future scene.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn overlay_assets(&self) -> Vec<crate::testing::overlay::RetainedAsset> {
         self.shared.lock().expect("shared").overlays.assets()
     }
 
     /// The environment this presenter reports to a producer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn overlay_environment(&self) -> vivid_protocol::overlay::wire::Environment {
         self.shared
             .lock()
@@ -396,6 +511,10 @@ impl TestPresenter {
     }
 
     /// Change the environment, as a font or theme change would.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shared presenter state or the interactive lane writer is poisoned.
     pub fn set_overlay_environment(&self, environment: vivid_protocol::overlay::wire::Environment) {
         {
             let mut guard = self.shared.lock().expect("shared");
@@ -406,6 +525,10 @@ impl TestPresenter {
 
     /// Clipboard text this presenter accepted, in acceptance order. A refused write leaves no
     /// trace here, so an assertion on this is an assertion that the guard allowed it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn overlay_clipboard(&self) -> Vec<String> {
         self.shared
             .lock()
@@ -417,6 +540,10 @@ impl TestPresenter {
 
     /// The semantic tree this presenter holds for the only window that has one, as the
     /// accessibility adapter would read it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn overlay_semantics(&self) -> Option<vivid_protocol::overlay::Semantics> {
         let guard = self.shared.lock().expect("shared");
         guard
@@ -428,11 +555,24 @@ impl TestPresenter {
     }
 
     /// Where the focused editor last said its caret was, with the revision it said it at.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn overlay_editor_caret(&self) -> Option<(u64, Option<vivid_protocol::vector::Rect>)> {
         self.shared.lock().expect("shared").overlays.editor_caret(1)
     }
 
     /// Deliver an assistive-technology action for a node, exactly as the adapter would.
+    ///
+    /// # Errors
+    ///
+    /// The headless adapter returns its local routing decision as `Ok`. Delivery on the
+    /// interactive lane is best effort.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shared presenter state or the interactive lane writer is poisoned.
     pub fn overlay_accessibility_action(
         &self,
         node: u64,
@@ -454,11 +594,19 @@ impl TestPresenter {
     }
 
     /// The cursor the currently hovered overlay region asks for, as the display layer sees it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn overlay_cursor(&self) -> Option<vivid_protocol::vector::CursorShape> {
         self.shared.lock().expect("shared").overlays.cursor(1)
     }
 
     /// Whether any overlay window currently holds focus.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread panicked while holding the shared presenter state.
     pub fn overlay_focused(&self) -> bool {
         self.shared
             .lock()
@@ -469,6 +617,14 @@ impl TestPresenter {
     }
 
     /// Replace the overlay viewport, as a pane resize or DPI change would.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either dimension cannot be represented as a protocol scalar.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shared presenter state or the interactive lane writer is poisoned.
     pub fn set_overlay_viewport(&self, width: f64, height: f64, scale: u32) -> io::Result<()> {
         {
             let mut guard = self.shared.lock().expect("shared");
@@ -486,6 +642,14 @@ impl TestPresenter {
     }
 
     /// Deliver a pointer event in viewport logical pixels. `button` is `(button, pressed)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a position outside the representable coordinate range.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shared presenter state or the interactive lane writer is poisoned.
     pub fn overlay_pointer(
         &self,
         x: f64,
@@ -506,6 +670,14 @@ impl TestPresenter {
     }
 
     /// Deliver a wheel delta in viewport logical pixels.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the position or either scroll delta cannot be represented.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shared presenter state or the interactive lane writer is poisoned.
     pub fn overlay_wheel(
         &self,
         x: f64,
@@ -532,6 +704,14 @@ impl TestPresenter {
     }
 
     /// Deliver a pressure sample, as a device that has one reports.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the position or pressure cannot be represented.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shared presenter state or the interactive lane writer is poisoned.
     pub fn overlay_pressure(&self, x: f64, y: f64, pressure: f64) -> io::Result<bool> {
         let position = vivid_protocol::vector::Point::new(x, y).map_err(io::Error::other)?;
         let consumed = self.shared.lock().expect("shared").overlays.pointer(
@@ -546,6 +726,15 @@ impl TestPresenter {
     }
 
     /// Deliver a composition from an input method.
+    ///
+    /// # Errors
+    ///
+    /// The headless adapter returns its local routing decision as `Ok`. Delivery on the
+    /// interactive lane is best effort.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shared presenter state or the interactive lane writer is poisoned.
     pub fn overlay_ime(&self, preedit: &str, selection: Option<(u32, u32)>) -> io::Result<bool> {
         let event = vivid_protocol::overlay::Event::Ime {
             preedit: preedit.to_owned(),
@@ -562,6 +751,15 @@ impl TestPresenter {
     }
 
     /// Deliver a physical key transition. `usage` is a USB HID keyboard-page usage.
+    ///
+    /// # Errors
+    ///
+    /// The headless adapter returns its local routing decision as `Ok`. Delivery on the
+    /// interactive lane is best effort.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shared presenter state or the interactive lane writer is poisoned.
     pub fn overlay_key(&self, usage: u32, down: bool, modifiers: u32) -> io::Result<bool> {
         let event = vivid_protocol::overlay::Event::Key {
             physical: usage,
@@ -581,6 +779,15 @@ impl TestPresenter {
     }
 
     /// Deliver committed text, as a platform text-input path would after a key or an IME commit.
+    ///
+    /// # Errors
+    ///
+    /// The headless adapter returns its local routing decision as `Ok`. Delivery on the
+    /// interactive lane is best effort.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shared presenter state or the interactive lane writer is poisoned.
     pub fn overlay_text(&self, text: &str) -> io::Result<bool> {
         let event = vivid_protocol::overlay::Event::Text(text.to_owned());
         let consumed =
@@ -594,6 +801,15 @@ impl TestPresenter {
     }
 
     /// Gain or lose native pane focus, which cancels gestures and held input state.
+    ///
+    /// # Errors
+    ///
+    /// The headless adapter records focus locally and returns `Ok(())`. Lane notifications are
+    /// best effort.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shared presenter state or the interactive lane writer is poisoned.
     pub fn set_overlay_pane_focus(&self, focused: bool) -> io::Result<()> {
         self.shared
             .lock()
@@ -1881,5 +2097,21 @@ mod tests {
         }
 
         assert_drop_completes(presenter);
+    }
+}
+
+#[cfg(test)]
+mod target_bounds_tests {
+    use super::TestPresenter;
+    use std::io;
+
+    #[test]
+    fn oversized_test_grid_is_refused_before_binding() {
+        for (columns, rows) in [(u64::MAX, 1), (1, u64::MAX)] {
+            let Err(error) = TestPresenter::start(columns, rows) else {
+                panic!("oversized grid accepted")
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 }

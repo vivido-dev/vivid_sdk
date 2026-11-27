@@ -236,6 +236,11 @@ impl OverlayPresentationRoute {
     /// global or retained-byte budget. Retry after downstream progress; no outcome
     /// is resolved by that temporary refusal. Use [`Self::begin_capture`] and retain
     /// its attempt when retrying across possible source lifecycle changes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the presenter accepts an invalid window identity or forwards a frame without
+    /// reserving receipt credit. Both are internal consistency checks.
     pub fn capture(
         &self,
         source: BridgeSourceKey,

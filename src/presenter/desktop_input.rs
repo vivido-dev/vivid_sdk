@@ -309,6 +309,11 @@ impl VirtualVivid {
     ///
     /// # Errors
     /// Returns an error for unknown classes, absent leases or unsupported input.
+    ///
+    /// # Panics
+    ///
+    /// An internal invariant requires the validated lease to remain in the lease table until the
+    /// policy update completes. Both operations hold the same presenter lock.
     pub fn set_lease_desktop_input_classes(
         &self,
         context: u64,
@@ -455,6 +460,12 @@ impl VirtualVivid {
     ///
     /// # Errors
     /// Returns an error for malformed geometry/events, rate exhaustion, or a lost lane.
+    ///
+    /// # Panics
+    ///
+    /// An internal invariant requires validated surface and session IDs to resolve under the same
+    /// state lock. The event decoder bounds key usages and button numbers before they index the
+    /// held-input arrays.
     pub fn send_desktop_input(
         &self,
         target: DesktopInputTarget,
@@ -795,6 +806,7 @@ pub(super) fn start_maintenance(
                     let mut locked = lock(&state);
                     maintain(&mut locked);
                     pane_leases::expire(&mut locked);
+                    super::bridge_file_drop::expire(&mut locked);
                 }
                 thread::sleep(MAINTENANCE_INTERVAL);
             }

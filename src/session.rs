@@ -335,13 +335,14 @@ impl SessionEventReader {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum ControlPlane {
     Live {
         writer: ConnectionWriter,
         pending: Arc<PendingControl>,
     },
     Offline {
-        connection: Mutex<Connection>,
+        connection: Arc<Mutex<Connection>>,
         ended: Arc<OfflineEnd>,
     },
 }
@@ -965,7 +966,7 @@ impl Session {
         };
         Ok(Self {
             control: ControlPlane::Offline {
-                connection: Mutex::new(connection),
+                connection: Arc::new(Mutex::new(connection)),
                 ended: Arc::default(),
             },
             lifecycle: Arc::new(SessionLifecycle::new()),
@@ -1171,11 +1172,7 @@ impl Session {
     }
 
     pub(crate) fn next_request(&self) -> io::Result<u64> {
-        self.next_request_id
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| invalid_data("request ID space exhausted"))
+        allocate_request_id(&self.next_request_id)
     }
 
     pub(crate) fn advance_allocator_past(&self, adopted_id: u64) -> io::Result<()> {
@@ -1185,6 +1182,13 @@ impl Session {
         self.next_id.fetch_max(next, Ordering::Relaxed);
         Ok(())
     }
+}
+
+pub(crate) fn allocate_request_id(ids: &AtomicU64) -> io::Result<u64> {
+    ids.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.checked_add(1)
+    })
+    .map_err(|_| invalid_data("request ID space exhausted"))
 }
 
 impl Drop for Session {
