@@ -202,10 +202,13 @@ function vivid.monotonic() end
 ---Discovery reads `VIVID_ENDPOINT_CONTROL`, the optional lane endpoints, and `VIVID_ROOT_SECRET`
 ---when the corresponding field is absent. Prefer the environment for the secret: a value passed
 ---here has crossed Lua.
+---@alias vivid_sdk.WireInteger integer|string
+
 ---@class vivid_sdk.ConnectOptions
 ---@field dry_run boolean? Connect in-process against the offline contract.
 ---@field desktop boolean? The desktop producer profile set.
 ---@field trace_dir string? Record metadata-only NDJSON traces in this new directory.
+---@field maximum_control_body integer? Negotiated control-record body limit in bytes.
 ---@field endpoint_control string?
 ---@field endpoint_interactive string?
 ---@field endpoint_realtime string?
@@ -281,8 +284,8 @@ function vivid.establish_desktop(session, surface, video, audio) end
 ---@field scale_numerator integer?
 ---@field scale_denominator integer?
 ---@field rotation integer?
----@field context_id integer? Default: the session's root context.
----@field surface_id integer? Default: a freshly allocated ID.
+---@field context_id vivid_sdk.WireInteger? Default: the session's root context.
+---@field surface_id vivid_sdk.WireInteger? Default: a freshly allocated ID.
 ---@field desktop_parameters vivid_sdk.DesktopParameters?
 
 ---Claims every track kind may state. Unset claims are the SDK builder's; state them only to
@@ -291,7 +294,7 @@ function vivid.establish_desktop(session, surface, video, audio) end
 ---@field slot integer?
 ---@field mode integer? Default `TRACK_MODE_LIVE`.
 ---@field lane integer? Default `LANE_BULK`, or `LANE_REALTIME` for audio.
----@field track_id integer?
+---@field track_id vivid_sdk.WireInteger?
 ---@field maximum_rate_millihertz integer?
 ---@field maximum_encoded_bits_per_second integer?
 
@@ -351,9 +354,9 @@ function vivid.establish_desktop(session, surface, video, audio) end
 ---The resolved configuration the SDK builders produce, as `build_track_config` returns it.
 ---@class vivid_sdk.TrackConfiguration
 ---@field kind string
----@field context_id integer
----@field surface_id integer
----@field track_id integer
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
+---@field track_id vivid_sdk.WireInteger
 ---@field slot integer
 ---@field mode integer
 ---@field lane integer
@@ -390,7 +393,7 @@ function vivid.establish_desktop(session, surface, video, audio) end
 ---One slot's activation binding, naming the channel generation it expects.
 ---@class vivid_sdk.SlotBinding
 ---@field slot integer
----@field track_id integer
+---@field track_id vivid_sdk.WireInteger
 ---@field expected_channel_generation integer
 ---@field required_milestone integer? Default `MILESTONE_OUTPUT_READY`.
 
@@ -406,28 +409,28 @@ function vivid.establish_desktop(session, surface, video, audio) end
 -------------------------------------------------------------------------------------------------
 
 ---@class vivid_sdk.SessionInfo
----@field session_id integer
+---@field session_id vivid_sdk.WireInteger
 ---@field session_tag string Opaque, hex.
----@field root_context_id integer
----@field target_generation integer
+---@field root_context_id vivid_sdk.WireInteger
+---@field target_generation vivid_sdk.WireInteger
 ---@field target_profile string
 ---@field accepted_profiles string[]
----@field session_revision integer
----@field scene_revision integer
+---@field session_revision vivid_sdk.WireInteger
+---@field scene_revision vivid_sdk.WireInteger
 ---@field establishment_state integer
----@field resume_generation integer
+---@field resume_generation vivid_sdk.WireInteger
 
 ---@class vivid_sdk.HeldPosition
----@field track_id integer
----@field channel_generation integer
+---@field track_id vivid_sdk.WireInteger
+---@field channel_generation vivid_sdk.WireInteger
 ---@field epoch integer
----@field pts_us integer
+---@field pts_us vivid_sdk.WireInteger
 ---@field estimated boolean
 
 ---@class vivid_sdk.PlaybackHold
----@field context_id integer
----@field surface_id integer
----@field serial integer
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
+---@field serial vivid_sdk.WireInteger
 ---@field held boolean
 ---@field reasons integer
 ---@field playing_intent boolean
@@ -435,21 +438,21 @@ function vivid.establish_desktop(session, surface, video, audio) end
 ---@field position vivid_sdk.HeldPosition?
 
 ---@class vivid_sdk.FileDropTuple
----@field producer_epoch integer
----@field grant_generation integer
----@field context_id integer
----@field surface_id integer
----@field surface_generation integer
----@field drop_id integer
+---@field producer_epoch vivid_sdk.WireInteger
+---@field grant_generation vivid_sdk.WireInteger
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
+---@field surface_generation vivid_sdk.WireInteger
+---@field drop_id vivid_sdk.WireInteger
 
 ---One session event, named by `kind`: `target_changed`, `anchor_ready`, `anchor_gone`,
 ---`track_lost`, `context_changed`, `playback_hold`, `file_drop_offered`, `file_drop_cancelled`,
 ---`other`, or `connection_closed` (the last event a session produces).
 ---@class vivid_sdk.SessionEvent
 ---@field kind string
----@field context_id integer?
----@field anchor_id integer?
----@field object_id integer?
+---@field context_id vivid_sdk.WireInteger?
+---@field anchor_id vivid_sdk.WireInteger?
+---@field object_id vivid_sdk.WireInteger?
 ---@field record_type integer?
 ---@field diagnostic string?
 ---@field payload vivid_sdk.Payload?
@@ -457,7 +460,7 @@ function vivid.establish_desktop(session, surface, video, audio) end
 ---@field binding vivid_sdk.FileDropTuple?
 ---@field suggested_name string?
 ---@field declared_length integer?
----@field drop_id integer?
+---@field drop_id vivid_sdk.WireInteger?
 ---@field reason integer?
 
 ---One reverse-channel event: `need_keyframe`, `need_full_frame`, or `error`.
@@ -468,21 +471,21 @@ function vivid.establish_desktop(session, surface, video, audio) end
 ---@field message string?
 
 ---@class vivid_sdk.WaitSatisfied
----@field context_id integer
----@field surface_id integer
----@field track_id integer
----@field revision integer
----@field channel_generation integer
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
+---@field track_id vivid_sdk.WireInteger
+---@field revision vivid_sdk.WireInteger
+---@field channel_generation vivid_sdk.WireInteger
 ---@field condition integer
 ---@field observed_value integer?
 
 ---@class vivid_sdk.SceneCommit
----@field scene_revision integer
----@field target_generation integer
+---@field scene_revision vivid_sdk.WireInteger
+---@field target_generation vivid_sdk.WireInteger
 
 ---@class vivid_sdk.SurfaceDefinition
----@field context_id integer
----@field surface_id integer
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
 ---@field semantic_profile string
 ---@field coordinate_model integer
 ---@field logical_width integer
@@ -498,32 +501,32 @@ function vivid.establish_desktop(session, surface, video, audio) end
 ---@field policy integer
 
 ---@class vivid_sdk.SurfaceStatus: vivid_sdk.SurfaceDefinition
----@field revision integer
----@field generation integer
+---@field revision vivid_sdk.WireInteger
+---@field generation vivid_sdk.WireInteger
 ---@field effective_policy integer
 ---@field active_slots vivid_sdk.Payload
 ---@field lifecycle integer
 ---@field profile_status vivid_sdk.Payload
 
 ---@class vivid_sdk.TrackStatus
----@field context_id integer
----@field surface_id integer
----@field track_id integer
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
+---@field track_id vivid_sdk.WireInteger
 ---@field kind string
 ---@field mode integer
----@field revision integer
----@field channel_generation integer
+---@field revision vivid_sdk.WireInteger
+---@field channel_generation vivid_sdk.WireInteger
 ---@field lifecycle integer
 ---@field attachment_state integer
 ---@field milestones integer
 ---@field media_epoch integer
----@field last_media_id integer
----@field last_media_record_sequence integer
----@field last_decoded_pts_us integer
----@field last_presented_pts_us integer
----@field last_presentation_id integer
----@field cumulative_body_bytes integer
----@field cumulative_media_records integer
+---@field last_media_id vivid_sdk.WireInteger
+---@field last_media_record_sequence vivid_sdk.WireInteger
+---@field last_decoded_pts_us vivid_sdk.WireInteger
+---@field last_presented_pts_us vivid_sdk.WireInteger
+---@field last_presentation_id vivid_sdk.WireInteger
+---@field cumulative_body_bytes vivid_sdk.WireInteger
+---@field cumulative_media_records vivid_sdk.WireInteger
 ---@field maximum_body_bytes integer
 ---@field maximum_media_records integer
 ---@field ingress_depth_bucket integer
@@ -539,10 +542,10 @@ function vivid.establish_desktop(session, surface, video, audio) end
 ---@field effective_claims vivid_sdk.Payload
 
 ---@class vivid_sdk.AnchorStatus
----@field context_id integer
----@field anchor_id integer
+---@field context_id vivid_sdk.WireInteger
+---@field anchor_id vivid_sdk.WireInteger
 ---@field state integer Unknown (0), ready (1), or gone (2).
----@field target_generation integer?
+---@field target_generation vivid_sdk.WireInteger?
 ---@field payload vivid_sdk.Payload
 
 ---How long the last sends waited, split by cause. The causes have opposite remedies.
@@ -555,8 +558,8 @@ function vivid.establish_desktop(session, surface, video, audio) end
 ---One microphone packet: 20 ms of 48 kHz mono s16LE.
 ---@class vivid_sdk.MicPacket
 ---@field epoch integer
----@field packet_id integer
----@field pts_us integer
+---@field packet_id vivid_sdk.WireInteger
+---@field pts_us vivid_sdk.WireInteger
 ---@field pcm vivid_sdk.Bytes
 
 -------------------------------------------------------------------------------------------------
@@ -573,6 +576,9 @@ function Session:close() end
 
 ---Close the lifecycle without a `GOODBYE`, releasing blocked senders.
 function Session:abort() end
+
+---Drop the control connection without GOODBYE, allowing a leased session to suspend.
+function Session:disconnect() end
 
 ---@return vivid_sdk.SessionInfo
 function Session:info() end
@@ -700,25 +706,25 @@ function Session:create_node(surface, node) end
 ---@return vivid_sdk.SceneCommit
 function Session:update_node(surface, node) end
 
----@param context_id integer
+---@param context_id vivid_sdk.WireInteger
 ---@param node_id integer
 ---@return vivid_sdk.SceneCommit
 function Session:delete_node(context_id, node_id) end
 
 ---The anchor marker a terminal host prints. Defaults: the root context and a fresh ID.
----@param context_id integer?
----@param anchor_id integer?
+---@param context_id vivid_sdk.WireInteger?
+---@param anchor_id vivid_sdk.WireInteger?
 ---@return string
 function Session:anchor_marker(context_id, anchor_id) end
 
 ---The marker spelling a ConPTY host prints.
----@param context_id integer
----@param anchor_id integer
+---@param context_id vivid_sdk.WireInteger
+---@param anchor_id vivid_sdk.WireInteger
 ---@return string
 function Session:conpty_anchor_marker(context_id, anchor_id) end
 
----@param context_id integer
----@param anchor_id integer
+---@param context_id vivid_sdk.WireInteger
+---@param anchor_id vivid_sdk.WireInteger
 ---@return vivid_sdk.AnchorStatus?
 function Session:query_anchor(context_id, anchor_id) end
 
@@ -753,10 +759,10 @@ function Session:drain(track) end
 function Session:open_input_lane(lane_generation) end
 
 ---@class vivid_sdk.FileDropBinding
----@field producer_epoch integer
----@field context_id integer
----@field surface_id integer
----@field surface_generation integer
+---@field producer_epoch vivid_sdk.WireInteger
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
+---@field surface_generation vivid_sdk.WireInteger
 ---@field destination integer? `DESTINATION_*`; absent disables the binding.
 ---@field maximum_file_bytes integer
 ---@field maximum_record_body integer
@@ -766,11 +772,11 @@ function Session:open_input_lane(lane_generation) end
 ---@field idle_timeout_us integer?
 
 ---@class vivid_sdk.FileDropGrant
----@field producer_epoch integer
----@field grant_generation integer
----@field context_id integer
----@field surface_id integer
----@field surface_generation integer
+---@field producer_epoch vivid_sdk.WireInteger
+---@field grant_generation vivid_sdk.WireInteger
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
+---@field surface_generation vivid_sdk.WireInteger
 ---@field state integer
 ---@field destination integer?
 ---@field maximum_file_bytes integer
@@ -788,17 +794,17 @@ function Session:set_file_drop_binding(binding) end
 
 ---@class vivid_sdk.FileDropAcceptance
 ---@field drop vivid_sdk.FileDropTuple The complete identity the offer carried.
----@field transfer_id integer
----@field transfer_generation integer
+---@field transfer_id vivid_sdk.WireInteger
+---@field transfer_generation vivid_sdk.WireInteger
 ---@field maximum_record_body integer
 ---@field initial_maximum_body_bytes integer
 ---@field initial_maximum_records integer
 
 ---@class vivid_sdk.FileDropAccepted
----@field drop_id integer
----@field transfer_id integer
----@field transfer_generation integer
----@field open_timeout_us integer
+---@field drop_id vivid_sdk.WireInteger
+---@field transfer_id vivid_sdk.WireInteger
+---@field transfer_generation vivid_sdk.WireInteger
+---@field open_timeout_us vivid_sdk.WireInteger
 
 ---Accept an offer, naming the transfer this receiver is about to read.
 ---@param acceptance vivid_sdk.FileDropAcceptance
@@ -811,21 +817,21 @@ function Session:accept_file_drop(acceptance) end
 function Session:cancel_file_drop(drop, reason) end
 
 ---@class vivid_sdk.FileTransferAdvance
----@field context_id integer
----@field surface_id integer
----@field drop_id integer
----@field transfer_id integer
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
+---@field drop_id vivid_sdk.WireInteger
+---@field transfer_id vivid_sdk.WireInteger
 ---@field expected_generation integer
 ---@field new_generation integer
----@field committed_offset integer
+---@field committed_offset vivid_sdk.WireInteger
 ---@field maximum_body_bytes integer
 ---@field maximum_records integer
 
 ---@class vivid_sdk.FileTransferAdvanced
----@field transfer_id integer
----@field generation integer
----@field committed_offset integer
----@field open_timeout_us integer
+---@field transfer_id vivid_sdk.WireInteger
+---@field generation vivid_sdk.WireInteger
+---@field committed_offset vivid_sdk.WireInteger
+---@field open_timeout_us vivid_sdk.WireInteger
 
 ---Move a transfer onto a fresh generation after a resume, at a committed offset.
 ---@param advance vivid_sdk.FileTransferAdvance
@@ -833,27 +839,27 @@ function Session:cancel_file_drop(drop, reason) end
 function Session:advance_file_transfer(advance) end
 
 ---@class vivid_sdk.FileDropStatus
----@field drop_id integer
+---@field drop_id vivid_sdk.WireInteger
 ---@field state integer `DROP_*`.
----@field transfer_id integer
----@field generation integer
----@field committed_offset integer
+---@field transfer_id vivid_sdk.WireInteger
+---@field generation vivid_sdk.WireInteger
+---@field committed_offset vivid_sdk.WireInteger
 ---@field result integer?
 ---@field final_name string
 
----@param drop_id integer
+---@param drop_id vivid_sdk.WireInteger
 ---@return vivid_sdk.FileDropStatus
 function Session:query_file_drop(drop_id) end
 
 ---@class vivid_sdk.IncomingTransferRequest
----@field context_id integer
----@field surface_id integer
----@field producer_epoch integer
----@field grant_generation integer
----@field surface_generation integer
----@field drop_id integer
----@field transfer_id integer
----@field transfer_generation integer
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
+---@field producer_epoch vivid_sdk.WireInteger
+---@field grant_generation vivid_sdk.WireInteger
+---@field surface_generation vivid_sdk.WireInteger
+---@field drop_id vivid_sdk.WireInteger
+---@field transfer_id vivid_sdk.WireInteger
+---@field transfer_generation vivid_sdk.WireInteger
 ---@field declared_length integer
 ---@field maximum_record_body integer
 ---@field maximum_body_bytes integer
@@ -866,19 +872,19 @@ function Session:query_file_drop(drop_id) end
 function Session:open_incoming_file_transfer(request) end
 
 ---@class vivid_sdk.ContextDefinition
----@field context_id integer
----@field parent_context_id integer
----@field operation_classes integer `OP_*` bits.
+---@field context_id integer|string
+---@field parent_context_id integer|string
+---@field operation_classes integer|string `OP_*` bits.
 ---@field label string?
----@field lifetime_us integer?
----@field contract integer[]? Every resource; default: the session's own contract.
+---@field lifetime_us integer|string?
+---@field contract (integer|string)[]? Every resource; default: the session's own contract.
 
 ---@class vivid_sdk.ContextReady
----@field context_id integer
----@field operation_classes integer
----@field contract integer[]
----@field lifetime_us integer
----@field revision integer
+---@field context_id integer|string
+---@field operation_classes integer|string
+---@field contract (integer|string)[]
+---@field lifetime_us integer|string
+---@field revision integer|string
 
 ---Create a child context scoped to the operation classes and contract given.
 ---@param definition vivid_sdk.ContextDefinition
@@ -886,48 +892,61 @@ function Session:open_incoming_file_transfer(request) end
 function Session:create_context(definition) end
 
 ---@class vivid_sdk.SessionLeaseDefinition
----@field context_id integer
----@field lease_id integer
+---@field context_id integer|string
+---@field lease_id integer|string
 ---@field permitted_profiles string[] Must include the session's target profile.
----@field activation_timeout_us integer?
----@field disconnect_grace_us integer?
----@field cleanup_policy integer? Default `CLEANUP_SUSPEND_ON_UNCLEAN_LOSS`.
----@field contract integer[]?
+---@field activation_timeout_us integer|string?
+---@field disconnect_grace_us integer|string?
+---@field cleanup_policy integer? Default `CLEANUP_IMMEDIATE`.
+---@field contract (integer|string)[]?
 
 ---@class vivid_sdk.SessionLeaseReady
----@field context_id integer
----@field lease_id integer
+---@field context_id integer|string
+---@field lease_id integer|string
 ---@field state integer
----@field activation_timeout_us integer
----@field disconnect_grace_us integer
+---@field activation_timeout_us integer|string
+---@field disconnect_grace_us integer|string
 ---@field cleanup_policy integer
 ---@field permitted_profiles string[]
----@field contract integer[]
----@field revision integer
+---@field contract (integer|string)[]
+---@field revision integer|string
+---@field activation vivid_sdk.LeaseConnection
 
----Mint a bounded session lease. The activation secret is the second return value and is never
----part of the lease table: hand it over through an authenticated channel, never a command line.
+---Mint a bounded session lease with an opaque local activation credential.
 ---@param definition vivid_sdk.SessionLeaseDefinition
 ---@return vivid_sdk.SessionLeaseReady lease
----@return string? activation_secret_hex
 function Session:create_session_lease(definition) end
 
----@param context_id integer
----@param lease_id integer
+---@param context_id integer|string
+---@param lease_id integer|string
 function Session:revoke_session_lease(context_id, lease_id) end
 
 ---Choose which observation classes the presenter should report.
----@param mask integer
+---@param mask integer|string
 function Session:set_observation(mask) end
 
----@class vivid_sdk.ResumeIdentity
----@field context_id integer
----@field lease_id integer
----@field session_id integer
----@field resume_generation integer
+---@class vivid_sdk.LeaseConnection
+---@field context_id integer|string
+---@field lease_id integer|string
+---@field session_id (integer|string)?
+---@field resume_generation (integer|string)?
+local LeaseConnection = {}
 
----The identity a resuming producer needs. Root sessions are not resumable and raise.
----@return vivid_sdk.ResumeIdentity
+---@param options vivid_sdk.ConnectOptions?
+---@param timeout_ms integer? Establishment deadline in milliseconds, default 30000.
+function LeaseConnection:prepare(options, timeout_ms) end
+
+---@return vivid_sdk.Session
+function LeaseConnection:connect() end
+
+---@param surface vivid_sdk.Surface
+function Session:adopt_surface(surface) end
+
+---@param track vivid_sdk.Track
+function Session:adopt_track(track) end
+
+---Prepare a resume credential before losing the leased producer. Root sessions raise.
+---@return vivid_sdk.LeaseConnection
 function Session:prepare_resume() end
 
 -------------------------------------------------------------------------------------------------
@@ -936,23 +955,23 @@ function Session:prepare_resume() end
 
 ---Stable semantic, scene, policy, and input identity.
 ---@class vivid_sdk.Surface
----@field context_id integer
+---@field context_id vivid_sdk.WireInteger
 ---@field id integer
----@field revision integer
----@field generation integer
+---@field revision vivid_sdk.WireInteger
+---@field generation vivid_sdk.WireInteger
 
 ---One immutable media configuration owned by a surface.
 ---@class vivid_sdk.Track
----@field context_id integer
----@field surface_id integer
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
 ---@field id integer
 ---@field kind "video"|"audio"|"raster"|"image"|"vector"
----@field revision integer
----@field channel_generation integer
+---@field revision vivid_sdk.WireInteger
+---@field channel_generation vivid_sdk.WireInteger
 
 ---@class vivid_sdk.RasterOptions
 ---@field epoch integer?
----@field frame_id integer? Default: the channel's next frame ID. An explicit one continues the sequence.
+---@field frame_id vivid_sdk.WireInteger? Default: the channel's next frame ID. An explicit one continues the sequence.
 ---@field compress boolean?
 
 ---@class vivid_sdk.DeltaOverwrite
@@ -973,37 +992,37 @@ function Session:prepare_resume() end
 ---@field source_y integer
 
 ---@class vivid_sdk.DeltaOptions
----@field base_frame_id integer
+---@field base_frame_id vivid_sdk.WireInteger
 ---@field epoch integer?
----@field frame_id integer?
----@field pts_us integer?
----@field duration_us integer?
+---@field frame_id vivid_sdk.WireInteger?
+---@field pts_us vivid_sdk.WireInteger?
+---@field duration_us vivid_sdk.WireInteger?
 ---@field compress boolean? Not for the adaptive form, which chooses itself.
 
 ---@class vivid_sdk.VideoPacket
----@field packet_id integer
----@field pts_us integer
----@field dts_us integer? Default `pts_us`.
----@field duration_us integer?
+---@field packet_id vivid_sdk.WireInteger
+---@field pts_us vivid_sdk.WireInteger
+---@field dts_us vivid_sdk.WireInteger? Default `pts_us`.
+---@field duration_us vivid_sdk.WireInteger?
 ---@field key boolean?
 ---@field epoch integer?
 
 ---@class vivid_sdk.AudioPacket
----@field packet_id integer
----@field pts_us integer
----@field duration_us integer
----@field dts_us integer?
+---@field packet_id vivid_sdk.WireInteger
+---@field pts_us vivid_sdk.WireInteger
+---@field duration_us vivid_sdk.WireInteger
+---@field dts_us vivid_sdk.WireInteger?
 ---@field epoch integer?
 ---@field trim_start_samples integer?
 ---@field trim_end_samples integer?
 
 ---One authenticated transport generation for a track.
 ---@class vivid_sdk.TrackChannel
----@field context_id integer
----@field surface_id integer
----@field track_id integer
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
+---@field track_id vivid_sdk.WireInteger
 ---@field kind string
----@field generation integer
+---@field generation vivid_sdk.WireInteger
 ---@field closed boolean
 local TrackChannel = {}
 
@@ -1083,22 +1102,22 @@ function TrackChannel:take_audio_input() end
 -------------------------------------------------------------------------------------------------
 
 ---@class vivid_sdk.SenderVideoPacket
----@field pts_us integer
----@field packet_id integer? Default: the sender's next.
----@field dts_us integer?
----@field duration_us integer?
+---@field pts_us vivid_sdk.WireInteger
+---@field packet_id vivid_sdk.WireInteger? Default: the sender's next.
+---@field dts_us vivid_sdk.WireInteger?
+---@field duration_us vivid_sdk.WireInteger?
 ---@field key boolean?
 ---@field epoch integer? Default: the sender's current.
 
 ---@class vivid_sdk.SenderAudioPacket
----@field pts_us integer
----@field duration_us integer
----@field packet_id integer?
+---@field pts_us vivid_sdk.WireInteger
+---@field duration_us vivid_sdk.WireInteger
+---@field packet_id vivid_sdk.WireInteger?
 ---@field epoch integer?
 
 ---A sender that keeps packet IDs and the media epoch continuous across channel recovery.
 ---@class vivid_sdk.TrackSender
----@field generation integer
+---@field generation vivid_sdk.WireInteger
 ---@field detached boolean
 local TrackSender = {}
 
@@ -1162,38 +1181,38 @@ function VideoRateControlModule.new(configured_bits_per_second) end
 -------------------------------------------------------------------------------------------------
 
 ---@class vivid_sdk.InputBinding
----@field producer_epoch integer
----@field context_id integer Zero with a zero surface disables injection.
----@field surface_id integer
----@field surface_generation integer
+---@field producer_epoch vivid_sdk.WireInteger
+---@field context_id vivid_sdk.WireInteger Zero with a zero surface disables injection.
+---@field surface_id vivid_sdk.WireInteger
+---@field surface_generation vivid_sdk.WireInteger
 ---@field requested_classes integer `INPUT_CLASS_*` bits.
 ---@field reason integer?
 ---@field requested_watchdog_us integer?
 
 ---@class vivid_sdk.InputBindingStatus
----@field producer_epoch integer
----@field grant_generation integer
----@field context_id integer
----@field surface_id integer
----@field surface_generation integer
+---@field producer_epoch vivid_sdk.WireInteger
+---@field grant_generation vivid_sdk.WireInteger
+---@field context_id vivid_sdk.WireInteger
+---@field surface_id vivid_sdk.WireInteger
+---@field surface_generation vivid_sdk.WireInteger
 ---@field effective_classes integer The classes actually granted; drive the injection gate from these.
 ---@field state integer
 ---@field reason integer
----@field watchdog_timeout_us integer
+---@field watchdog_timeout_us vivid_sdk.WireInteger
 
 ---One lane event: `input` (the presenter's exact payload, still to pass the host's gate),
 ---`renew`, `revoked`, `reset`, `lane_closed`, or `error`.
 ---@class vivid_sdk.InputLaneEvent
 ---@field kind string
 ---@field record_type integer?
----@field surface_id integer?
+---@field surface_id vivid_sdk.WireInteger?
 ---@field payload vivid_sdk.Payload?
----@field producer_epoch integer?
----@field grant_generation integer?
----@field context_id integer?
----@field surface_generation integer?
+---@field producer_epoch vivid_sdk.WireInteger?
+---@field grant_generation vivid_sdk.WireInteger?
+---@field context_id vivid_sdk.WireInteger?
+---@field surface_generation vivid_sdk.WireInteger?
 ---@field renewal_sequence integer?
----@field watchdog_timeout_us integer?
+---@field watchdog_timeout_us vivid_sdk.WireInteger?
 ---@field reason integer?
 ---@field diagnostic string?
 ---@field code integer?
@@ -1201,7 +1220,7 @@ function VideoRateControlModule.new(configured_bits_per_second) end
 
 ---A desktop-input lane. Nothing here injects input.
 ---@class vivid_sdk.InputLane
----@field generation integer
+---@field generation vivid_sdk.WireInteger
 ---@field closed boolean
 local InputLane = {}
 
@@ -1231,13 +1250,13 @@ function InputLane:close() end
 ---@field kind string
 ---@field offset integer?
 ---@field bytes vivid_sdk.Bytes?
----@field final_length integer?
+---@field final_length vivid_sdk.WireInteger?
 ---@field reason integer?
----@field final_offset integer?
+---@field final_offset vivid_sdk.WireInteger?
 
 ---@class vivid_sdk.TransferResult
----@field transfer_id integer
----@field transfer_generation integer
+---@field transfer_id vivid_sdk.WireInteger
+---@field transfer_generation vivid_sdk.WireInteger
 ---@field result integer
 ---@field committed_length integer?
 ---@field final_name string?
@@ -1382,7 +1401,7 @@ function presenter.start(endpoint, options) end
 ---@class vivid_sdk.CaptureContent
 ---@field kind "raster"|"encoded_image"
 ---@field epoch integer?
----@field frame_id integer?
+---@field frame_id vivid_sdk.WireInteger?
 ---@field width integer?
 ---@field height integer?
 ---@field rgba vivid_sdk.Bytes? A copy of the retained pixels.
@@ -1428,7 +1447,7 @@ function presenter.start(endpoint, options) end
 ---@field context integer
 ---@field surface integer
 ---@field surface_revision integer
----@field surface_generation integer
+---@field surface_generation vivid_sdk.WireInteger
 ---@field track { track_id: integer, revision: integer, channel_generation: integer, media_epoch: integer, capturable: boolean }?
 
 ---A running terminating presenter. Reading a pane is pull-based.
@@ -1470,7 +1489,7 @@ function Presenter:capture_pane(pane, viewport_offset) end
 function Presenter:pane_media_summary(pane) end
 
 ---@param source vivid_sdk.SourceKey
----@param generation integer
+---@param generation vivid_sdk.WireInteger
 ---@param pcm vivid_sdk.Bytes
 ---@return boolean
 function Presenter:queue_microphone(source, generation, pcm) end
@@ -1790,7 +1809,7 @@ function Canvas:clip(path) end
 function Canvas:text(text, origin, size, color, options) end
 
 ---An application hit region. Resize edges: left 1, top 2, right 4, bottom 8.
----@param application_id integer Nonzero, unique within the display list.
+---@param application_id vivid_sdk.WireInteger Nonzero, unique within the display list.
 ---@param path vivid_sdk.overlay.Path
 ---@param role vivid_sdk.overlay.HitRole?
 ---@param options { edges: integer?, cursor: string? }?
@@ -1816,9 +1835,9 @@ function CanvasModule.new() end
 ---`submission-outcome`, or `connection-lost`. Text offsets are UTF-8 byte offsets.
 ---@class vivid_sdk.overlay.Event
 ---@field kind string
----@field scene_revision integer
+---@field scene_revision vivid_sdk.WireInteger
 ---@field position vivid_sdk.Point?
----@field application_id integer?
+---@field application_id vivid_sdk.WireInteger?
 ---@field modifiers integer?
 ---@field button integer?
 ---@field down boolean?
@@ -1840,7 +1859,7 @@ function CanvasModule.new() end
 ---@field reason string?
 ---@field action string?
 ---@field environment { font_family: string, font_size: number, appearance: "light"|"dark", reduced_motion: boolean?, refresh_interval_us: number? }?
----@field revision integer?
+---@field revision vivid_sdk.WireInteger?
 ---@field viewport vivid_sdk.Viewport?
 ---@field outcome "presented"|"superseded"?
 ---@field diagnostic string?
@@ -1882,7 +1901,7 @@ function OverlaySession:close() end
 
 ---A specific submission. A timeout leaves the receipt usable; lane loss raises.
 ---@class vivid_sdk.overlay.Submission
----@field revision integer
+---@field revision vivid_sdk.WireInteger
 local Submission = {}
 
 ---@param timeout number? 0 to 60 seconds, default 0.25.
@@ -1945,11 +1964,11 @@ function Submission:wait(timeout) end
 ---@class vivid_sdk.overlay.WindowStatus
 ---@field bounds vivid_sdk.Rect
 ---@field viewport vivid_sdk.Viewport
----@field viewport_revision integer
----@field window_revision integer
----@field presented_revision integer
----@field accepted_revision integer
----@field active_revision integer?
+---@field viewport_revision vivid_sdk.WireInteger
+---@field window_revision vivid_sdk.WireInteger
+---@field presented_revision vivid_sdk.WireInteger
+---@field accepted_revision vivid_sdk.WireInteger
+---@field active_revision vivid_sdk.WireInteger?
 ---@field focused boolean
 
 ---A frameless window with one surface, vector track, and bulk channel.
@@ -2046,7 +2065,7 @@ function OverlayWindow:set_semantics(semantics) end
 ---@param text string
 function OverlayWindow:set_clipboard(text) end
 
----@param scene_revision integer
+---@param scene_revision vivid_sdk.WireInteger
 ---@param caret vivid_sdk.Rect?
 function OverlayWindow:set_editor_geometry(scene_revision, caret) end
 

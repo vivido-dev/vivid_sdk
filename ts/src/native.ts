@@ -6,6 +6,7 @@
  */
 
 import { createRequire } from "node:module";
+import { nativeTarget } from "./native-target.js";
 
 const require = createRequire(import.meta.url);
 
@@ -116,10 +117,28 @@ export function optionalFields<T extends Record<string, unknown>>(fields: T): Pa
   return cleaned;
 }
 
+/**
+ * Legacy number-typed counters only support the safe integer range. Reject a DTO before
+ * exposing a rounded value. Payload bytes and opaque native handles are never inspected.
+ */
+function checkedResult<T>(result: T): T {
+  if (typeof result === "number") {
+    if (Number.isInteger(result) && !Number.isSafeInteger(result)) {
+      throw new VividError("native integer exceeds the safe number range");
+    }
+  } else if (Array.isArray(result)) {
+    for (const entry of result) checkedResult(entry);
+  } else if (result !== null && typeof result === "object" &&
+      Object.getPrototypeOf(result) === Object.prototype) {
+    for (const entry of Object.values(result)) checkedResult(entry);
+  }
+  return result;
+}
+
 /** Await a native promise, translating its rejection. */
 export async function call<T>(work: Promise<T>): Promise<T> {
   try {
-    return await work;
+    return checkedResult(await work);
   } catch (error) {
     throw decodeError(error);
   }
@@ -128,7 +147,7 @@ export async function call<T>(work: Promise<T>): Promise<T> {
 /** Run a native call that does not return a promise. */
 export function callSync<T>(work: () => T): T {
   try {
-    return work();
+    return checkedResult(work());
   } catch (error) {
     throw decodeError(error);
   }
@@ -139,11 +158,8 @@ let cached: NativeModule | undefined;
 /**
  * The loaded addon, resolved once per process.
  *
- * Resolution tries the four places it can legitimately be: beside the built package (how a
- * published install lays it out), in the repository's own `node-bindings` directory for a
- * checkout, and the platform-specific prebuild packages npm installs alongside. The first that
- * loads wins, so a developer working in the repository and an application that installed the
- * package both get an addon without configuration.
+ * Checkout builds and directly bundled addons are tried first. Published wrappers depend on
+ * an exact-version platform package whose Linux name also identifies the C library.
  */
 export function native(): NativeModule {
   if (cached !== undefined) {
@@ -152,7 +168,6 @@ export function native(): NativeModule {
   const candidates = [
     "../node-bindings/vivid_sdk_node.node",
     "../vivid_sdk_node.node",
-    `@vivido/vivid-sdk-${process.platform}-${process.arch}`,
   ];
   const failures: string[] = [];
   for (const candidate of candidates) {
@@ -162,6 +177,14 @@ export function native(): NativeModule {
     } catch (error) {
       failures.push(`${candidate}: ${(error as Error).message.split("\n")[0]}`);
     }
+  }
+  const target = nativeTarget();
+  const packageName = `@vivido/vivid-sdk-${target.suffix}`;
+  try {
+    cached = require(packageName) as NativeModule;
+    return cached;
+  } catch (error) {
+    failures.push(`${packageName}: ${(error as Error).message.split("\n")[0]}`);
   }
   throw new Error(
     `could not load the @vivido/vivid-sdk native addon. Tried:\n  ${failures.join("\n  ")}`,

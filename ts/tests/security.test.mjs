@@ -28,29 +28,29 @@ test("no source file carries capability material into a log or a URL", () => {
   }
 });
 
-test("a lease secret survives no reflection path", async () => {
+test("lease identities retain the complete wire width and credentials remain opaque", async () => {
   const session = await connect({ offline: true });
   try {
-    const ready = await lease.createSessionLease(session, {
-      contextId: 1,
-      leaseId: 2,
-      permittedProfiles: ["vivid-core-control-v1", "terminal-surface-v1"],
-    });
-    const secret = ready.activationSecretHex;
-    assert.equal(secret.length, 64);
-    // Every default way a value escapes a process. `inspect(..., { showHidden: true })` sees it,
-    // as does `Object.getOwnPropertyNames`, and both are deliberate asks for hidden state rather
-    // than something that happens to a value in passing — the same standing as `vars()` in
-    // Python, where the field is likewise `repr=False`.
-    assert.ok(!JSON.stringify(ready).includes(secret), "JSON.stringify");
-    assert.ok(!inspect(ready).includes(secret), "util.inspect");
-    assert.ok(!`${ready}`.includes(secret), "template interpolation");
-    assert.ok(!String(ready).includes(secret), "String()");
-    assert.ok(!Object.keys(ready).includes("activationSecretHex"), "Object.keys");
-    assert.ok(!Object.values(ready).includes(secret), "Object.values");
-    assert.ok(!Object.entries(ready).flat().includes(secret), "Object.entries");
-    assert.ok(![...Object.getOwnPropertySymbols(ready)].length, "no symbol leaks");
-    assert.ok(!{ ...ready }.activationSecretHex, "spread");
+    for (const leaseId of [2n ** 32n, 2n ** 53n, 2n ** 53n + 1n, 2n ** 64n - 1n]) {
+      const ready = await lease.createSessionLease(session, {
+        contextId: 1n, leaseId,
+        permittedProfiles: ["vivid-core-control-v1", "terminal-surface-v1"],
+      });
+      assert.equal(ready.leaseId, leaseId);
+      assert.equal(ready.activation.leaseId, leaseId);
+      assert.equal(ready.activation.contextId, 1n);
+      assert.equal(ready.activation.sessionId, undefined);
+      assert.equal(ready.activation.resumeGeneration, undefined);
+      assert.ok(!("activationSecretHex" in ready));
+      assert.deepEqual(Reflect.ownKeys(ready.activation), []);
+      assert.doesNotMatch(inspect(ready, {showHidden:true}), /[0-9a-f]{64}/);
+      await assert.rejects(ready.activation.connect(), /prepare/);
+    }
+    const options = {contextId: 1, permittedProfiles: ["vivid-core-control-v1", "terminal-surface-v1"]};
+    for (const leaseId of [-1n, 1n << 64n, Number.MAX_SAFE_INTEGER + 1, "2", true]) {
+      await assert.rejects(lease.createSessionLease(session, {...options, leaseId}));
+    }
+    await assert.rejects(lease.prepareResume(session), /non-resumable/);
   } finally {
     await session.close();
   }
@@ -78,4 +78,12 @@ test("pane sessions do not retain the endpoint or the secret", async () => {
   } finally {
     await pane.close();
   }
+});
+
+test("number-typed native results reject inaccurate scalars and nested counters", async () => {
+  const { call, callSync } = await import("../../dist/native.js");
+  assert.throws(() => callSync(() => 2 ** 53), /safe number range/);
+  await assert.rejects(call(Promise.resolve({ rows: [{ revision: 2 ** 53 }] })), /safe number range/);
+  const payload = { records: Number.MAX_SAFE_INTEGER, revision: (1n << 64n) - 1n };
+  assert.equal(await call(Promise.resolve(payload)), payload);
 });

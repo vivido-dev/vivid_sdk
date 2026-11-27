@@ -2,20 +2,20 @@
 //!
 //! A lease hands a bounded piece of this producer's authority to another: a context, a profile
 //! set, a resource contract, and a deadline. Its activation secret is the lease's whole capability,
-//! so it is returned once, as a second value, and never stored in the table describing the lease.
+//! so the worker receives an opaque credential.
 
 use mlua::prelude::*;
 use vivid_protocol::cbor::Value;
 use vivid_protocol::context::ContextDefinition;
 use vivid_protocol::lease::CleanupPolicy;
 use vivid_protocol::resource::{RESOURCE_COUNT, ResourceContract};
-use vivid_sdk::{ProducerAuthentication, RequestMetadata, SessionLeaseBuilder};
+use vivid_sdk::{RequestMetadata, SessionLeaseBuilder};
 
-use crate::convert::{arg, check_keys, get, hex, need};
-use crate::error::{IoResultExt, invalid, vivid};
+use crate::convert::{arg, check_keys, exact_u64, get, need, options};
+use crate::error::{IoResultExt, invalid};
 use crate::session::LuaSession;
 
-fn contract_to_array(contract: &ResourceContract) -> Vec<u64> {
+fn contract_to_array(lua: &Lua, contract: &ResourceContract) -> LuaResult<Vec<LuaValue>> {
     // The CBOR map's keys are the resource indices, which is exactly the array order.
     let mut values = vec![0_u64; RESOURCE_COUNT];
     if let Value::Map(entries) = contract.to_value() {
@@ -27,7 +27,7 @@ fn contract_to_array(contract: &ResourceContract) -> Vec<u64> {
             }
         }
     }
-    values
+    values.into_iter().map(|v| exact_u64(lua, v)).collect()
 }
 
 fn contract_from(config: &LuaTable, session: &LuaSession) -> LuaResult<ResourceContract> {
@@ -73,16 +73,18 @@ pub fn add_session_methods<M: LuaUserDataMethods<LuaSession>>(methods: &mut M) {
             .create_context(&definition, &RequestMetadata::default())
             .lua()?;
         let table = lua.create_table()?;
-        table.set("context_id", ready.context_id)?;
-        table.set("operation_classes", ready.operation_classes)?;
-        table.set("contract", contract_to_array(&ready.contract))?;
-        table.set("lifetime_us", ready.lifetime_us)?;
-        table.set("revision", ready.revision)?;
+        table.set("context_id", exact_u64(lua, ready.context_id)?)?;
+        table.set(
+            "operation_classes",
+            exact_u64(lua, ready.operation_classes)?,
+        )?;
+        table.set("contract", contract_to_array(lua, &ready.contract)?)?;
+        table.set("lifetime_us", exact_u64(lua, ready.lifetime_us)?)?;
+        table.set("revision", exact_u64(lua, ready.revision)?)?;
         Ok(table)
     });
 
-    // Returns the lease and, as a second value, the activation secret as hex. The secret is
-    // capability material: hand it over through an authenticated channel, never a command line.
+    // The native credential owns the activation secret.
     methods.add_method_mut("create_session_lease", |lua, this, config: LuaValue| {
         let config = arg::<LuaTable>(config, "session lease")?;
         check_keys(
@@ -102,8 +104,7 @@ pub fn add_session_methods<M: LuaUserDataMethods<LuaSession>>(methods: &mut M) {
         profiles.sort();
         profiles.dedup();
         let cleanup = CleanupPolicy::try_from(
-            get::<u64>(&config, "cleanup_policy")?
-                .unwrap_or(CleanupPolicy::SuspendOnUncleanLoss as u64),
+            get::<u64>(&config, "cleanup_policy")?.unwrap_or(CleanupPolicy::Immediate as u64),
         )
         .map_err(|error| invalid(error.to_string()))?;
         let mut builder =
@@ -115,29 +116,30 @@ pub fn add_session_methods<M: LuaUserDataMethods<LuaSession>>(methods: &mut M) {
         if let Some(timeout) = get(&config, "activation_timeout_us")? {
             builder = builder.activation_timeout_us(timeout);
         }
-        let (definition, mut secret) = builder.build().lua()?;
+        let (definition, secret) = builder.build().lua()?;
         let ready = this
             .get_mut()?
             .create_session_lease(&definition, &RequestMetadata::default())
             .lua()?;
         let table = lua.create_table()?;
-        table.set("context_id", ready.context_id)?;
-        table.set("lease_id", ready.lease_id)?;
+        table.set("context_id", exact_u64(lua, ready.context_id)?)?;
+        table.set("lease_id", exact_u64(lua, ready.lease_id)?)?;
         table.set("state", ready.state)?;
-        table.set("activation_timeout_us", ready.activation_timeout_us)?;
-        table.set("disconnect_grace_us", ready.disconnect_grace_us)?;
+        table.set(
+            "activation_timeout_us",
+            exact_u64(lua, ready.activation_timeout_us)?,
+        )?;
+        table.set(
+            "disconnect_grace_us",
+            exact_u64(lua, ready.disconnect_grace_us)?,
+        )?;
         table.set("cleanup_policy", ready.cleanup_policy)?;
         table.set("permitted_profiles", ready.permitted_profiles)?;
-        table.set("contract", contract_to_array(&ready.contract))?;
-        table.set("revision", ready.revision)?;
-        let secret = match secret.take() {
-            Some(value) => {
-                let text = zeroize::Zeroizing::new(hex(value.expose()));
-                LuaValue::String(lua.create_string(text.as_bytes())?)
-            }
-            None => LuaValue::Nil,
-        };
-        Ok((table, secret))
+        table.set("contract", contract_to_array(lua, &ready.contract)?)?;
+        table.set("revision", exact_u64(lua, ready.revision)?)?;
+        let credential = vivid_sdk::LeaseConnection::activation(ready.context_id, secret).lua()?;
+        table.set("activation", LuaLeaseConnection(credential))?;
+        Ok(table)
     });
 
     methods.add_method(
@@ -155,27 +157,46 @@ pub fn add_session_methods<M: LuaUserDataMethods<LuaSession>>(methods: &mut M) {
     methods.add_method("set_observation", |_, this, mask: LuaValue| {
         this.get()?.set_observation(arg(mask, "mask")?).lua()
     });
-    // The identity a resuming producer needs. Root sessions are deliberately non-resumable and
-    // say so, rather than yielding an identity that could never be used.
-    methods.add_method("prepare_resume", |lua, this, ()| {
-        match this.get()?.resume_authentication().lua()? {
-            ProducerAuthentication::Resume {
-                context_id,
-                lease_id,
-                session_id,
-                resume_generation,
-                ..
-            } => {
-                let table = lua.create_table()?;
-                table.set("context_id", context_id)?;
-                table.set("lease_id", lease_id)?;
-                table.set("session_id", session_id)?;
-                table.set("resume_generation", resume_generation)?;
-                Ok(table)
-            }
-            _ => Err(vivid(
-                "resume authentication is only defined for resumed sessions",
-            )),
-        }
+    methods.add_method("prepare_resume", |_, this, ()| {
+        vivid_sdk::LeaseConnection::resume(this.get()?)
+            .map(LuaLeaseConnection)
+            .lua()
     });
+}
+
+struct LuaLeaseConnection(vivid_sdk::LeaseConnection);
+
+impl LuaUserData for LuaLeaseConnection {
+    fn add_fields<F: LuaUserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("context_id", |lua, this| {
+            exact_u64(lua, this.0.identity().0)
+        });
+        fields.add_field_method_get("lease_id", |lua, this| exact_u64(lua, this.0.identity().1));
+        fields.add_field_method_get("session_id", |lua, this| {
+            this.0.identity().2.map(|v| exact_u64(lua, v)).transpose()
+        });
+        fields.add_field_method_get("resume_generation", |lua, this| {
+            this.0.identity().3.map(|v| exact_u64(lua, v)).transpose()
+        });
+    }
+
+    fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method_mut(
+            "prepare",
+            |lua, this, (config, timeout): (LuaValue, Option<LuaValue>)| {
+                let config =
+                    crate::session::producer_config(&options(lua, config, "connect options")?)?;
+                let timeout = timeout
+                    .map(|v| arg(v, "timeout_ms"))
+                    .transpose()?
+                    .unwrap_or(30_000_u64);
+                this.0
+                    .prepare(config, std::time::Duration::from_millis(timeout))
+                    .lua()
+            },
+        );
+        methods.add_method_mut("connect", |_, this, ()| {
+            this.0.connect().map(LuaSession::new).lua()
+        });
+    }
 }

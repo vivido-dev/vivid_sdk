@@ -406,6 +406,98 @@ impl Session {
         })
     }
 
+    /// Confirm an acceptance on this session before opening its first bulk connection.
+    ///
+    /// If the correlated acceptance reply is late, query the same drop. Only the exact
+    /// transfer in its initial accepted state authorizes the first open. The timeout
+    /// bounds each reply wait and never establishes acceptance by itself. This operation
+    /// requires a live session. It never resumes through a different control owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a closed session, conflicting status, missing status reply,
+    /// or a timeout outside `(0, 60s]`.
+    pub fn confirm_file_drop_acceptance(
+        &self,
+        acceptance: AcceptFileDrop,
+        metadata: &RequestMetadata,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        self.require_file_drop_profile()?;
+        if timeout.is_zero() || timeout > Duration::from_secs(60) {
+            return Err(invalid_input(
+                "file acceptance reply timeout must be in (0, 60s]",
+            ));
+        }
+        let drop_id = acceptance.binding.drop_id;
+        let call = |kind, reply_kind, payload, metadata: &RequestMetadata| {
+            let id = self.next_request()?;
+            let mut envelope = messages::Envelope::correlated(id, payload)?;
+            metadata.apply(&mut envelope)?;
+            let reply = self.control.request_wait(
+                id,
+                kind,
+                drop_id,
+                &envelope.encode()?,
+                Some((timeout, reply_kind)),
+            )?;
+            if let Some(record) = &reply {
+                if record.record_type == messages::ERROR {
+                    return Err(presenter_error(&record.body)?);
+                }
+                expect_record(record, reply_kind, drop_id)?;
+            }
+            Ok(reply)
+        };
+        match call(
+            records::ACCEPT_FILE_DROP,
+            records::FILE_DROP_ACCEPTED,
+            acceptance.payload()?,
+            metadata,
+        ) {
+            Ok(None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "offline sessions cannot confirm file acceptance",
+                ));
+            }
+            Ok(Some(record)) => {
+                let reply =
+                    FileDropAccepted::decode(drop_id, &Value::Map(decoded_payload(&record)?))?;
+                if reply.transfer_id != acceptance.transfer_id
+                    || reply.transfer_generation != acceptance.transfer_generation
+                {
+                    return Err(invalid_data(
+                        "file acceptance reply names a different transfer",
+                    ));
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {}
+            Err(err) => return Err(err),
+        }
+        let query = QueryFileDrop { drop_id };
+        let record = call(
+            records::QUERY_FILE_DROP,
+            records::FILE_DROP_STATUS,
+            query.payload()?,
+            &RequestMetadata::default(),
+        )?
+        .ok_or_else(|| invalid_data("missing file acceptance status"))?;
+        let status = FileDropStatus::decode(drop_id, &Value::Map(decoded_payload(&record)?))?;
+        if status.state != file_drop::FileDropState::Accepted
+            || status.transfer_id != acceptance.transfer_id
+            || status.generation != acceptance.transfer_generation
+            || status.committed_offset != 0
+            || status.result.is_some()
+        {
+            return Err(invalid_data(
+                "file status does not confirm initial acceptance",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn cancel_file_drop(
         &self,
         cancellation: CancelFileDrop,

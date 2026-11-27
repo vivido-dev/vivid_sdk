@@ -245,14 +245,14 @@ export class Presenter {
   applyOuterPosition(
     source: SourceKey,
     position: {
-      readonly decoderResetSerial: number;
+      readonly decoderResetSerial: number | bigint;
       readonly playing: boolean;
-      readonly startPtsUs: number;
-      readonly state: number;
-      readonly clockPtsUs?: number;
-      readonly decodedPtsUs: number;
-      readonly presentedPtsUs: number;
-      readonly presentationId: number;
+      readonly startPtsUs: number | bigint;
+      readonly state: number | bigint;
+      readonly clockPtsUs?: number | bigint;
+      readonly decodedPtsUs: number | bigint;
+      readonly presentedPtsUs: number | bigint;
+      readonly presentationId: number | bigint;
     },
   ): void {
     callSync(() =>

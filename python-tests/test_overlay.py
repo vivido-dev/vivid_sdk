@@ -1,8 +1,7 @@
 from __future__ import annotations
 import asyncio
 import threading
-from typing import cast
-from typing import Any
+from typing import Any, Optional, cast
 import pytest
 from vivid_sdk import OverlaySession, OverlayWindowOptions, aio
 from vivid_sdk.overlay import Brush, Canvas, GradientStop, Path, Point, Rect, Shadow, StrokeStyle, EnvironmentEvent, ImeEvent, PointerEvent, ViewportEvent, _event
@@ -62,8 +61,8 @@ def test_invalid_scenes_and_numeric_boundaries() -> None:
         Canvas().fill(Path.rectangle(Rect(0, 0, 1, 1)), Brush.solid(-1))
 
 class RawEvent:
-    def __init__(self, kind: str, values: list[float], text: str = "") -> None:
-        self.value: dict[str, Any] = dict(kind=kind, values=values, text=text, revision=(1 << 64)-1, region=(1 << 63)+17)
+    def __init__(self, kind: str, values: list[float], text: str = "", refresh_interval_us: Optional[int] = None) -> None:
+        self.value: dict[str, Any] = dict(kind=kind, values=values, text=text, refresh_interval_us=refresh_interval_us, revision=(1 << 64)-1, region=(1 << 63)+17)
     def data(self) -> dict[str, Any]: return self.value
 
 def test_event_offsets_and_full_width_values() -> None:
@@ -197,16 +196,16 @@ def test_a_clipboard_write_is_offered_and_refused_without_a_gesture() -> None:
 def test_environment_events_decode_with_honest_absence() -> None:
     # Values are [font size, dark flag, reduced motion, refresh interval, revision]; a negative
     # optional field is the host saying it cannot tell, which is not the same as "false".
-    known = _event(RawEvent("environment", [13.5, 1, 1, 16667, 3], "Iosevka Term"))
+    known = _event(RawEvent("environment", [13.5, 1, 1], "Iosevka Term", (1 << 53) + 1))
     assert isinstance(known, EnvironmentEvent)
     assert known.environment.font_family == "Iosevka Term"
     assert known.environment.font_size == 13.5
     assert known.environment.appearance == "dark"
     assert known.environment.reduced_motion is True
-    assert known.environment.refresh_interval_us == 16667
-    assert known.revision == 3
+    assert known.environment.refresh_interval_us == (1 << 53) + 1
+    assert known.revision == (1 << 64) - 1
 
-    unknown = _event(RawEvent("environment", [16.0, 0, -1, -1, 1], ""))
+    unknown = _event(RawEvent("environment", [16.0, 0, -1], ""))
     assert isinstance(unknown, EnvironmentEvent)
     assert unknown.environment.appearance == "light"
     assert unknown.environment.reduced_motion is None

@@ -113,7 +113,7 @@ after composing that imported image into a displayed frame. Neither metrics,
 Reuse the original `TexturePool` during renderer replacement and keep polling
 cancellation retirement. Native health callbacks, visible-window completion and
 recovery remain the host's responsibilities. See the
-[checked texture contract](RAW-TEXTURE-PLAN.md) for worker and import lifetimes.
+[checked texture contract](../../docs/vivid_sdk/RAW-TEXTURE-PLAN.md) for worker and import lifetimes.
 
 Vivido's production overlay path uses the shared compiler and GPU compositor;
 its adapter retains terminal font policy, authenticated window/input state and
@@ -142,8 +142,8 @@ separately, including actual ordinary-window receipts, pixels and peer input.
 The prior failing native and ordinary-window findings remain historical evidence;
 the analytic-AA alternative was rejected. Broader sustained/aggregate mixtures,
 physical devices and unrun platforms remain separate gates.
-[Failure evidence](../../vivid_compositor/docs/performance/2026-11-15-sdk-vector-winding-failure-macos.json).
-[Repair evidence](../../vivid_compositor/docs/performance/2026-11-15-sdk-vector-wide-winding-macos.json).
+Failure evidence[^historical-1].
+Repair evidence[^historical-2].
 
 From `vivid_sdk/`, run compiler/common validation and explicit native texture checks:
 
@@ -165,3 +165,10 @@ clipping gap, cache reuse, two owners with reused local IDs, independent removal
 target resizing and rejection before mutation. The checked replacement is qualified locally on native Metal. Earlier legacy
 coverage on Linux software Vulkan does not qualify this replacement. Full Linux Vivido checks additionally require
 its supported FFmpeg ABI; the verified environment uses FFmpeg 7.1 and Mesa 25.
+
+## Historical artifact availability
+
+Only the recorded descriptions were available for the following results on 2026-11-27. The original artifacts were absent from the checkout, reachable project commits and local snapshots inspected.
+
+[^historical-1]: `2026-11-15-sdk-vector-winding-failure-macos.json`
+[^historical-2]: `2026-11-15-sdk-vector-wide-winding-macos.json`

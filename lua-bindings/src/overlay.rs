@@ -15,7 +15,7 @@ use vivid_sdk::overlay::{
 };
 use vivid_sdk::{OverlayLaneEvent, OverlaySession, OverlaySubmission, OverlayWindow};
 
-use crate::convert::{Field, arg, check_keys, get, need, opt, options, sequence};
+use crate::convert::{Field, arg, check_keys, exact_u64, get, need, opt, options, sequence};
 use crate::error::{IoResultExt, closed, invalid};
 use crate::session::{LuaSession, producer_config};
 
@@ -794,11 +794,11 @@ fn overlay_event(
     let values = &data.values;
     let flag = |index: usize| values.get(index).is_some_and(|value| *value != 0.0);
     table.set("kind", data.kind)?;
-    table.set("scene_revision", data.revision)?;
+    table.set("scene_revision", exact_u64(lua, data.revision)?)?;
     match data.kind {
         "viewport" => {
             table.set("scene_revision", 0)?;
-            table.set("revision", data.revision)?;
+            table.set("revision", exact_u64(lua, data.revision)?)?;
             let viewport = lua.create_table()?;
             viewport.set("width", values[0])?;
             viewport.set("height", values[1])?;
@@ -811,7 +811,7 @@ fn overlay_event(
             // [x, y, modifiers, clicks], an optional [button, down] pair, then the pressure,
             // negative when the device reported none.
             table.set("position", point_table(lua, values[0], values[1])?)?;
-            table.set("application_id", data.region)?;
+            table.set("application_id", exact_u64(lua, data.region)?)?;
             table.set("modifiers", values[2] as u32)?;
             table.set("clicks", values[3] as u32)?;
             if values.len() > 5 {
@@ -824,16 +824,15 @@ fn overlay_event(
             }
         }
         "hover" => {
-            table.set("application_id", data.region)?;
+            table.set("application_id", exact_u64(lua, data.region)?)?;
             table.set("entered", flag(0))?;
         }
         "accessibility" => {
-            table.set("application_id", data.region)?;
+            table.set("application_id", exact_u64(lua, data.region)?)?;
             table.set("action", data.text.as_str())?;
         }
         "environment" => {
-            // [font size, dark flag, reduced motion, refresh interval, revision]; a negative
-            // reading is the host saying it cannot tell, which is not "false".
+            // The reduced-motion flag uses a negative value when the host cannot read it.
             let environment = lua.create_table()?;
             environment.set("font_family", data.text.as_str())?;
             environment.set("font_size", values[0])?;
@@ -841,11 +840,11 @@ fn overlay_event(
             if values[2] >= 0.0 {
                 environment.set("reduced_motion", values[2] != 0.0)?;
             }
-            if values[3] >= 0.0 {
-                environment.set("refresh_interval_us", values[3])?;
+            if let Some(interval) = data.refresh_interval_us {
+                environment.set("refresh_interval_us", exact_u64(lua, interval)?)?;
             }
             table.set("environment", environment)?;
-            table.set("revision", values[4] as u64)?;
+            table.set("revision", exact_u64(lua, data.revision)?)?;
         }
         "wheel" => {
             table.set("position", point_table(lua, values[0], values[1])?)?;
@@ -1019,7 +1018,7 @@ impl LuaUserData for LuaOverlayImage {
     fn add_fields<F: LuaUserDataFields<Self>>(fields: &mut F) {
         // The channel-qualified asset identity. Brushes take the image itself, so the identity
         // never has to survive a trip through a Lua number.
-        fields.add_field_method_get("id", |_, this| Ok(this.inner.id()));
+        fields.add_field_method_get("id", |lua, this| exact_u64(lua, this.inner.id()));
     }
 
     fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
@@ -1036,7 +1035,9 @@ pub struct LuaOverlaySubmission {
 
 impl LuaUserData for LuaOverlaySubmission {
     fn add_fields<F: LuaUserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("revision", |_, this| Ok(this.inner.revision()));
+        fields.add_field_method_get("revision", |lua, this| {
+            exact_u64(lua, this.inner.revision())
+        });
     }
 
     fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
@@ -1165,11 +1166,26 @@ impl LuaUserData for LuaOverlayWindow {
             let table = lua.create_table()?;
             table.set("bounds", rect_table(lua, state.bounds)?)?;
             table.set("viewport", viewport_table(lua, state.viewport)?)?;
-            table.set("viewport_revision", state.viewport_revision)?;
-            table.set("window_revision", state.window_revision)?;
-            table.set("presented_revision", state.presented_revision)?;
-            table.set("accepted_revision", state.accepted_revision)?;
-            table.set("active_revision", state.active_revision)?;
+            table.set(
+                "viewport_revision",
+                exact_u64(lua, state.viewport_revision)?,
+            )?;
+            table.set("window_revision", exact_u64(lua, state.window_revision)?)?;
+            table.set(
+                "presented_revision",
+                exact_u64(lua, state.presented_revision)?,
+            )?;
+            table.set(
+                "accepted_revision",
+                exact_u64(lua, state.accepted_revision)?,
+            )?;
+            table.set(
+                "active_revision",
+                state
+                    .active_revision
+                    .map(|v| exact_u64(lua, v))
+                    .transpose()?,
+            )?;
             table.set("focused", state.focused)?;
             Ok(table)
         });

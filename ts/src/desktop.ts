@@ -44,14 +44,14 @@ export class DesktopSession {
   async sendVideo(
     data: Uint8Array,
     options: {
-      readonly ptsUs: number;
-      readonly packetId?: number;
-      readonly dtsUs?: number;
-      readonly durationUs?: number;
+      readonly ptsUs: number | bigint;
+      readonly packetId?: number | bigint;
+      readonly dtsUs?: number | bigint;
+      readonly durationUs?: number | bigint;
       readonly key?: boolean;
       readonly epoch?: number;
     },
-  ): Promise<number> {
+  ): Promise<bigint> {
     return (await call(
       this.raw.sendVideo({
         data: Buffer.from(data),
@@ -62,14 +62,14 @@ export class DesktopSession {
         key: options.key ?? undefined,
         epoch: options.epoch ?? undefined,
       }),
-    )) as number;
+    )) as bigint;
   }
 
   /** Send one audio access unit through the audio sender. */
   async sendAudio(
     data: Uint8Array,
-    options: { readonly ptsUs: number; readonly durationUs: number; readonly packetId: number },
-  ): Promise<number> {
+    options: { readonly ptsUs: number | bigint; readonly durationUs: number | bigint; readonly packetId: number | bigint },
+  ): Promise<bigint> {
     return (await call(
       this.raw.sendAudio({
         data: Buffer.from(data),
@@ -77,7 +77,7 @@ export class DesktopSession {
         ptsUs: options.ptsUs,
         durationUs: options.durationUs,
       }),
-    )) as number;
+    )) as bigint;
   }
 
   /** Wait for decoded-output readiness and activate the video and audio slots atomically. */

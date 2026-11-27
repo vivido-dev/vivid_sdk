@@ -715,6 +715,7 @@ pub struct OverlayEventData {
     pub kind: String,
     pub revision: BigInt,
     pub region: BigInt,
+    pub refresh_interval_us: Option<BigInt>,
     pub values: Vec<f64>,
     pub text: String,
 }
@@ -736,6 +737,7 @@ impl OverlayEvent {
             kind: data.kind.into(),
             revision: data.revision.into(),
             region: data.region.into(),
+            refresh_interval_us: data.refresh_interval_us.map(Into::into),
             values: data.values,
             text: data.text,
         }

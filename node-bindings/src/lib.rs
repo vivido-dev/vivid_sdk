@@ -211,6 +211,7 @@ pub struct EncodedImageInfo {
 #[napi(object)]
 pub struct ConnectOptions {
     pub dry_run: Option<bool>,
+    pub maximum_control_body: Option<f64>,
     pub trace_dir: Option<String>,
     pub endpoint_control: Option<String>,
     pub endpoint_interactive: Option<String>,
@@ -238,6 +239,9 @@ fn connect_config(options: ConnectOptions) -> Result<ProducerConfig> {
     } else {
         ProducerConfig::default()
     };
+    if let Some(limit) = options.maximum_control_body {
+        config.maximum_control_body = unsigned(Some(limit), "maximumControlBody")?;
+    }
     config.endpoint_control = options.endpoint_control;
     config.endpoint_interactive = options.endpoint_interactive;
     config.endpoint_realtime = options.endpoint_realtime;
@@ -277,34 +281,34 @@ pub struct Session {
 
 #[napi(object)]
 pub struct SessionInfoPayload {
-    pub session_id: f64,
+    pub session_id: BigInt,
     pub session_tag: String,
-    pub root_context_id: f64,
-    pub target_generation: f64,
+    pub root_context_id: BigInt,
+    pub target_generation: BigInt,
     pub target_profile: String,
     pub accepted_profiles: Vec<String>,
-    pub session_revision: f64,
-    pub scene_revision: f64,
+    pub session_revision: BigInt,
+    pub scene_revision: BigInt,
     pub establishment_state: f64,
-    pub resume_generation: f64,
+    pub resume_generation: BigInt,
 }
 
 fn session_info(info: &vivid_sdk::SessionInfo) -> SessionInfoPayload {
     SessionInfoPayload {
-        session_id: info.session_id as f64,
+        session_id: BigInt::from(info.session_id),
         session_tag: info
             .session_tag
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect(),
-        root_context_id: info.root_context_id as f64,
-        target_generation: info.target_generation.get() as f64,
+        root_context_id: BigInt::from(info.root_context_id),
+        target_generation: BigInt::from(info.target_generation.get()),
         target_profile: info.target_profile.clone(),
         accepted_profiles: info.accepted_profiles.clone(),
-        session_revision: info.session_revision as f64,
-        scene_revision: info.scene_revision.get() as f64,
+        session_revision: BigInt::from(info.session_revision),
+        scene_revision: BigInt::from(info.scene_revision.get()),
         establishment_state: info.establishment_state as f64,
-        resume_generation: info.resume_generation as f64,
+        resume_generation: BigInt::from(info.resume_generation),
     }
 }
 
@@ -323,61 +327,42 @@ pub struct SessionEventPayload {
 
 #[napi(object)]
 pub struct HeldPositionPayload {
-    pub track_id: f64,
-    pub channel_generation: f64,
+    pub track_id: BigInt,
+    pub channel_generation: BigInt,
     pub epoch: u32,
-    pub pts_us: f64,
+    pub pts_us: BigInt,
     pub estimated: bool,
 }
 
 #[napi(object)]
 pub struct PlaybackHoldPayload {
-    pub context_id: f64,
-    pub surface_id: f64,
-    pub serial: f64,
+    pub context_id: BigInt,
+    pub surface_id: BigInt,
+    pub serial: BigInt,
     pub held: bool,
-    pub reasons: u32,
+    pub reasons: BigInt,
     pub playing_intent: bool,
     pub recovery_required: bool,
     pub position: Option<HeldPositionPayload>,
 }
 
-fn playback_hold_payload(hold: &vivid_sdk::PlaybackHold) -> Result<PlaybackHoldPayload> {
-    let unsigned = |value: u64| -> Result<f64> {
-        if value > MAX_SAFE_INTEGER as u64 {
-            return Err(value_error(
-                "hold identity exceeds JavaScript's safe integer range",
-            ));
-        }
-        Ok(value as f64)
-    };
-    let position = hold
-        .position
-        .map(|position| -> Result<_> {
-            if position.pts_us.unsigned_abs() > MAX_SAFE_INTEGER as u64 {
-                return Err(value_error(
-                    "held PTS exceeds JavaScript's safe integer range",
-                ));
-            }
-            Ok(HeldPositionPayload {
-                track_id: unsigned(position.track_id)?,
-                channel_generation: unsigned(position.channel_generation)?,
-                epoch: position.epoch,
-                pts_us: position.pts_us as f64,
-                estimated: position.estimated,
-            })
-        })
-        .transpose()?;
-    Ok(PlaybackHoldPayload {
-        context_id: unsigned(hold.context_id)?,
-        surface_id: unsigned(hold.surface_id)?,
-        serial: unsigned(hold.serial)?,
+fn playback_hold_payload(hold: &vivid_sdk::PlaybackHold) -> PlaybackHoldPayload {
+    PlaybackHoldPayload {
+        context_id: hold.context_id.into(),
+        surface_id: hold.surface_id.into(),
+        serial: hold.serial.into(),
         held: hold.held,
-        reasons: hold.reasons as u32,
+        reasons: hold.reasons.into(),
         playing_intent: hold.playing_intent,
         recovery_required: hold.recovery_required,
-        position,
-    })
+        position: hold.position.map(|position| HeldPositionPayload {
+            track_id: position.track_id.into(),
+            channel_generation: position.channel_generation.into(),
+            epoch: position.epoch,
+            pts_us: position.pts_us.into(),
+            estimated: position.estimated,
+        }),
+    }
 }
 
 /// A control payload, carried as scalar entries plus raw deterministic-CBOR bytes for everything
@@ -390,16 +375,16 @@ pub struct PayloadPayload {
 
 #[napi(object)]
 pub struct PayloadScalar {
-    pub key: f64,
+    pub key: BigInt,
     /// Unsigned value; `null` when the entry is text or raw bytes.
-    pub unsigned: Option<f64>,
+    pub unsigned: Option<BigInt>,
     /// Text value; `null` when the entry is unsigned or raw bytes.
     pub text: Option<String>,
 }
 
 #[napi(object)]
 pub struct PayloadRaw {
-    pub key: f64,
+    pub key: BigInt,
     pub value: Buffer,
 }
 
@@ -412,12 +397,12 @@ pub(crate) fn payload_payload(
     for (key, value) in entries {
         match value {
             Value::Unsigned(unsigned) => scalars.push(PayloadScalar {
-                key: *key as f64,
-                unsigned: Some(*unsigned as f64),
+                key: (*key).into(),
+                unsigned: Some((*unsigned).into()),
                 text: None,
             }),
             Value::Text(text) => scalars.push(PayloadScalar {
-                key: *key as f64,
+                key: (*key).into(),
                 unsigned: None,
                 text: Some(text.clone()),
             }),
@@ -437,7 +422,7 @@ fn push_raw(raw: &mut Vec<PayloadRaw>, key: u64, value: &Value) -> Result<()> {
         )
     })?;
     raw.push(PayloadRaw {
-        key: key as f64,
+        key: key.into(),
         value: encoded.into(),
     });
     Ok(())
@@ -458,7 +443,7 @@ fn session_event(event: vivid_sdk::SessionEvent) -> Result<SessionEventPayload> 
     match event {
         E::PlaybackHold(hold) => {
             out.kind = "playbackHold".into();
-            out.hold = Some(playback_hold_payload(&hold)?);
+            out.hold = Some(playback_hold_payload(&hold));
             out.object_id = Some(hold.surface_id as f64);
             out.payload = Some(payload_payload(
                 &hold.payload().map_err(io::Error::from).map_err(io_error)?,
@@ -533,6 +518,17 @@ impl Session {
             .take()
             .ok_or_else(closed_session)?;
         blocking(move || session.close().map_err(io_error)).await
+    }
+
+    /// Drop the control connection without GOODBYE so a resumable lease can suspend.
+    #[napi]
+    pub fn disconnect(&self) -> Result<()> {
+        drop(
+            locked(&self.inner, "session")?
+                .take()
+                .ok_or_else(closed_session)?,
+        );
+        Ok(())
     }
 
     /// Close the lifecycle without a `GOODBYE` round trip.
@@ -701,12 +697,12 @@ impl Session {
         &self,
         track: &Track,
         condition: f64,
-        value: Option<f64>,
+        value: Option<Either<BigInt, f64>>,
         timeout_ms: Option<f64>,
     ) -> Result<WaitSatisfiedPayload> {
         let condition = TrackWaitCondition::try_from(opt_u64(Some(condition), "condition")?)
             .map_err(|error| value_error(error.to_string()))?;
-        let value = opt_u64(value, "value")?;
+        let value = value.as_ref().map(|v| wide_u64(v, "value")).transpose()?;
         let timeout = duration_ms(timeout_ms.unwrap_or(30_000.0), "timeoutMs")?;
         let inner = Arc::clone(&self.inner);
         let handle = track.inner.clone();
@@ -714,21 +710,16 @@ impl Session {
             let guard = locked(&inner, "session")?;
             let session = guard.as_ref().ok_or_else(closed_session)?;
             let result = session
-                .wait_track(
-                    &handle,
-                    condition,
-                    (value > 0).then_some(value),
-                    timeout.as_micros() as u64,
-                )
+                .wait_track(&handle, condition, value, timeout.as_micros() as u64)
                 .map_err(io_error)?;
             Ok(WaitSatisfiedPayload {
-                context_id: result.context_id as f64,
-                surface_id: result.surface_id as f64,
-                track_id: result.track_id as f64,
-                revision: result.revision.get() as f64,
-                channel_generation: result.channel_generation.get() as f64,
+                context_id: result.context_id.into(),
+                surface_id: result.surface_id.into(),
+                track_id: result.track_id.into(),
+                revision: result.revision.get().into(),
+                channel_generation: result.channel_generation.get().into(),
                 condition: result.condition as u64 as f64,
-                observed_value: result.observed_value.unwrap_or(0) as f64,
+                observed_value: result.observed_value.map(Into::into),
             })
         })
         .await
@@ -862,6 +853,7 @@ impl Session {
 pub async fn connect(config: Option<ConnectOptions>) -> Result<Session> {
     let options = config.unwrap_or(ConnectOptions {
         dry_run: None,
+        maximum_control_body: None,
         trace_dir: None,
         endpoint_control: None,
         endpoint_interactive: None,
@@ -1397,13 +1389,13 @@ fn kind_name(kind: TrackKind) -> &'static str {
 
 #[napi(object)]
 pub struct WaitSatisfiedPayload {
-    pub context_id: f64,
-    pub surface_id: f64,
-    pub track_id: f64,
-    pub revision: f64,
-    pub channel_generation: f64,
+    pub context_id: BigInt,
+    pub surface_id: BigInt,
+    pub track_id: BigInt,
+    pub revision: BigInt,
+    pub channel_generation: BigInt,
     pub condition: f64,
-    pub observed_value: f64,
+    pub observed_value: Option<BigInt>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,22 +1412,42 @@ pub struct TrackChannel {
     generation: u64,
 }
 
+// Keep safe-number callers working and preserve all 64 bits for bigint callers.
+fn wide_u64(value: &Either<BigInt, f64>, name: &str) -> Result<u64> {
+    match value {
+        Either::A(integer) => bigint_u64(integer, name),
+        Either::B(number) => opt_u64(Some(*number), name),
+    }
+}
+
+fn wide_i64(value: &Either<BigInt, f64>, name: &str) -> Result<i64> {
+    match value {
+        Either::A(integer) => {
+            let (value, exact) = integer.get_i64();
+            exact
+                .then_some(value)
+                .ok_or_else(|| value_error(format!("{name} exceeds i64")))
+        }
+        Either::B(number) => signed(*number, name),
+    }
+}
+
 #[napi(object)]
 pub struct VideoPacketOptions {
-    pub packet_id: f64,
-    pub pts_us: f64,
-    pub dts_us: f64,
-    pub duration_us: f64,
-    pub key: bool,
+    pub packet_id: Option<Either<BigInt, f64>>,
+    pub pts_us: Either<BigInt, f64>,
+    pub dts_us: Option<Either<BigInt, f64>>,
+    pub duration_us: Option<Either<BigInt, f64>>,
+    pub key: Option<bool>,
     pub epoch: Option<f64>,
 }
 
 #[napi(object)]
 pub struct AudioPacketOptions {
-    pub packet_id: f64,
-    pub pts_us: f64,
-    pub dts_us: f64,
-    pub duration_us: f64,
+    pub packet_id: Option<Either<BigInt, f64>>,
+    pub pts_us: Either<BigInt, f64>,
+    pub dts_us: Either<BigInt, f64>,
+    pub duration_us: Either<BigInt, f64>,
     pub epoch: Option<f64>,
     pub trim_start_samples: Option<f64>,
     pub trim_end_samples: Option<f64>,
@@ -1593,21 +1605,38 @@ impl TrackChannel {
         .await
     }
 
-    #[napi(ts_return_type = "Promise<number>")]
-    pub async fn send_video(&self, data: Buffer, options: VideoPacketOptions) -> Result<f64> {
+    #[napi(ts_return_type = "Promise<bigint>")]
+    pub async fn send_video(&self, data: Buffer, options: VideoPacketOptions) -> Result<BigInt> {
         let epoch = unsigned::<u32>(options.epoch, "epoch")?;
-        let packet_id = opt_u64(Some(options.packet_id), "packetId")?;
-        let pts_us = signed::<i64>(options.pts_us, "pts_us")?;
-        let dts_us = signed::<i64>(options.dts_us, "dts_us")?;
-        let duration_us = opt_u64(Some(options.duration_us), "durationUs")?;
-        let key = options.key;
+        let packet_id = options
+            .packet_id
+            .as_ref()
+            .map(|v| wide_u64(v, "packetId"))
+            .transpose()?;
+        let pts_us = wide_i64(&options.pts_us, "pts_us")?;
+        let dts_us = options
+            .dts_us
+            .as_ref()
+            .map(|v| wide_i64(v, "dtsUs"))
+            .transpose()?
+            .unwrap_or(pts_us);
+        let duration_us = options
+            .duration_us
+            .as_ref()
+            .map(|v| wide_u64(v, "durationUs"))
+            .transpose()?
+            .unwrap_or(0);
+        let key = options.key.unwrap_or(false);
         let data = data.to_vec();
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let guard = locked(&inner, "track channel")?;
-            guard
-                .as_ref()
-                .ok_or_else(closed_channel)?
+            let channel = guard.as_ref().ok_or_else(closed_channel)?;
+            let packet_id = match packet_id {
+                Some(id) => id,
+                None => channel.next_media_id().map_err(io_error)?,
+            };
+            channel
                 .send_video(VideoPacket {
                     epoch,
                     packet_id,
@@ -1617,28 +1646,35 @@ impl TrackChannel {
                     key,
                     data: &data,
                 })
-                .map(|sequence| sequence as f64)
+                .map(BigInt::from)
                 .map_err(io_error)
         })
         .await
     }
 
-    #[napi(ts_return_type = "Promise<number>")]
-    pub async fn send_audio(&self, data: Buffer, options: AudioPacketOptions) -> Result<f64> {
+    #[napi(ts_return_type = "Promise<bigint>")]
+    pub async fn send_audio(&self, data: Buffer, options: AudioPacketOptions) -> Result<BigInt> {
         let epoch = unsigned::<u32>(options.epoch, "epoch")?;
-        let packet_id = opt_u64(Some(options.packet_id), "packetId")?;
-        let pts_us = signed::<i64>(options.pts_us, "pts_us")?;
-        let dts_us = signed::<i64>(options.dts_us, "dts_us")?;
-        let duration_us = opt_u64(Some(options.duration_us), "durationUs")?;
+        let packet_id = options
+            .packet_id
+            .as_ref()
+            .map(|v| wide_u64(v, "packetId"))
+            .transpose()?;
+        let pts_us = wide_i64(&options.pts_us, "pts_us")?;
+        let dts_us = wide_i64(&options.dts_us, "dts_us")?;
+        let duration_us = wide_u64(&options.duration_us, "durationUs")?;
         let trim_start_samples = unsigned::<u32>(options.trim_start_samples, "trimStartSamples")?;
         let trim_end_samples = unsigned::<u32>(options.trim_end_samples, "trimEndSamples")?;
         let data = data.to_vec();
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let guard = locked(&inner, "track channel")?;
-            guard
-                .as_ref()
-                .ok_or_else(closed_channel)?
+            let channel = guard.as_ref().ok_or_else(closed_channel)?;
+            let packet_id = match packet_id {
+                Some(id) => id,
+                None => channel.next_media_id().map_err(io_error)?,
+            };
+            channel
                 .send_audio(AudioPacket {
                     epoch,
                     packet_id,
@@ -1649,7 +1685,7 @@ impl TrackChannel {
                     trim_end_samples,
                     data: &data,
                 })
-                .map(|sequence| sequence as f64)
+                .map(BigInt::from)
                 .map_err(io_error)
         })
         .await
@@ -1744,6 +1780,35 @@ impl TrackChannel {
 
 #[napi]
 impl Session {
+    #[napi]
+    pub async fn adopt_surface(&self, surface: &Surface) -> Result<()> {
+        let inner = self.inner.clone();
+        let handle = surface.inner.clone();
+        blocking(move || {
+            locked(&inner, "session")?
+                .as_mut()
+                .ok_or_else(closed_session)?
+                .adopt_surface(&handle)
+                .map(|_| ())
+                .map_err(io_error)
+        })
+        .await
+    }
+    #[napi]
+    pub async fn adopt_track(&self, track: &Track) -> Result<()> {
+        let inner = self.inner.clone();
+        let handle = track.inner.clone();
+        blocking(move || {
+            locked(&inner, "session")?
+                .as_mut()
+                .ok_or_else(closed_session)?
+                .adopt_track(&handle)
+                .map(|_| ())
+                .map_err(io_error)
+        })
+        .await
+    }
+
     #[napi(ts_return_type = "Promise<SurfaceStatusPayload>")]
     pub async fn query_surface(&self, surface: &Surface) -> Result<SurfaceStatusPayload> {
         let inner = Arc::clone(&self.inner);
@@ -1778,7 +1843,7 @@ impl Session {
             let guard = locked(&inner, "session")?;
             let session = guard.as_ref().ok_or_else(closed_session)?;
             let status = session.query_track(&handle).map_err(io_error)?;
-            track_status_payload(&status)
+            Ok(track_status_payload(&status))
         })
         .await
     }
@@ -1853,16 +1918,18 @@ impl Session {
     pub async fn play(
         &self,
         track: &Track,
-        start_pts_us: i64,
-        minimum_buffer_us: f64,
-        maximum_latency_us: f64,
+        start_pts_us: Either<BigInt, f64>,
+        minimum_buffer_us: Either<BigInt, f64>,
+        maximum_latency_us: Either<BigInt, f64>,
         synchronized: Option<bool>,
-        hold_serial: Option<f64>,
+        hold_serial: Option<Either<BigInt, f64>>,
     ) -> Result<()> {
-        let minimum_buffer_us = opt_u64(Some(minimum_buffer_us), "minimumBufferUs")?;
-        let maximum_latency_us = opt_u64(Some(maximum_latency_us), "maximumLatencyUs")?;
+        let start_pts_us = wide_i64(&start_pts_us, "startPtsUs")?;
+        let minimum_buffer_us = wide_u64(&minimum_buffer_us, "minimumBufferUs")?;
+        let maximum_latency_us = wide_u64(&maximum_latency_us, "maximumLatencyUs")?;
         let hold_serial = hold_serial
-            .map(|value| opt_u64(Some(value), "holdSerial"))
+            .as_ref()
+            .map(|v| wide_u64(v, "holdSerial"))
             .transpose()?;
         let inner = Arc::clone(&self.inner);
         let handle = track.inner.clone();
@@ -2121,74 +2188,71 @@ fn required_milestone_of(value: Option<f64>) -> Result<u64> {
     })
 }
 
-fn track_status_payload(status: &TrackStatus) -> Result<TrackStatusPayload> {
-    Ok(TrackStatusPayload {
-        playback_hold: status
-            .playback_hold
-            .as_ref()
-            .map(playback_hold_payload)
-            .transpose()?,
-        context_id: status.context_id as f64,
-        surface_id: status.surface_id as f64,
-        track_id: status.track_id as f64,
+fn track_status_payload(status: &TrackStatus) -> TrackStatusPayload {
+    TrackStatusPayload {
+        playback_hold: status.playback_hold.as_ref().map(playback_hold_payload),
+        context_id: status.context_id.into(),
+        surface_id: status.surface_id.into(),
+        track_id: status.track_id.into(),
         kind: kind_name(status.kind).to_owned(),
         mode: status.mode as u64 as f64,
-        revision: status.revision.get() as f64,
-        channel_generation: status.channel_generation.get() as f64,
-        lifecycle: status.lifecycle as f64,
-        attachment_state: status.attachment_state as f64,
-        milestones: status.milestones as f64,
-        media_epoch: status.media_epoch as f64,
-        last_media_id: status.last_media_id as f64,
-        last_media_record_sequence: status.last_media_record_sequence as f64,
-        last_decoded_pts_us: status.last_decoded_pts_us as f64,
-        last_presented_pts_us: status.last_presented_pts_us as f64,
-        last_presentation_id: status.last_presentation_id as f64,
-        cumulative_flow_records: status.cumulative_media_records as f64,
-        cumulative_flow_body_bytes: status.cumulative_body_bytes as f64,
-        maximum_body_bytes: status.maximum_body_bytes as f64,
-        maximum_media_records: status.maximum_media_records as f64,
-        ingress_depth_bucket: status.ingress_depth_bucket as f64,
+        revision: status.revision.get().into(),
+        channel_generation: status.channel_generation.get().into(),
+        lifecycle: status.lifecycle.into(),
+        attachment_state: status.attachment_state.into(),
+        milestones: status.milestones.into(),
+        media_epoch: status.media_epoch,
+        last_media_id: status.last_media_id.into(),
+        last_media_record_sequence: status.last_media_record_sequence.into(),
+        last_decoded_pts_us: status.last_decoded_pts_us.into(),
+        last_presented_pts_us: status.last_presented_pts_us.into(),
+        last_presentation_id: status.last_presentation_id.into(),
+        cumulative_flow_records: status.cumulative_media_records.into(),
+        cumulative_flow_body_bytes: status.cumulative_body_bytes.into(),
+        maximum_body_bytes: status.maximum_body_bytes.into(),
+        maximum_media_records: status.maximum_media_records.into(),
+        ingress_depth_bucket: status.ingress_depth_bucket.into(),
         playback_state: status
             .playback_state
             .as_ref()
             .and_then(|state| {
                 state.iter().next().and_then(|(_, value)| match value {
-                    Value::Unsigned(unsigned) => Some(*unsigned as f64),
+                    Value::Unsigned(unsigned) => Some(*unsigned),
                     _ => None,
                 })
             })
-            .unwrap_or(0.0),
-        terminal_loss_code: status.terminal_loss_code.map(|code| code as f64),
-    })
+            .unwrap_or(0)
+            .into(),
+        terminal_loss_code: status.terminal_loss_code.map(BigInt::from),
+    }
 }
 
 #[napi(object)]
 pub struct TrackStatusPayload {
     pub playback_hold: Option<PlaybackHoldPayload>,
-    pub context_id: f64,
-    pub surface_id: f64,
-    pub track_id: f64,
+    pub context_id: BigInt,
+    pub surface_id: BigInt,
+    pub track_id: BigInt,
     pub kind: String,
     pub mode: f64,
-    pub revision: f64,
-    pub channel_generation: f64,
-    pub lifecycle: f64,
-    pub attachment_state: f64,
-    pub milestones: f64,
-    pub media_epoch: f64,
-    pub last_media_id: f64,
-    pub last_media_record_sequence: f64,
-    pub last_decoded_pts_us: f64,
-    pub last_presented_pts_us: f64,
-    pub last_presentation_id: f64,
-    pub cumulative_flow_records: f64,
-    pub cumulative_flow_body_bytes: f64,
-    pub maximum_body_bytes: f64,
-    pub maximum_media_records: f64,
-    pub ingress_depth_bucket: f64,
-    pub playback_state: f64,
-    pub terminal_loss_code: Option<f64>,
+    pub revision: BigInt,
+    pub channel_generation: BigInt,
+    pub lifecycle: BigInt,
+    pub attachment_state: BigInt,
+    pub milestones: BigInt,
+    pub media_epoch: u32,
+    pub last_media_id: BigInt,
+    pub last_media_record_sequence: BigInt,
+    pub last_decoded_pts_us: BigInt,
+    pub last_presented_pts_us: BigInt,
+    pub last_presentation_id: BigInt,
+    pub cumulative_flow_records: BigInt,
+    pub cumulative_flow_body_bytes: BigInt,
+    pub maximum_body_bytes: BigInt,
+    pub maximum_media_records: BigInt,
+    pub ingress_depth_bucket: BigInt,
+    pub playback_state: BigInt,
+    pub terminal_loss_code: Option<BigInt>,
 }
 
 #[napi(object)]
@@ -2237,18 +2301,16 @@ fn scene_node(surface: &Surface, node_id: f64, spec: Option<SceneNodeSpec>) -> R
             let mut geometry = Vec::new();
             for scalar in &payload.scalars {
                 let value = match (&scalar.unsigned, &scalar.text) {
-                    (Some(unsigned), None) => {
-                        Value::Unsigned(opt_u64(Some(*unsigned), "unsigned")?)
-                    }
+                    (Some(unsigned), None) => Value::Unsigned(bigint_u64(unsigned, "unsigned")?),
                     (None, Some(text)) => Value::Text(text.clone()),
                     _ => return Err(value_error("payload scalar must contain exactly one value")),
                 };
-                geometry.push((opt_u64(Some(scalar.key), "key")?, value));
+                geometry.push((bigint_u64(&scalar.key, "key")?, value));
             }
             for raw in &payload.raw {
                 let value = vivid_protocol::cbor::decode(&raw.value)
                     .map_err(|error| value_error(error.to_string()))?;
-                geometry.push((opt_u64(Some(raw.key), "key")?, value));
+                geometry.push((bigint_u64(&raw.key, "key")?, value));
             }
             geometry.sort_by_key(|(key, _)| *key);
             if geometry.windows(2).any(|pair| pair[0].0 == pair[1].0) {
@@ -2671,14 +2733,14 @@ pub struct MediaResourceInfo {
 /// The outer gateway's playback position for one source.
 #[napi(object)]
 pub struct PositionSnapshotSpec {
-    pub decoder_reset_serial: f64,
+    pub decoder_reset_serial: Either<BigInt, f64>,
     pub playing: bool,
-    pub start_pts_us: f64,
-    pub state: f64,
-    pub clock_pts_us: Option<f64>,
-    pub decoded_pts_us: f64,
-    pub presented_pts_us: f64,
-    pub presentation_id: f64,
+    pub start_pts_us: Either<BigInt, f64>,
+    pub state: Either<BigInt, f64>,
+    pub clock_pts_us: Option<Either<BigInt, f64>>,
+    pub decoded_pts_us: Either<BigInt, f64>,
+    pub presented_pts_us: Either<BigInt, f64>,
+    pub presentation_id: Either<BigInt, f64>,
 }
 
 /// A file-drop binding request; `destination` of `null` disables the binding.
@@ -3206,22 +3268,31 @@ impl Session {
 // Contexts, session leases, and resume
 // ---------------------------------------------------------------------------
 
-fn contract_to_array(contract: &ResourceContract) -> Vec<f64> {
+fn bigint_u64(value: &BigInt, name: &str) -> Result<u64> {
+    let (negative, number, lossless) = value.get_u64();
+    if !negative && lossless {
+        Ok(number)
+    } else {
+        Err(value_error(format!("{name} must fit u64")))
+    }
+}
+
+fn contract_to_array(contract: &ResourceContract) -> Vec<BigInt> {
     // The CBOR map's keys are the resource indices, which is exactly the array order.
-    let mut values = vec![0_f64; RESOURCE_COUNT];
+    let mut values = vec![BigInt::from(0_u64); RESOURCE_COUNT];
     if let Value::Map(entries) = contract.to_value() {
         for (key, value) in entries {
             if let (Ok(index), Some(number)) = (usize::try_from(key), value.as_u64())
                 && index < RESOURCE_COUNT
             {
-                values[index] = number as f64;
+                values[index] = BigInt::from(number);
             }
         }
     }
     values
 }
 
-fn contract_from_array(values: Vec<f64>) -> Result<ResourceContract> {
+fn contract_from_array(values: Vec<BigInt>) -> Result<ResourceContract> {
     if values.len() != RESOURCE_COUNT {
         return Err(value_error(format!(
             "a contract array must name all {RESOURCE_COUNT} resources"
@@ -3229,7 +3300,7 @@ fn contract_from_array(values: Vec<f64>) -> Result<ResourceContract> {
     }
     let mut raw = [0_u64; RESOURCE_COUNT];
     for (index, value) in values.iter().enumerate() {
-        raw[index] = opt_u64(Some(*value), "contract entry")?;
+        raw[index] = bigint_u64(value, "contract entry")?;
     }
     Ok(ResourceContract::new(raw))
 }
@@ -3242,26 +3313,25 @@ fn session_contract(inner: &Arc<Mutex<Option<SdkSession>>>) -> Result<ResourceCo
 
 #[napi(object)]
 pub struct ContextReadyPayload {
-    pub context_id: f64,
-    pub operation_classes: f64,
-    pub contract: Vec<f64>,
-    pub lifetime_us: f64,
-    pub revision: f64,
+    pub context_id: BigInt,
+    pub operation_classes: BigInt,
+    pub contract: Vec<BigInt>,
+    pub lifetime_us: BigInt,
+    pub revision: BigInt,
 }
 
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct SessionLeaseReadyPayload {
-    pub context_id: f64,
-    pub lease_id: f64,
+    pub context_id: BigInt,
+    pub lease_id: BigInt,
     pub state: f64,
-    pub activation_timeout_us: f64,
-    pub disconnect_grace_us: f64,
+    pub activation_timeout_us: BigInt,
+    pub disconnect_grace_us: BigInt,
     pub cleanup_policy: f64,
     pub permitted_profiles: Vec<String>,
-    pub contract: Vec<f64>,
-    pub revision: f64,
-    /// The activation secret, handed exactly once. Capability material: keep it out of logs.
-    pub activation_secret_hex: String,
+    pub contract: Vec<BigInt>,
+    pub revision: BigInt,
+    pub activation: LeaseConnection,
 }
 
 #[napi]
@@ -3270,23 +3340,27 @@ impl Session {
     #[napi(ts_return_type = "Promise<ContextReadyPayload>")]
     pub async fn create_context(
         &self,
-        context_id: f64,
-        parent_context_id: f64,
-        operation_classes: f64,
+        context_id: BigInt,
+        parent_context_id: BigInt,
+        operation_classes: BigInt,
         label: Option<String>,
-        lifetime_us: Option<f64>,
-        contract: Option<Vec<f64>>,
+        lifetime_us: Option<BigInt>,
+        contract: Option<Vec<BigInt>>,
     ) -> Result<ContextReadyPayload> {
         let requested_contract = match contract {
             Some(values) => contract_from_array(values)?,
             None => session_contract(&self.inner)?,
         };
         let definition = ContextDefinition {
-            context_id: opt_u64(Some(context_id), "contextId")?,
-            parent_context_id: opt_u64(Some(parent_context_id), "parentContextId")?,
-            operation_classes: opt_u64(Some(operation_classes), "operationClasses")?,
+            context_id: bigint_u64(&context_id, "contextId")?,
+            parent_context_id: bigint_u64(&parent_context_id, "parentContextId")?,
+            operation_classes: bigint_u64(&operation_classes, "operationClasses")?,
             label: label.unwrap_or_default(),
-            lifetime_us: opt_u64(lifetime_us, "lifetimeUs")?,
+            lifetime_us: lifetime_us
+                .as_ref()
+                .map(|n| bigint_u64(n, "lifetimeUs"))
+                .transpose()?
+                .unwrap_or(0),
             requested_contract,
         };
         let inner = Arc::clone(&self.inner);
@@ -3297,11 +3371,11 @@ impl Session {
                 .create_context(&definition, &RequestMetadata::default())
                 .map_err(io_error)?;
             Ok(ContextReadyPayload {
-                context_id: ready.context_id as f64,
-                operation_classes: ready.operation_classes as f64,
+                context_id: BigInt::from(ready.context_id),
+                operation_classes: BigInt::from(ready.operation_classes),
                 contract: contract_to_array(&ready.contract),
-                lifetime_us: ready.lifetime_us as f64,
-                revision: ready.revision as f64,
+                lifetime_us: BigInt::from(ready.lifetime_us),
+                revision: BigInt::from(ready.revision),
             })
         })
         .await
@@ -3311,42 +3385,47 @@ impl Session {
     #[napi(ts_return_type = "Promise<SessionLeaseReadyPayload>")]
     pub async fn create_session_lease(
         &self,
-        context_id: f64,
-        lease_id: f64,
+        context_id: BigInt,
+        lease_id: BigInt,
         permitted_profiles: Vec<String>,
-        activation_timeout_us: Option<f64>,
-        disconnect_grace_us: Option<f64>,
+        activation_timeout_us: Option<BigInt>,
+        disconnect_grace_us: Option<BigInt>,
         cleanup_policy: Option<f64>,
-        contract: Option<Vec<f64>>,
+        contract: Option<Vec<BigInt>>,
     ) -> Result<SessionLeaseReadyPayload> {
         let requested_contract = match contract {
             Some(values) => contract_from_array(values)?,
             None => session_contract(&self.inner)?,
         };
-        let (definition, mut secret) = SessionLeaseBuilder::new(
-            opt_u64(Some(context_id), "contextId")?,
-            opt_u64(Some(lease_id), "leaseId")?,
+        let (definition, secret) = SessionLeaseBuilder::new(
+            bigint_u64(&context_id, "contextId")?,
+            bigint_u64(&lease_id, "leaseId")?,
         )
         .permitted_profiles(permitted_profiles)
-        .activation_timeout_us(opt_u64(activation_timeout_us, "activationTimeoutUs")?)
-        .disconnect_grace_us(opt_u64(disconnect_grace_us, "disconnectGraceUs")?)
+        .activation_timeout_us(
+            activation_timeout_us
+                .as_ref()
+                .map(|n| bigint_u64(n, "activationTimeoutUs"))
+                .transpose()?
+                .unwrap_or(vivid_sdk::DEFAULT_ACTIVATION_TIMEOUT_US),
+        )
+        .disconnect_grace_us(
+            disconnect_grace_us
+                .as_ref()
+                .map(|n| bigint_u64(n, "disconnectGraceUs"))
+                .transpose()?
+                .unwrap_or(0),
+        )
         .cleanup_policy(
-            CleanupPolicy::try_from(opt_u64(cleanup_policy, "cleanupPolicy").unwrap_or(1))
-                .map_err(|error| value_error(error.to_string()))?,
+            CleanupPolicy::try_from(opt_u64(
+                Some(cleanup_policy.unwrap_or(CleanupPolicy::Immediate as u64 as f64)),
+                "cleanupPolicy",
+            )?)
+            .map_err(|error| value_error(error.to_string()))?,
         )
         .contract(requested_contract)
         .build()
         .map_err(io_error)?;
-        let activation_secret_hex = secret
-            .take()
-            .map(|value| {
-                value
-                    .expose()
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            })
-            .unwrap_or_default();
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let mut guard = locked(&inner, "session")?;
@@ -3355,25 +3434,28 @@ impl Session {
                 .create_session_lease(&definition, &RequestMetadata::default())
                 .map_err(io_error)?;
             Ok(SessionLeaseReadyPayload {
-                context_id: ready.context_id as f64,
-                lease_id: ready.lease_id as f64,
+                context_id: BigInt::from(ready.context_id),
+                lease_id: BigInt::from(ready.lease_id),
                 state: ready.state as f64,
-                activation_timeout_us: ready.activation_timeout_us as f64,
-                disconnect_grace_us: ready.disconnect_grace_us as f64,
+                activation_timeout_us: BigInt::from(ready.activation_timeout_us),
+                disconnect_grace_us: BigInt::from(ready.disconnect_grace_us),
                 cleanup_policy: ready.cleanup_policy as f64,
                 permitted_profiles: ready.permitted_profiles,
                 contract: contract_to_array(&ready.contract),
-                revision: ready.revision as f64,
-                activation_secret_hex,
+                revision: BigInt::from(ready.revision),
+                activation: LeaseConnection::wrap(
+                    vivid_sdk::LeaseConnection::activation(ready.context_id, secret)
+                        .map_err(io_error)?,
+                ),
             })
         })
         .await
     }
 
     #[napi(ts_return_type = "Promise<void>")]
-    pub async fn revoke_session_lease(&self, context_id: f64, lease_id: f64) -> Result<()> {
-        let context_id = opt_u64(Some(context_id), "contextId")?;
-        let lease_id = opt_u64(Some(lease_id), "leaseId")?;
+    pub async fn revoke_session_lease(&self, context_id: BigInt, lease_id: BigInt) -> Result<()> {
+        let context_id = bigint_u64(&context_id, "contextId")?;
+        let lease_id = bigint_u64(&lease_id, "leaseId")?;
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let guard = locked(&inner, "session")?;
@@ -3387,8 +3469,8 @@ impl Session {
     }
 
     #[napi(ts_return_type = "Promise<void>")]
-    pub async fn set_observation(&self, mask: f64) -> Result<()> {
-        let mask = opt_u64(Some(mask), "mask")?;
+    pub async fn set_observation(&self, mask: BigInt) -> Result<()> {
+        let mask = bigint_u64(&mask, "mask")?;
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let guard = locked(&inner, "session")?;
@@ -3401,33 +3483,78 @@ impl Session {
         .await
     }
 
-    /// Prepare resumable authentication identity for a leased session. The resume key itself
-    /// never crosses this boundary; the returned identity plus the secret held by the caller
-    /// feed `connect` on the resuming side.
-    #[napi(ts_return_type = "Promise<ResumeIdentityPayload>")]
-    pub async fn prepare_resume(&self) -> Result<ResumeIdentityPayload> {
+    /// Prepare a redacted credential for a leased session.
+    #[napi]
+    pub async fn prepare_resume(&self) -> Result<LeaseConnection> {
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let guard = locked(&inner, "session")?;
             let session = guard.as_ref().ok_or_else(closed_session)?;
-            let info = session.info();
-            Ok(ResumeIdentityPayload {
-                context_id: info.root_context_id as f64,
-                lease_id: info.session_id as f64,
-                session_id: info.session_id as f64,
-                resume_generation: info.resume_generation as f64,
-            })
+            vivid_sdk::LeaseConnection::resume(session)
+                .map(LeaseConnection::wrap)
+                .map_err(io_error)
         })
         .await
     }
 }
 
-#[napi(object)]
-pub struct ResumeIdentityPayload {
-    pub context_id: f64,
-    pub lease_id: f64,
-    pub session_id: f64,
-    pub resume_generation: f64,
+#[napi]
+pub struct LeaseConnection {
+    inner: Arc<Mutex<vivid_sdk::LeaseConnection>>,
+    identity: (u64, u64, Option<u64>, Option<u64>),
+}
+
+impl LeaseConnection {
+    fn wrap(value: vivid_sdk::LeaseConnection) -> Self {
+        Self {
+            identity: value.identity(),
+            inner: Arc::new(Mutex::new(value)),
+        }
+    }
+}
+
+#[napi]
+impl LeaseConnection {
+    #[napi(getter)]
+    pub fn context_id(&self) -> BigInt {
+        self.identity.0.into()
+    }
+    #[napi(getter)]
+    pub fn lease_id(&self) -> BigInt {
+        self.identity.1.into()
+    }
+    #[napi(getter)]
+    pub fn session_id(&self) -> Option<BigInt> {
+        self.identity.2.map(Into::into)
+    }
+    #[napi(getter)]
+    pub fn resume_generation(&self) -> Option<BigInt> {
+        self.identity.3.map(Into::into)
+    }
+    #[napi]
+    pub async fn prepare(&self, options: ConnectOptions, timeout_ms: u32) -> Result<()> {
+        let config = connect_config(options)?;
+        let inner = self.inner.clone();
+        blocking(move || {
+            locked(&inner, "lease credential")?
+                .prepare(config, Duration::from_millis(u64::from(timeout_ms)))
+                .map_err(io_error)
+        })
+        .await
+    }
+    #[napi]
+    pub async fn connect(&self) -> Result<Session> {
+        let inner = self.inner.clone();
+        blocking(move || {
+            locked(&inner, "lease credential")?
+                .connect()
+                .map(|session| Session {
+                    inner: Arc::new(Mutex::new(Some(session))),
+                })
+                .map_err(io_error)
+        })
+        .await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3446,10 +3573,10 @@ type TrackSender_ = vivid_sdk::TrackSender;
 #[napi(object)]
 pub struct VideoSendSpec {
     pub data: Buffer,
-    pub packet_id: Option<f64>,
-    pub pts_us: f64,
-    pub dts_us: Option<f64>,
-    pub duration_us: Option<f64>,
+    pub packet_id: Option<Either<BigInt, f64>>,
+    pub pts_us: Either<BigInt, f64>,
+    pub dts_us: Option<Either<BigInt, f64>>,
+    pub duration_us: Option<Either<BigInt, f64>>,
     pub key: Option<bool>,
     pub epoch: Option<f64>,
 }
@@ -3458,9 +3585,9 @@ pub struct VideoSendSpec {
 #[napi(object)]
 pub struct AudioSendSpec {
     pub data: Buffer,
-    pub packet_id: Option<f64>,
-    pub pts_us: f64,
-    pub duration_us: f64,
+    pub packet_id: Option<Either<BigInt, f64>>,
+    pub pts_us: Either<BigInt, f64>,
+    pub duration_us: Either<BigInt, f64>,
     pub epoch: Option<f64>,
 }
 
@@ -3483,9 +3610,14 @@ impl TrackSender {
     }
 
     #[napi]
-    pub fn next_packet_id(&self) -> Result<f64> {
+    pub fn next_packet_id(&self) -> Result<BigInt> {
         let guard = locked(&self.inner, "track sender")?;
-        Ok(guard.as_ref().ok_or_else(closed_channel)?.next_packet_id() as f64)
+        guard
+            .as_ref()
+            .ok_or_else(closed_channel)?
+            .try_next_packet_id()
+            .map(BigInt::from)
+            .map_err(io_error)
     }
 
     #[napi]
@@ -3500,16 +3632,16 @@ impl TrackSender {
         Ok(guard.as_ref().ok_or_else(closed_channel)?.bump_epoch() as f64)
     }
 
-    #[napi(ts_return_type = "Promise<number>")]
-    pub async fn send_video(&self, spec: VideoSendSpec) -> Result<f64> {
+    #[napi(ts_return_type = "Promise<bigint>")]
+    pub async fn send_video(&self, spec: VideoSendSpec) -> Result<BigInt> {
         let data = spec.data.to_vec();
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let guard = locked(&inner, "track sender")?;
             let sender = guard.as_ref().ok_or_else(closed_channel)?;
             let packet_id = match spec.packet_id {
-                Some(value) => opt_u64(Some(value), "packetId")?,
-                None => sender.next_packet_id(),
+                Some(value) => wide_u64(&value, "packetId")?,
+                None => sender.try_next_packet_id().map_err(io_error)?,
             };
             let epoch = match spec.epoch {
                 Some(value) => unsigned::<u32>(Some(value), "epoch")?,
@@ -3519,32 +3651,38 @@ impl TrackSender {
                 .send(&EncodedPacket::Video(VideoPacketData {
                     epoch,
                     packet_id,
-                    pts_us: signed::<i64>(spec.pts_us, "pts_us")?,
+                    pts_us: wide_i64(&spec.pts_us, "pts_us")?,
                     dts_us: spec
                         .dts_us
-                        .map(|value| signed::<i64>(value, "dtsUs"))
+                        .as_ref()
+                        .map(|value| wide_i64(value, "dtsUs"))
                         .transpose()?
-                        .unwrap_or(signed::<i64>(spec.pts_us, "pts_us")?),
-                    duration_us: opt_u64(spec.duration_us, "durationUs")?,
+                        .unwrap_or(wide_i64(&spec.pts_us, "pts_us")?),
+                    duration_us: spec
+                        .duration_us
+                        .as_ref()
+                        .map(|v| wide_u64(v, "durationUs"))
+                        .transpose()?
+                        .unwrap_or(0),
                     key: spec.key.unwrap_or(false),
                     data,
                 }))
-                .map(|sequence| sequence as f64)
+                .map(BigInt::from)
                 .map_err(io_error)
         })
         .await
     }
 
-    #[napi(ts_return_type = "Promise<number>")]
-    pub async fn send_audio(&self, spec: AudioSendSpec) -> Result<f64> {
+    #[napi(ts_return_type = "Promise<bigint>")]
+    pub async fn send_audio(&self, spec: AudioSendSpec) -> Result<BigInt> {
         let data = spec.data.to_vec();
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let guard = locked(&inner, "track sender")?;
             let sender = guard.as_ref().ok_or_else(closed_channel)?;
             let packet_id = match spec.packet_id {
-                Some(value) => opt_u64(Some(value), "packetId")?,
-                None => sender.next_packet_id(),
+                Some(value) => wide_u64(&value, "packetId")?,
+                None => sender.try_next_packet_id().map_err(io_error)?,
             };
             let epoch = match spec.epoch {
                 Some(value) => unsigned::<u32>(Some(value), "epoch")?,
@@ -3554,12 +3692,12 @@ impl TrackSender {
                 .send(&EncodedPacket::Audio(AudioPacketData {
                     epoch,
                     packet_id,
-                    pts_us: signed::<i64>(spec.pts_us, "pts_us")?,
-                    dts_us: signed::<i64>(spec.pts_us, "pts_us")?,
-                    duration_us: opt_u64(Some(spec.duration_us), "durationUs")?,
+                    pts_us: wide_i64(&spec.pts_us, "pts_us")?,
+                    dts_us: wide_i64(&spec.pts_us, "pts_us")?,
+                    duration_us: wide_u64(&spec.duration_us, "durationUs")?,
                     data,
                 }))
-                .map(|sequence| sequence as f64)
+                .map(BigInt::from)
                 .map_err(io_error)
         })
         .await
@@ -3598,10 +3736,26 @@ impl Session {
         .await
     }
 
-    /// Grant the presenter's microphone flow, so it can send PCM on the reverse channel.
     #[napi(ts_return_type = "Promise<void>")]
     pub async fn grant_audio_input(&self, channel: &TrackChannel) -> Result<()> {
-        let inner = Arc::clone(&channel.inner);
+        channel.grant_audio_input().await
+    }
+
+    #[napi(ts_return_type = "Promise<MicPacketPayload | null>")]
+    pub async fn take_audio_input(
+        &self,
+        channel: &TrackChannel,
+    ) -> Result<Option<MicPacketPayload>> {
+        channel.take_audio_input().await
+    }
+}
+
+#[napi]
+impl TrackChannel {
+    /// Grant the presenter's microphone flow, so it can send PCM on the reverse channel.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub async fn grant_audio_input(&self) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
         blocking(move || {
             let guard = locked(&inner, "track channel")?;
             guard
@@ -3615,11 +3769,8 @@ impl Session {
 
     /// Take one microphone PCM packet, if the presenter has produced one.
     #[napi(ts_return_type = "Promise<MicPacketPayload | null>")]
-    pub async fn take_audio_input(
-        &self,
-        channel: &TrackChannel,
-    ) -> Result<Option<MicPacketPayload>> {
-        let inner = Arc::clone(&channel.inner);
+    pub async fn take_audio_input(&self) -> Result<Option<MicPacketPayload>> {
+        let inner = Arc::clone(&self.inner);
         blocking(move || {
             let guard = locked(&inner, "track channel")?;
             let packet = guard
@@ -3629,8 +3780,8 @@ impl Session {
                 .map_err(io_error)?;
             Ok(packet.map(|packet| MicPacketPayload {
                 epoch: packet.epoch as f64,
-                packet_id: packet.packet_id as f64,
-                pts_us: packet.pts_us as f64,
+                packet_id: packet.packet_id.into(),
+                pts_us: packet.pts_us.into(),
                 pcm: Vec::from(packet.pcm).into(),
             }))
         })
@@ -3641,8 +3792,8 @@ impl Session {
 #[napi(object)]
 pub struct MicPacketPayload {
     pub epoch: f64,
-    pub packet_id: f64,
-    pub pts_us: f64,
+    pub packet_id: BigInt,
+    pub pts_us: BigInt,
     /// Exactly `PCM_BYTES` (1920) bytes of little-endian s16LE mono at 48 kHz, 20 ms.
     pub pcm: Buffer,
 }
@@ -3952,16 +4103,22 @@ impl DesktopSession {
     }
 
     /// Send one video access unit; `packetId`/`epoch` default to the sender's continuity.
-    #[napi(ts_return_type = "Promise<number>")]
-    pub async fn send_video(&self, spec: VideoSendSpec) -> Result<f64> {
+    #[napi(ts_return_type = "Promise<bigint>")]
+    pub async fn send_video(&self, spec: VideoSendSpec) -> Result<BigInt> {
         let data = spec.data.to_vec();
         let packet_id = spec.packet_id;
-        let pts_us = signed::<i64>(spec.pts_us, "pts_us")?;
+        let pts_us = wide_i64(&spec.pts_us, "pts_us")?;
         let dts_us = spec
             .dts_us
-            .map(|value| signed::<i64>(value, "dtsUs"))
+            .as_ref()
+            .map(|value| wide_i64(value, "dtsUs"))
             .transpose()?;
-        let duration_us = opt_u64(spec.duration_us, "durationUs")?;
+        let duration_us = spec
+            .duration_us
+            .as_ref()
+            .map(|v| wide_u64(v, "durationUs"))
+            .transpose()?
+            .unwrap_or(0);
         let key = spec.key.unwrap_or(false);
         let epoch = spec.epoch;
         let inner = Arc::clone(&self.inner);
@@ -3970,8 +4127,8 @@ impl DesktopSession {
             let desktop = guard.as_mut().ok_or_else(closed_session)?;
             let sender = desktop.video_sender();
             let packet_id = match packet_id {
-                Some(value) => opt_u64(Some(value), "packetId")?,
-                None => sender.next_packet_id(),
+                Some(value) => wide_u64(&value, "packetId")?,
+                None => sender.try_next_packet_id().map_err(io_error)?,
             };
             let epoch = match epoch {
                 Some(value) => unsigned::<u32>(Some(value), "epoch")?,
@@ -3987,19 +4144,23 @@ impl DesktopSession {
                     key,
                     data,
                 }))
-                .map(|sequence| sequence as f64)
+                .map(BigInt::from)
                 .map_err(io_error)
         })
         .await
     }
 
     /// Send one audio access unit through the audio sender.
-    #[napi(ts_return_type = "Promise<number>")]
-    pub async fn send_audio(&self, spec: AudioSendSpec) -> Result<f64> {
+    #[napi(ts_return_type = "Promise<bigint>")]
+    pub async fn send_audio(&self, spec: AudioSendSpec) -> Result<BigInt> {
         let data = spec.data.to_vec();
-        let packet_id = opt_u64(Some(spec.packet_id.unwrap_or(0.0)), "packetId")?;
-        let pts_us = signed::<i64>(spec.pts_us, "pts_us")?;
-        let duration_us = opt_u64(Some(spec.duration_us), "durationUs")?;
+        let packet_id = spec
+            .packet_id
+            .as_ref()
+            .map(|v| wide_u64(v, "packetId"))
+            .transpose()?;
+        let pts_us = wide_i64(&spec.pts_us, "pts_us")?;
+        let duration_us = wide_u64(&spec.duration_us, "durationUs")?;
         let inner = Arc::clone(&self.inner);
         blocking(move || {
             let mut guard = locked(&inner, "desktop session")?;
@@ -4010,13 +4171,16 @@ impl DesktopSession {
             sender
                 .send(&EncodedPacket::Audio(AudioPacketData {
                     epoch: sender.current_epoch(),
-                    packet_id,
+                    packet_id: match packet_id {
+                        Some(id) => id,
+                        None => sender.try_next_packet_id().map_err(io_error)?,
+                    },
                     pts_us,
                     dts_us: pts_us,
                     duration_us,
                     data,
                 }))
-                .map(|sequence| sequence as f64)
+                .map(BigInt::from)
                 .map_err(io_error)
         })
         .await
@@ -4542,23 +4706,21 @@ impl Presenter {
         presenter.apply_outer_position(
             source_key_from(&source)?,
             vivid_sdk::presenter::BridgePositionSnapshot {
-                decoder_reset_serial: unsigned::<u64>(
-                    Some(position.decoder_reset_serial),
+                decoder_reset_serial: wide_u64(
+                    &position.decoder_reset_serial,
                     "decoder_reset_serial",
                 )?,
                 playing: position.playing,
-                start_pts_us: signed::<i64>(position.start_pts_us, "start_pts_us")?,
-                state: unsigned::<u64>(Some(position.state), "state")?,
+                start_pts_us: wide_i64(&position.start_pts_us, "start_pts_us")?,
+                state: wide_u64(&position.state, "state")?,
                 clock_pts_us: position
                     .clock_pts_us
-                    .map(|value| signed(value, "clockPtsUs"))
+                    .as_ref()
+                    .map(|value| wide_i64(value, "clockPtsUs"))
                     .transpose()?,
-                decoded_pts_us: signed::<i64>(position.decoded_pts_us, "decoded_pts_us")?,
-                presented_pts_us: signed::<i64>(position.presented_pts_us, "presented_pts_us")?,
-                presentation_id: unsigned::<u64>(
-                    Some(position.presentation_id),
-                    "presentation_id",
-                )?,
+                decoded_pts_us: wide_i64(&position.decoded_pts_us, "decoded_pts_us")?,
+                presented_pts_us: wide_i64(&position.presented_pts_us, "presented_pts_us")?,
+                presentation_id: wide_u64(&position.presentation_id, "presentation_id")?,
             },
         );
         Ok(())

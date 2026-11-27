@@ -13,6 +13,115 @@ use vivid_protocol::revision::TargetGeneration;
 
 use crate::*;
 
+/// An opaque activation or resume credential and its retryable establishment attempt.
+///
+/// Prepare once with the worker's endpoints and profiles, then retry `connect` on transport
+/// failure within the original deadline. Identity is observable without exporting secret bytes.
+pub struct LeaseConnection {
+    authentication: ProducerAuthentication,
+    attempt: Option<EstablishmentAttempt>,
+    context_id: u64,
+    lease_id: u64,
+    session_id: Option<u64>,
+    resume_generation: Option<u64>,
+}
+
+impl LeaseConnection {
+    /// Wrap the activation secret returned by the lease builder.
+    ///
+    /// # Errors
+    /// Returns an error if the one-use secret was already taken or randomness is unavailable.
+    pub fn activation(context_id: u64, mut secret: ActivationSecret) -> io::Result<Self> {
+        let lease_id = secret.lease_id();
+        let bytes = secret
+            .take()
+            .ok_or_else(|| invalid_input("lease activation already taken"))?;
+        Ok(Self {
+            authentication: ProducerAuthentication::lease_activation_bytes(
+                context_id, lease_id, bytes,
+            )?,
+            attempt: None,
+            context_id,
+            lease_id,
+            session_id: None,
+            resume_generation: None,
+        })
+    }
+
+    /// Prepare a credential for a currently connected leased producer.
+    ///
+    /// # Errors
+    /// Returns an error for a root session or unavailable resume authentication.
+    pub fn resume(session: &Session) -> io::Result<Self> {
+        let authentication = session.resume_authentication()?;
+        let ProducerAuthentication::Resume {
+            context_id,
+            lease_id,
+            session_id,
+            resume_generation,
+            ..
+        } = authentication
+        else {
+            return Err(invalid_data("expected lease resume authentication"));
+        };
+        Ok(Self {
+            authentication,
+            attempt: None,
+            context_id,
+            lease_id,
+            session_id: Some(session_id),
+            resume_generation: Some(resume_generation),
+        })
+    }
+
+    /// Return the public context, lease, previous session, and previous resume generation.
+    pub fn identity(&self) -> (u64, u64, Option<u64>, Option<u64>) {
+        (
+            self.context_id,
+            self.lease_id,
+            self.session_id,
+            self.resume_generation,
+        )
+    }
+
+    /// Bind one authenticated attempt to the supplied transport and negotiation settings.
+    ///
+    /// # Errors
+    /// Invalid configuration leaves the credential available for another preparation.
+    pub fn prepare(
+        &mut self,
+        mut config: ProducerConfig,
+        timeout: std::time::Duration,
+    ) -> io::Result<()> {
+        if self.attempt.is_some()
+            || !matches!(
+                config.authentication,
+                ProducerAuthentication::RootFromEnvironment
+            )
+        {
+            return Err(invalid_input(
+                "credential already prepared or conflicting authentication supplied",
+            ));
+        }
+        std::mem::swap(&mut self.authentication, &mut config.authentication);
+        let result = EstablishmentAttempt::prepare(&mut config, timeout);
+        std::mem::swap(&mut self.authentication, &mut config.authentication);
+        self.attempt = Some(result?);
+        Ok(())
+    }
+
+    /// Connect or retry the identical HELLO after a transport failure.
+    ///
+    /// # Errors
+    /// Reports preparation, transport, expiry and authentication failures from the SDK.
+    pub fn connect(&mut self) -> io::Result<Session> {
+        self.attempt
+            .as_mut()
+            .ok_or_else(|| invalid_input("prepare the credential before connecting"))?
+            .connect()
+    }
+}
+
 impl Session {
     /// Prepare a fresh, secret-bearing resume authentication request for this leased session.
     ///

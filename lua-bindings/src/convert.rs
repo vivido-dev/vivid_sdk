@@ -60,7 +60,12 @@ fn unsigned(value: &LuaValue, name: &str) -> LuaResult<u64> {
 
 fn signed(value: &LuaValue, name: &str) -> LuaResult<i64> {
     match integral(value) {
-        Some(Ok(number)) if number.unsigned_abs() <= u128::from(EXACT) => Ok(number as i64),
+        Some(Ok(number))
+            if number.unsigned_abs() <= u128::from(EXACT)
+                || (EXACT == i64::MAX as u64 && number == i128::from(i64::MIN)) =>
+        {
+            i64::try_from(number).map_err(|_| inexact(name))
+        }
         Some(_) => Err(inexact(name)),
         None => Err(invalid(format!("{name} must be an integer"))),
     }
@@ -81,7 +86,35 @@ macro_rules! unsigned_field {
         }
     )*};
 }
-unsigned_field!(u8, u16, u32, u64, usize);
+unsigned_field!(u8, u16, u32, usize);
+
+impl Field for u64 {
+    fn from_value(value: LuaValue, name: &str) -> LuaResult<Self> {
+        if let LuaValue::String(text) = value {
+            let bytes = text.as_bytes();
+            if !bytes.is_empty()
+                && bytes.len() <= 20
+                && bytes.iter().all(u8::is_ascii_digit)
+                && (bytes.len() == 1 || bytes[0] != b'0')
+            {
+                return text.to_str()?.parse().map_err(|_| inexact(name));
+            }
+            return Err(invalid(format!(
+                "{name} must be a canonical unsigned decimal"
+            )));
+        }
+        unsigned(&value, name)
+    }
+}
+
+/// Return a native integer where exact, otherwise the canonical unsigned decimal.
+pub fn exact_u64(lua: &Lua, value: u64) -> LuaResult<LuaValue> {
+    if value <= EXACT {
+        value.into_lua(lua)
+    } else {
+        Ok(LuaValue::String(lua.create_string(value.to_string())?))
+    }
+}
 
 macro_rules! signed_field {
     ($($ty:ty),*) => {$(
@@ -93,7 +126,35 @@ macro_rules! signed_field {
         }
     )*};
 }
-signed_field!(i16, i32, i64);
+signed_field!(i16, i32);
+
+impl Field for i64 {
+    fn from_value(value: LuaValue, name: &str) -> LuaResult<Self> {
+        if let LuaValue::String(text) = value {
+            let text = text.to_str()?;
+            if text.len() > 20 {
+                return Err(inexact(name));
+            }
+            let number = text.parse::<i64>().map_err(|_| inexact(name))?;
+            if text.as_ref() == number.to_string() {
+                return Ok(number);
+            }
+            return Err(invalid(format!(
+                "{name} must be a canonical signed decimal"
+            )));
+        }
+        signed(&value, name)
+    }
+}
+
+/// Return signed microseconds or offsets without rounding at the Lua number boundary.
+pub fn exact_i64(lua: &Lua, value: i64) -> LuaResult<LuaValue> {
+    if EXACT == i64::MAX as u64 || value.unsigned_abs() <= EXACT {
+        value.into_lua(lua)
+    } else {
+        Ok(LuaValue::String(lua.create_string(value.to_string())?))
+    }
+}
 
 impl Field for f64 {
     fn from_value(value: LuaValue, name: &str) -> LuaResult<Self> {
@@ -264,8 +325,8 @@ pub fn micros(duration: Duration) -> u64 {
 /// is absent, as `nil` is.
 pub fn cbor_to_lua(lua: &Lua, value: &Value) -> LuaResult<LuaValue> {
     Ok(match value {
-        Value::Unsigned(unsigned) => unsigned.into_lua(lua)?,
-        Value::Negative(negative) => negative.into_lua(lua)?,
+        Value::Unsigned(unsigned) => exact_u64(lua, *unsigned)?,
+        Value::Negative(negative) => exact_i64(lua, *negative)?,
         Value::Bytes(bytes) => LuaValue::String(lua.create_string(bytes)?),
         Value::Text(text) => LuaValue::String(lua.create_string(text)?),
         Value::Bool(flag) => LuaValue::Boolean(*flag),
@@ -285,7 +346,7 @@ pub fn cbor_to_lua(lua: &Lua, value: &Value) -> LuaResult<LuaValue> {
 pub fn payload_to_lua(lua: &Lua, payload: &PayloadMap) -> LuaResult<LuaTable> {
     let table = lua.create_table_with_capacity(0, payload.len())?;
     for (key, value) in payload {
-        table.raw_set(*key, cbor_to_lua(lua, value)?)?;
+        table.raw_set(exact_u64(lua, *key)?, cbor_to_lua(lua, value)?)?;
     }
     Ok(table)
 }

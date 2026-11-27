@@ -8,7 +8,7 @@ use std::time::Duration;
 use mlua::prelude::*;
 use vivid_sdk::{InputBinding, InputBindingStatus, InputLane, InputLaneEvent, InputTuple};
 
-use crate::convert::{arg, check_keys, get, need, opt, payload_to_lua, timeout};
+use crate::convert::{arg, check_keys, exact_u64, get, need, opt, payload_to_lua, timeout};
 use crate::error::{IoResultExt, closed};
 use crate::session::LuaSession;
 
@@ -37,8 +37,11 @@ impl LuaInputLane {
 
 impl LuaUserData for LuaInputLane {
     fn add_fields<F: LuaUserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("generation", |_, this| {
-            Ok(this.inner.as_ref().map(InputLane::generation).unwrap_or(0))
+        fields.add_field_method_get("generation", |lua, this| {
+            exact_u64(
+                lua,
+                this.inner.as_ref().map(InputLane::generation).unwrap_or(0),
+            )
         });
         fields.add_field_method_get("closed", |_, this| Ok(this.inner.is_none()));
     }
@@ -132,25 +135,43 @@ fn input_binding(config: &LuaTable) -> LuaResult<InputBinding> {
 
 fn binding_status(lua: &Lua, status: InputBindingStatus) -> LuaResult<LuaTable> {
     let table = lua.create_table()?;
-    table.set("producer_epoch", status.producer_epoch)?;
-    table.set("grant_generation", status.grant_generation)?;
-    table.set("context_id", status.context_id)?;
-    table.set("surface_id", status.surface_id)?;
-    table.set("surface_generation", status.surface_generation)?;
-    table.set("effective_classes", status.effective_classes)?;
+    table.set("producer_epoch", exact_u64(lua, status.producer_epoch)?)?;
+    table.set("grant_generation", exact_u64(lua, status.grant_generation)?)?;
+    table.set("context_id", exact_u64(lua, status.context_id)?)?;
+    table.set("surface_id", exact_u64(lua, status.surface_id)?)?;
+    table.set(
+        "surface_generation",
+        exact_u64(lua, status.surface_generation)?,
+    )?;
+    table.set(
+        "effective_classes",
+        exact_u64(lua, status.effective_classes)?,
+    )?;
     table.set("state", status.state)?;
     table.set("reason", status.reason)?;
-    table.set("watchdog_timeout_us", status.watchdog_timeout_us)?;
+    table.set(
+        "watchdog_timeout_us",
+        exact_u64(lua, status.watchdog_timeout_us)?,
+    )?;
     Ok(table)
 }
 
 /// The complete grant identity, flattened into the event: an injection gate compares all of it.
-fn set_tuple(table: &LuaTable, binding: &InputTuple) -> LuaResult<()> {
-    table.set("producer_epoch", binding.producer_epoch.get())?;
-    table.set("grant_generation", binding.grant_generation.get())?;
-    table.set("context_id", binding.context_id)?;
-    table.set("surface_id", binding.surface_id)?;
-    table.set("surface_generation", binding.surface_generation.get())?;
+fn set_tuple(lua: &Lua, table: &LuaTable, binding: &InputTuple) -> LuaResult<()> {
+    table.set(
+        "producer_epoch",
+        exact_u64(lua, binding.producer_epoch.get())?,
+    )?;
+    table.set(
+        "grant_generation",
+        exact_u64(lua, binding.grant_generation.get())?,
+    )?;
+    table.set("context_id", exact_u64(lua, binding.context_id)?)?;
+    table.set("surface_id", exact_u64(lua, binding.surface_id)?)?;
+    table.set(
+        "surface_generation",
+        exact_u64(lua, binding.surface_generation.get())?,
+    )?;
     Ok(())
 }
 
@@ -165,23 +186,29 @@ fn lane_event(lua: &Lua, event: InputLaneEvent) -> LuaResult<LuaTable> {
             // The presenter's exact payload, undecoded: it still has to pass the host's gate.
             table.set("kind", "input")?;
             table.set("record_type", record_type)?;
-            table.set("surface_id", surface_id)?;
+            table.set("surface_id", exact_u64(lua, surface_id)?)?;
             table.set("payload", payload_to_lua(lua, &payload)?)?;
         }
         InputLaneEvent::Renew(renewal) => {
             table.set("kind", "renew")?;
-            set_tuple(&table, &renewal.binding)?;
-            table.set("renewal_sequence", renewal.renewal_sequence)?;
-            table.set("watchdog_timeout_us", renewal.watchdog_timeout_us)?;
+            set_tuple(lua, &table, &renewal.binding)?;
+            table.set(
+                "renewal_sequence",
+                exact_u64(lua, renewal.renewal_sequence)?,
+            )?;
+            table.set(
+                "watchdog_timeout_us",
+                exact_u64(lua, renewal.watchdog_timeout_us)?,
+            )?;
         }
         InputLaneEvent::Revoked(termination) => {
             table.set("kind", "revoked")?;
-            set_tuple(&table, &termination.binding)?;
+            set_tuple(lua, &table, &termination.binding)?;
             table.set("reason", termination.reason)?;
         }
         InputLaneEvent::Reset(termination) => {
             table.set("kind", "reset")?;
-            set_tuple(&table, &termination.binding)?;
+            set_tuple(lua, &table, &termination.binding)?;
             table.set("reason", termination.reason)?;
         }
         InputLaneEvent::LaneClosed { diagnostic } => {

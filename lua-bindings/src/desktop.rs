@@ -97,22 +97,22 @@ impl LuaUserData for LuaDesktopSession {
         });
         methods.add_method(
             "send_video",
-            |_, this, (data, config): (LuaValue, LuaValue)| {
+            |lua, this, (data, config): (LuaValue, LuaValue)| {
                 let sender = this.get()?.video_sender();
                 let data = arg::<Bytes>(data, "data")?.0;
                 let packet = video_packet(sender, data, &arg::<LuaTable>(config, "video packet")?)?;
-                sender.send(&packet).lua()
+                crate::convert::exact_u64(lua, sender.send(&packet).lua()?)
             },
         );
         methods.add_method(
             "send_audio",
-            |_, this, (data, config): (LuaValue, LuaValue)| {
+            |lua, this, (data, config): (LuaValue, LuaValue)| {
                 let sender = this.get()?.audio_sender().ok_or_else(|| {
                     crate::error::invalid("this desktop session has no audio track")
                 })?;
                 let data = arg::<Bytes>(data, "data")?.0;
                 let packet = audio_packet(sender, data, &arg::<LuaTable>(config, "audio packet")?)?;
-                sender.send(&packet).lua()
+                crate::convert::exact_u64(lua, sender.send(&packet).lua()?)
             },
         );
         // Wait for decoded-output readiness and activate the video and audio slots atomically.

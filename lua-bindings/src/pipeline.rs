@@ -8,7 +8,7 @@ use vivid_sdk::{
     AudioPacketData, EncodedPacket, SendPressure, TrackSender, VideoPacketData, VideoRateControl,
 };
 
-use crate::convert::{Bytes, arg, check_keys, get, need};
+use crate::convert::{Bytes, arg, check_keys, exact_u64, get, need};
 use crate::error::IoResultExt;
 use crate::session::{LuaSession, LuaTrack, LuaTrackChannel};
 
@@ -38,8 +38,8 @@ pub fn add_channel_methods<M: LuaUserDataMethods<LuaTrackChannel>>(methods: &mut
         };
         let table = lua.create_table()?;
         table.set("epoch", packet.epoch)?;
-        table.set("packet_id", packet.packet_id)?;
-        table.set("pts_us", packet.pts_us)?;
+        table.set("packet_id", exact_u64(lua, packet.packet_id)?)?;
+        table.set("pts_us", crate::convert::exact_i64(lua, packet.pts_us)?)?;
         table.set("pcm", lua.create_string(packet.pcm)?)?;
         Ok(LuaValue::Table(table))
     });
@@ -70,7 +70,7 @@ pub fn video_packet(
         },
         packet_id: match get(config, "packet_id")? {
             Some(packet_id) => packet_id,
-            None => sender.next_packet_id(),
+            None => sender.try_next_packet_id().lua()?,
         },
         pts_us,
         dts_us: get(config, "dts_us")?.unwrap_or(pts_us),
@@ -94,7 +94,7 @@ pub fn audio_packet(
         },
         packet_id: match get(config, "packet_id")? {
             Some(packet_id) => packet_id,
-            None => sender.next_packet_id(),
+            None => sender.try_next_packet_id().lua()?,
         },
         pts_us,
         dts_us: pts_us,
@@ -122,8 +122,8 @@ impl LuaUserData for LuaTrackSender {
                 this.inner.current_epoch()
             ))
         });
-        methods.add_method("next_packet_id", |_, this, ()| {
-            Ok(this.inner.next_packet_id())
+        methods.add_method("next_packet_id", |lua, this, ()| {
+            crate::convert::exact_u64(lua, this.inner.try_next_packet_id().lua()?)
         });
         methods.add_method("current_epoch", |_, this, ()| {
             Ok(this.inner.current_epoch())
@@ -135,20 +135,20 @@ impl LuaUserData for LuaTrackSender {
         });
         methods.add_method(
             "send_video",
-            |_, this, (data, config): (LuaValue, LuaValue)| {
+            |lua, this, (data, config): (LuaValue, LuaValue)| {
                 let data = arg::<Bytes>(data, "data")?.0;
                 let config = arg::<LuaTable>(config, "video packet")?;
                 let packet = video_packet(&this.inner, data, &config)?;
-                this.inner.send(&packet).lua()
+                crate::convert::exact_u64(lua, this.inner.send(&packet).lua()?)
             },
         );
         methods.add_method(
             "send_audio",
-            |_, this, (data, config): (LuaValue, LuaValue)| {
+            |lua, this, (data, config): (LuaValue, LuaValue)| {
                 let data = arg::<Bytes>(data, "data")?.0;
                 let config = arg::<LuaTable>(config, "audio packet")?;
                 let packet = audio_packet(&this.inner, data, &config)?;
-                this.inner.send(&packet).lua()
+                crate::convert::exact_u64(lua, this.inner.send(&packet).lua()?)
             },
         );
     }
@@ -208,25 +208,33 @@ impl LuaUserData for LuaVideoRateControl {
                 .observe_audio_backlog(arg(backlog, "backlog_us")?);
             Ok(())
         });
-        methods.add_method("poll", |_, this, ()| Ok(this.inner.poll()));
+        methods.add_method("poll", |lua, this, ()| {
+            this.inner.poll().map(|v| exact_u64(lua, v)).transpose()
+        });
         methods.add_method("snapshot", |lua, this, ()| {
             let snapshot = this.inner.snapshot();
             let table = lua.create_table()?;
             table.set(
                 "configured_bits_per_second",
-                snapshot.configured_bits_per_second,
+                exact_u64(lua, snapshot.configured_bits_per_second)?,
             )?;
-            table.set("target_bits_per_second", snapshot.target_bits_per_second)?;
-            table.set("adjustments", snapshot.adjustments)?;
+            table.set(
+                "target_bits_per_second",
+                exact_u64(lua, snapshot.target_bits_per_second)?,
+            )?;
+            table.set("adjustments", exact_u64(lua, snapshot.adjustments)?)?;
             table.set(
                 "rate_limited_us",
-                crate::convert::micros(snapshot.rate_limited),
+                exact_u64(lua, crate::convert::micros(snapshot.rate_limited))?,
             )?;
             table.set(
                 "flow_limited_us",
-                crate::convert::micros(snapshot.flow_limited),
+                exact_u64(lua, crate::convert::micros(snapshot.flow_limited))?,
             )?;
-            table.set("transport_us", crate::convert::micros(snapshot.transport))?;
+            table.set(
+                "transport_us",
+                exact_u64(lua, crate::convert::micros(snapshot.transport))?,
+            )?;
             Ok(table)
         });
     }

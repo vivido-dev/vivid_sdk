@@ -2,20 +2,20 @@
 
 A lease is how one producer hands a bounded piece of its own authority to another: the holder
 gets a context, a profile set, a resource contract, and a deadline, and nothing else. The
-activation secret is the lease's whole capability, so it leaves this module exactly once and is
-never part of a repr or an error.
+activation and resume credentials remain inside opaque native connection handles.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 from . import _constant_number, _native
-from ._native import Session
+from ._native import LeaseConnection, Session
 
 __all__ = [
     "ContextReady",
+    "LeaseConnection",
     "SessionLeaseReady",
     "create_context",
     "create_session_lease",
@@ -48,12 +48,7 @@ class ContextReady:
 
 @dataclass(frozen=True)
 class SessionLeaseReady:
-    """A minted session lease.
-
-    `activation_secret_hex` is the holder's whole capability. It is returned once and is not part
-    of this object's repr; hand it over through an authenticated channel and keep it out of logs
-    and command arguments.
-    """
+    """A minted session lease with an opaque, locally held worker credential."""
 
     context_id: int
     lease_id: int
@@ -64,8 +59,7 @@ class SessionLeaseReady:
     permitted_profiles: Tuple[str, ...]
     contract: Tuple[int, ...]
     revision: int
-    # Capability material: kept out of the repr so a log line or a traceback cannot carry it.
-    activation_secret_hex: str = field(repr=False)
+    activation: LeaseConnection = field(repr=False)
 
 
 def create_context(
@@ -104,7 +98,7 @@ def create_session_lease(
     permitted_profiles: Sequence[str],
     activation_timeout_us: int = DEFAULT_ACTIVATION_TIMEOUT_US,
     disconnect_grace_us: int = 0,
-    cleanup_policy: int = CLEANUP_SUSPEND_ON_UNCLEAN_LOSS,
+    cleanup_policy: int = CLEANUP_IMMEDIATE,
     contract: Optional[Sequence[int]] = None,
 ) -> SessionLeaseReady:
     """Mint a bounded session lease for a worker.
@@ -141,7 +135,7 @@ def set_observation(session: Session, mask: int) -> None:
     _native.set_observation(session, mask)
 
 
-def prepare_resume(session: Session) -> Dict[str, int]:
+def prepare_resume(session: Session) -> LeaseConnection:
     """The identity a resuming producer needs, for sessions established through a lease.
 
     Root sessions are deliberately non-resumable and report so rather than yielding an identity

@@ -134,11 +134,12 @@ contexts, leases, and resume identity (`session:create_context{...}`,
 - **Placement** takes ordinary cell numbers — `{ width = 16, height = 8 }`, fractions allowed —
   and scales them to the wire's 32.32 fixed point, because Lua 5.1 and LuaJIT have no 64-bit
   shift to write `16 << 32` with.
-- **Integers** must be integral, in range, and exact. LuaJIT, 5.1 and 5.2 carry numbers as doubles,
-  exact below 2^53; 5.3 and later have 64-bit integers, exact to 2^63 - 1. A value outside that is
-  refused, never rounded into another ID. Values the SDK returns above those limits cannot be
-  carried exactly; the SDK never allocates such IDs itself, and handles such as a retained overlay
-  image are passed as handles rather than numbers so their identities stay whole.
+- **Wire integers** accept a host integer within the exact range of the Lua runtime, or a
+  canonical decimal string for a 64-bit field. On LuaJIT and 5.1/5.2 the safe numeric range
+  ends at 2^53 − 1. Lua 5.3+ with 64-bit integers supports the complete signed range. Lease
+  and session identities, surface and track IDs, packet timestamps, overlay revisions and raw
+  integer-keyed control payloads return native integers where exact and decimal strings outside
+  that range. Use the returned value directly when passing an identity back to the SDK.
 - **Configuration tables** are checked for unknown keys, so `{ logical_widht = 2 }` is an error
   rather than a silently ignored field. Booleans must be booleans; `compress = 1` is refused.
 - **Bytes** are Lua strings: pixels, encoded images, PCM, a digest.
@@ -199,8 +200,13 @@ running:close()
 
 A pane capability is capability material: hand it to one producer over something that is not a
 command line, and do not log it. It never appears in a handle's `tostring`. A minted lease's
-activation secret is returned as a second value from `create_session_lease` and is never part of
-the lease table, for the same reason.
+activation credential is opaque userdata in the returned table's `activation` field. Call
+`grant.activation:prepare(options)` and `grant.activation:connect()` to establish a producer.
+For reconnects, mint the lease with `CLEANUP_SUSPEND_ON_UNCLEAN_LOSS` and a positive
+`disconnect_grace_us`. Prepare a credential with `session:prepare_resume()` before unclean
+loss. Call `session:disconnect()` to drop the socket explicitly. Prepare and connect the
+resume credential, then use `resumed:adopt_surface(surface)` and `resumed:adopt_track(track)`
+to reconcile retained objects. The same prepared attempt may retry within its original deadline.
 
 `capture_pane` composes the producer's own retained surfaces. It is not a screenshot — terminal
 text belongs to a renderer, and this presenter has none. A capture that produced nothing says why
@@ -258,9 +264,5 @@ Python's standard library, because Lua has no sockets; they are skipped without 
 
 ## Current limits
 
-- Lease and resume identity queries do not yet provide an activation or resume connection
-  workflow, as in the other bindings.
-- Overlay hit IDs, revisions, and asset IDs above the integer limits above cannot be written or
-  read exactly from Lua; Python and TypeScript carry them at full width.
 - No prebuilt rocks are published, and Windows builds are untested; the automation client is Unix
   only.

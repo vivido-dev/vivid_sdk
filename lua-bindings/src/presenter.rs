@@ -12,7 +12,9 @@ use vivid_sdk::presenter::{
 };
 use vivid_sdk::{DesktopTarget, OutputDescriptor, Rotation};
 
-use crate::convert::{Bytes, Field, arg, check_keys, get, need, opt, options, sequence, timeout};
+use crate::convert::{
+    Bytes, Field, arg, check_keys, exact_u64, get, need, opt, options, sequence, timeout,
+};
 use crate::error::{IoResultExt, closed, vivid};
 
 /// `vivid.presenter.start(endpoint, options)`.
@@ -83,10 +85,10 @@ impl LuaPresenter {
 /// The complete owner tuple of one track, as the presenter sees it.
 fn source_key(lua: &Lua, source: SourceKey) -> LuaResult<LuaTable> {
     let table = lua.create_table()?;
-    table.set("producer", source.producer)?;
-    table.set("context", source.context)?;
-    table.set("surface", source.surface)?;
-    table.set("track", source.track)?;
+    table.set("producer", exact_u64(lua, source.producer)?)?;
+    table.set("context", exact_u64(lua, source.context)?)?;
+    table.set("surface", exact_u64(lua, source.surface)?)?;
+    table.set("track", exact_u64(lua, source.track)?)?;
     Ok(table)
 }
 
@@ -181,7 +183,7 @@ impl LuaUserData for LuaPresenter {
                 for layer in &capture.layers {
                     let entry = lua.create_table()?;
                     entry.set("source", source_key(lua, layer.source)?)?;
-                    entry.set("node_id", layer.node_id)?;
+                    entry.set("node_id", exact_u64(lua, layer.node_id)?)?;
                     entry.set("z_index", layer.z_index)?;
                     entry.set("x", layer.x)?;
                     entry.set("y", layer.y)?;
@@ -200,7 +202,7 @@ impl LuaUserData for LuaPresenter {
                         CaptureContent::Raster(raster) => {
                             content.set("kind", "raster")?;
                             content.set("epoch", raster.epoch)?;
-                            content.set("frame_id", raster.frame_id)?;
+                            content.set("frame_id", exact_u64(lua, raster.frame_id)?)?;
                             content.set("width", raster.width)?;
                             content.set("height", raster.height)?;
                             // A copy: the retained buffer is mutated by the presenter's threads.
@@ -218,7 +220,7 @@ impl LuaUserData for LuaPresenter {
                 for skip in &capture.skipped {
                     let entry = lua.create_table()?;
                     entry.set("source", source_key(lua, skip.source)?)?;
-                    entry.set("node_id", skip.node_id)?;
+                    entry.set("node_id", exact_u64(lua, skip.node_id)?)?;
                     entry.set("reason", skip.reason.as_str())?;
                     skipped.push(entry)?;
                 }
@@ -258,18 +260,31 @@ impl LuaUserData for LuaPresenter {
             this.get()?.revoke_microphones();
             Ok(())
         });
-        methods.add_method("notify_capabilities_changed", |_, this, mask: LuaValue| {
-            this.get()?
-                .notify_capabilities_changed(arg(mask, "reason_mask")?)
-                .lua()
-        });
+        methods.add_method(
+            "notify_capabilities_changed",
+            |lua, this, mask: LuaValue| {
+                exact_u64(
+                    lua,
+                    this.get()?
+                        .notify_capabilities_changed(arg(mask, "reason_mask")?)
+                        .lua()?,
+                )
+            },
+        );
         methods.add_method(
             "update_desktop_target",
-            |_, this, (pane, width, height, mask): (LuaValue, LuaValue, LuaValue, LuaValue)| {
+            |lua, this, (pane, width, height, mask): (LuaValue, LuaValue, LuaValue, LuaValue)| {
                 let target = desktop_target(arg(width, "width")?, arg(height, "height")?);
-                this.get()?
-                    .update_desktop_target(arg(pane, "pane")?, target, arg(mask, "reason_mask")?)
-                    .lua()
+                exact_u64(
+                    lua,
+                    this.get()?
+                        .update_desktop_target(
+                            arg(pane, "pane")?,
+                            target,
+                            arg(mask, "reason_mask")?,
+                        )
+                        .lua()?,
+                )
             },
         );
         methods.add_method(
@@ -320,11 +335,14 @@ impl LuaUserData for LuaPresenter {
                 Ok(())
             },
         );
-        methods.add_method("pane_for_source", |_, this, source: LuaValue| {
-            Ok(this.get()?.pane_for_source(source_from(source, "source")?))
+        methods.add_method("pane_for_source", |lua, this, source: LuaValue| {
+            this.get()?
+                .pane_for_source(source_from(source, "source")?)
+                .map(|v| exact_u64(lua, v))
+                .transpose()
         });
-        methods.add_method("projection_revision", |_, this, ()| {
-            Ok(this.get()?.revision())
+        methods.add_method("projection_revision", |lua, this, ()| {
+            exact_u64(lua, this.get()?.revision())
         });
 
         // -- Keyframes and outer playback --------------------------------------
@@ -423,16 +441,25 @@ impl LuaUserData for LuaPresenter {
                 .map_err(|error| vivid(error.to_string()))?;
             let table = lua.create_table()?;
             table.set("pinned", matches!(description.binding, Binding::Pinned))?;
-            table.set("producer", description.producer)?;
-            table.set("context", description.context_id)?;
-            table.set("surface", description.surface_id)?;
-            table.set("surface_revision", description.surface_revision)?;
-            table.set("surface_generation", description.surface_generation)?;
+            table.set("producer", exact_u64(lua, description.producer)?)?;
+            table.set("context", exact_u64(lua, description.context_id)?)?;
+            table.set("surface", exact_u64(lua, description.surface_id)?)?;
+            table.set(
+                "surface_revision",
+                exact_u64(lua, description.surface_revision)?,
+            )?;
+            table.set(
+                "surface_generation",
+                exact_u64(lua, description.surface_generation)?,
+            )?;
             if let Some(facts) = &description.track {
                 let track = lua.create_table()?;
-                track.set("track_id", facts.track_id)?;
-                track.set("revision", facts.revision)?;
-                track.set("channel_generation", facts.channel_generation)?;
+                track.set("track_id", exact_u64(lua, facts.track_id)?)?;
+                track.set("revision", exact_u64(lua, facts.revision)?)?;
+                track.set(
+                    "channel_generation",
+                    exact_u64(lua, facts.channel_generation)?,
+                )?;
                 track.set("media_epoch", facts.media_epoch)?;
                 track.set("capturable", facts.capturable)?;
                 table.set("track", track)?;

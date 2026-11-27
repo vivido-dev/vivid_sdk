@@ -293,8 +293,10 @@ def test_lease_secret_never_reaches_a_repr() -> None:
             lease_id=2,
             permitted_profiles=[vivid.PROFILE_CORE, vivid.PROFILE_TERMINAL_SURFACE],
         )
-        assert len(ready.activation_secret_hex) == 64
-        assert ready.activation_secret_hex not in repr(ready)
+        assert ready.activation.lease_id == ready.lease_id
+        assert ready.activation.context_id == ready.context_id
+        assert not hasattr(ready, "activation_secret_hex")
+        assert "activation=" not in repr(ready)
         assert "secret" not in repr(ready).lower()
     finally:
         vivid.close(session)

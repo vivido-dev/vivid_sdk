@@ -742,16 +742,20 @@ def connect(
     root_secret: Optional[str] = None,
     producer_name: str = "vivid-sdk-python",
     producer_version: str = __version__,
-    target_profile: str = PROFILE_TERMINAL_SURFACE,
+    target_profile: Optional[str] = None,
     required_profiles: Optional[Sequence[str]] = None,
     optional_profiles: Optional[Sequence[str]] = None,
+    maximum_control_body: Optional[int] = None,
 ) -> Session:
+    target = (PROFILE_DESKTOP_SURFACE if desktop else PROFILE_TERMINAL_SURFACE) if target_profile is None else target_profile
+    default_required = (PROFILE_CORE, target, PROFILE_LIVE_MEDIA) if desktop else (PROFILE_CORE, target)
+    default_optional = (PROFILE_DESKTOP_INPUT, PROFILE_OBSERVABILITY) if desktop else (PROFILE_LIVE_MEDIA, PROFILE_OBSERVABILITY, PROFILE_TIMED_MEDIA_SYNC, PROFILE_TIMED_MEDIA)
     required = tuple(
         sorted(
             set(
                 required_profiles
                 if required_profiles is not None
-                else (PROFILE_CORE, target_profile)
+                else default_required
             )
         )
     )
@@ -760,7 +764,7 @@ def connect(
             set(
                 optional_profiles
                 if optional_profiles is not None
-                else (PROFILE_LIVE_MEDIA, PROFILE_OBSERVABILITY, PROFILE_TIMED_MEDIA_SYNC, PROFILE_TIMED_MEDIA)
+                else default_optional
             ).difference(required)
         )
     )
@@ -775,7 +779,8 @@ def connect(
         root_secret=root_secret,
         producer_name=producer_name,
         producer_version=producer_version,
-        target_profile=target_profile,
+        target_profile=target,
+        maximum_control_body=maximum_control_body,
         required_profiles=required,
         optional_profiles=optional,
     )
@@ -795,6 +800,16 @@ def supports(session: Session, profile: str) -> bool:
 
 def session_info(session: Session) -> SessionInfo:
     return SessionInfo(**_native.session_info(session))
+
+
+def adopt_surface(session: Session, surface: Surface) -> None:
+    """Reconcile and adopt a retained surface after resuming."""
+    _native.adopt_surface(session, surface)
+
+
+def adopt_track(session: Session, track: Track) -> None:
+    """Reconcile and adopt a retained track after its surface."""
+    _native.adopt_track(session, track)
 
 
 def create_surface(session: Session, config: SurfaceConfig) -> Surface:
@@ -1203,6 +1218,11 @@ def wait_event(session: Session, *, timeout_us: int = MAX_TRACK_WAIT_TIMEOUT_US)
     return _typed_event(_native.wait_event(session, timeout_us=timeout_us))
 
 
+def disconnect(session: Session) -> None:
+    """Drop the transport without GOODBYE so a resumable lease can suspend."""
+    _native.disconnect(session)
+
+
 def abort(session: Session) -> None:
     """Close the lifecycle without a `GOODBYE` round trip, releasing blocked senders."""
     _native.abort(session)
@@ -1374,6 +1394,7 @@ __all__ = [
     "VideoTrackConfig",
     "VividError",
     "abort",
+    "disconnect",
     "activate_track",
     "activate_tracks",
     "advance_channel",
@@ -1413,6 +1434,8 @@ __all__ = [
     "close_channel",
     "connect",
     "create_surface",
+    "adopt_surface",
+    "adopt_track",
     "create_track",
     "destroy_surface",
     "destroy_track",

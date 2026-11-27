@@ -107,8 +107,8 @@ export interface NativeDesktopSession {
   readonly closed: boolean;
   videoTrack: () => Promise<unknown>;
   audioTrack: () => Promise<unknown | null>;
-  sendVideo: (spec: unknown) => Promise<number>;
-  sendAudio: (spec: unknown) => Promise<number>;
+  sendVideo: (spec: unknown) => Promise<bigint>;
+  sendAudio: (spec: unknown) => Promise<bigint>;
   activateSlots: () => Promise<void>;
   close: () => Promise<void>;
 }

@@ -76,6 +76,8 @@ test("an offline session drives surfaces, tracks, and channels", async () => {
     assert.ok(await channel.eos());
     await channel.close();
     assert.equal(channel.closed, true);
+    await assert.rejects(channel.grantAudioInput(), ClosedHandleError);
+    await assert.rejects(channel.takeAudioInput(), ClosedHandleError);
   } finally {
     await session.close();
   }
@@ -107,7 +109,7 @@ test("waitTrack reports a satisfied condition", async () => {
       height: 2,
     });
     const waited = await session.waitTrack(track, 7, undefined, 1000); // ChannelAccepted
-    assert.equal(waited.trackId, track.id);
+    assert.equal(waited.trackId, BigInt(track.id));
     assert.equal(waited.condition, 7);
   } finally {
     await session.close();
@@ -183,5 +185,39 @@ test("submodule constants agree with the root and the microphone wire shape", as
     for (const [name, value] of Object.entries(module)) {
       if (/^[A-Z_]+$/.test(name) && name in sdk) assert.equal(value, sdk[name], name);
     }
+  }
+});
+
+test("audio packets preserve wide IDs and signed timestamps", async () => {
+  const session = await connect({ offline: true });
+  try {
+    const surface = await session.createSurface({ logicalWidth: 2, logicalHeight: 2 });
+    const track = await session.createTrack(surface, {
+      kind: "audio", sampleRate: 48000, channels: 1,
+      extradata: Buffer.from("4f707573486561640101000080bb0000000000", "hex"),
+    });
+    const channel = await session.openTrackChannel(track);
+    const send = (packetId, ptsUs) => channel.sendAudio(Buffer.alloc(2), { packetId, ptsUs, durationUs: 20_000 });
+    const signedLimit = 1n << 63n;
+    const first = 1n << 53n;
+    const maximum = (1n << 64n) - 1n;
+    assert.equal(typeof await send(first, -signedLimit), "bigint");
+    assert.equal((await session.queryTrack(track)).lastMediaId, first);
+    await send(undefined, signedLimit - 1n);
+    assert.equal((await session.queryTrack(track)).lastMediaId, first + 1n);
+    for (const invalid of [signedLimit, -signedLimit - 1n, 2 ** 53]) {
+      await assert.rejects(send(maximum, invalid), VividError);
+    }
+    await assert.rejects(send(maximum + 1n, 0), VividError);
+    const recovered = await session.recoverChannel(track, Buffer.alloc(2));
+    assert.equal((await session.queryTrack(track)).lastMediaId, first + 2n);
+    assert.equal(await recovered.nextPacketId(), first + 3n);
+    await recovered.sendAudio(Buffer.alloc(2), { ptsUs: 0, durationUs: 20_000, packetId: maximum - 1n });
+    await recovered.sendAudio(Buffer.alloc(2), { ptsUs: 0, durationUs: 20_000 });
+    assert.equal((await session.queryTrack(track)).lastMediaId, maximum);
+    await assert.rejects(recovered.nextPacketId(), VividError);
+    await assert.rejects(session.recoverChannel(track, Buffer.alloc(2)), VividError);
+  } finally {
+    await session.close();
   }
 });

@@ -20,11 +20,11 @@ jobs:
         with:
           submodules: recursive
           path: vivid_sdk
-      # These branches are coupled until the protocol prerequisite is merged/released.
+      # Match the SDK’s sibling path dependency on vivid_protocol 1.5.13.
       - uses: actions/checkout@v4
         with:
           repository: vivido-dev/vivid_protocol
-          ref: e8ae56565c7064e7263c4993d3979f67038912e1
+          ref: ca0483e75f7a0ec55b4367268fe25b7333a5c5fd
           path: vivid_protocol
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

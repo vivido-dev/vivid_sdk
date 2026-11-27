@@ -43,6 +43,7 @@ export interface ConnectOptions {
   readonly desktop?: boolean;
   /** Record metadata-only control and track traces under this directory. */
   readonly traceDir?: string;
+  readonly maximumControlBody?: number;
   readonly endpointControl?: string;
   readonly endpointInteractive?: string;
   readonly endpointRealtime?: string;
@@ -200,7 +201,7 @@ export type TrackConfig =
 export interface SceneNodeConfig {
   readonly nodeId: number;
   /** The protocol's integer-keyed geometry map for the surface's coordinate model. */
-  readonly geometry: Readonly<Record<number, number | string | boolean>>;
+  readonly geometry: Readonly<Record<string, number | bigint | string | boolean>>;
   readonly fit?: number;
   readonly linearSampling?: boolean;
   readonly zIndex?: number;
@@ -217,37 +218,75 @@ export interface SlotBindingConfig {
 }
 
 /** Session identity and the profiles the presenter accepted. */
+export interface WaitSatisfied {
+  readonly contextId: bigint;
+  readonly surfaceId: bigint;
+  readonly trackId: bigint;
+  readonly revision: bigint;
+  readonly channelGeneration: bigint;
+  readonly condition: number;
+  readonly observedValue?: bigint;
+}
+
 export interface SessionInfo {
-  readonly sessionId: number;
+  readonly sessionId: bigint;
   /** Opaque session tag, hex. */
   readonly sessionTag: string;
-  readonly rootContextId: number;
-  readonly targetGeneration: number;
+  readonly rootContextId: bigint;
+  readonly targetGeneration: bigint;
   readonly targetProfile: string;
   readonly acceptedProfiles: readonly string[];
-  readonly sessionRevision: number;
-  readonly sceneRevision: number;
+  readonly sessionRevision: bigint;
+  readonly sceneRevision: bigint;
   readonly establishmentState: number;
-  readonly resumeGeneration: number;
+  readonly resumeGeneration: bigint;
 }
 
 export interface HeldPosition {
-  readonly trackId: number;
-  readonly channelGeneration: number;
+  readonly trackId: bigint;
+  readonly channelGeneration: bigint;
   readonly epoch: number;
-  readonly ptsUs: number;
+  readonly ptsUs: bigint;
   readonly estimated: boolean;
 }
 
 export interface PlaybackHold {
-  readonly contextId: number;
-  readonly surfaceId: number;
-  readonly serial: number;
+  readonly contextId: bigint;
+  readonly surfaceId: bigint;
+  readonly serial: bigint;
   readonly held: boolean;
-  readonly reasons: number;
+  readonly reasons: bigint;
   readonly playingIntent: boolean;
   readonly recoveryRequired: boolean;
   readonly position?: HeldPosition;
+}
+
+/** A producer track status snapshot. Timestamps are signed microseconds. */
+export interface TrackStatus {
+  readonly playbackHold?: PlaybackHold;
+  readonly contextId: bigint;
+  readonly surfaceId: bigint;
+  readonly trackId: bigint;
+  readonly kind: string;
+  readonly mode: number;
+  readonly revision: bigint;
+  readonly channelGeneration: bigint;
+  readonly lifecycle: bigint;
+  readonly attachmentState: bigint;
+  readonly milestones: bigint;
+  readonly mediaEpoch: number;
+  readonly lastMediaId: bigint;
+  readonly lastMediaRecordSequence: bigint;
+  readonly lastDecodedPtsUs: bigint;
+  readonly lastPresentedPtsUs: bigint;
+  readonly lastPresentationId: bigint;
+  readonly cumulativeFlowRecords: bigint;
+  readonly cumulativeFlowBodyBytes: bigint;
+  readonly maximumBodyBytes: bigint;
+  readonly maximumMediaRecords: bigint;
+  readonly ingressDepthBucket: bigint;
+  readonly playbackState: bigint;
+  readonly terminalLossCode?: bigint;
 }
 
 /** One session event, flattened by `kind`. */
@@ -322,6 +361,11 @@ export class Session {
     await call(this.raw.close());
   }
 
+  /** Drop the transport without GOODBYE so a resumable lease can suspend. */
+  disconnect(): void {
+    callSync(() => this.raw.disconnect());
+  }
+
   /** Close the lifecycle without a `GOODBYE` round trip, releasing blocked senders. */
   abort(): void {
     callSync(() => this.raw.abort());
@@ -338,6 +382,12 @@ export class Session {
   supports(profile: string): boolean {
     return callSync(() => this.raw.supports(profile)) as boolean;
   }
+
+  /** Reconcile and adopt a retained surface after authenticating a resumed session. */
+  async adoptSurface(surface: Surface): Promise<void> { await call(this.raw.adoptSurface(surface.raw)); }
+
+  /** Adopt a retained track after its owner surface. */
+  async adoptTrack(track: Track): Promise<void> { await call(this.raw.adoptTrack(track.raw)); }
 
   async allocateId(): Promise<number> {
     return call(this.raw.allocateId());
@@ -407,8 +457,8 @@ export class Session {
     await call(this.raw.destroyTrack(track.raw));
   }
 
-  async queryTrack(track: Track): Promise<Record<string, unknown> & { readonly playbackHold?: PlaybackHold }> {
-    return (await call(this.raw.queryTrack(track.raw))) as Record<string, unknown> & { readonly playbackHold?: PlaybackHold };
+  async queryTrack(track: Track): Promise<TrackStatus> {
+    return (await call(this.raw.queryTrack(track.raw))) as TrackStatus;
   }
 
   /** Whether the presenter would admit this track, without creating it. */
@@ -440,12 +490,12 @@ export class Session {
   async waitTrack(
     track: Track,
     condition: number,
-    value?: number,
+    value?: number | bigint,
     timeoutMs?: number,
-  ): Promise<Record<string, number>> {
+  ): Promise<WaitSatisfied> {
     return (await call(
       this.raw.waitTrack(track.raw, condition, value ?? undefined, timeoutMs),
-    )) as Record<string, number>;
+    )) as WaitSatisfied;
   }
 
   /** Activate this track into its configured slot at a compositor boundary. */
@@ -477,11 +527,11 @@ export class Session {
   async play(
     track: Track,
     options: {
-      readonly startPtsUs?: number;
-      readonly minimumBufferUs?: number;
-      readonly maximumLatencyUs?: number;
+      readonly startPtsUs?: number | bigint;
+      readonly minimumBufferUs?: number | bigint;
+      readonly maximumLatencyUs?: number | bigint;
       readonly synchronized?: boolean;
-      readonly holdSerial?: number;
+      readonly holdSerial?: number | bigint;
     } = {},
   ): Promise<void> {
     await call(
@@ -735,14 +785,14 @@ export class TrackChannel {
   async sendVideo(
     data: Uint8Array,
     options: {
-      readonly ptsUs: number;
-      readonly packetId?: number;
-      readonly dtsUs?: number;
-      readonly durationUs?: number;
+      readonly ptsUs: number | bigint;
+      readonly packetId?: number | bigint;
+      readonly dtsUs?: number | bigint;
+      readonly durationUs?: number | bigint;
       readonly key?: boolean;
       readonly epoch?: number;
     },
-  ): Promise<number> {
+  ): Promise<bigint> {
     return (await call(
       this.raw.sendVideo(Buffer.from(data), {
         packetId: options.packetId ?? undefined,
@@ -752,20 +802,20 @@ export class TrackChannel {
         key: options.key ?? undefined,
         epoch: options.epoch ?? undefined,
       }),
-    )) as number;
+    )) as bigint;
   }
 
   async sendAudio(
     data: Uint8Array,
     options: {
-      readonly ptsUs: number;
-      readonly durationUs: number;
-      readonly packetId?: number;
+      readonly ptsUs: number | bigint;
+      readonly durationUs: number | bigint;
+      readonly packetId?: number | bigint;
       readonly epoch?: number;
       readonly trimStartSamples?: number;
       readonly trimEndSamples?: number;
     },
-  ): Promise<number> {
+  ): Promise<bigint> {
     return (await call(
       this.raw.sendAudio(Buffer.from(data), {
         packetId: options.packetId ?? undefined,
@@ -776,7 +826,7 @@ export class TrackChannel {
         trimStartSamples: options.trimStartSamples ?? undefined,
         trimEndSamples: options.trimEndSamples ?? undefined,
       }),
-    )) as number;
+    )) as bigint;
   }
 
   /** Signal ordered end-of-stream. */
@@ -839,8 +889,8 @@ export class TrackChannel {
 /** One microphone packet: 20 ms of 48 kHz mono s16LE. */
 export interface MicPacket {
   readonly epoch: number;
-  readonly packetId: number;
-  readonly ptsUs: number;
+  readonly packetId: bigint;
+  readonly ptsUs: bigint;
   readonly pcm: Uint8Array;
 }
 
@@ -865,8 +915,8 @@ export class TrackSender {
     return callSync(() => this.raw.detached) as boolean;
   }
 
-  async nextPacketId(): Promise<number> {
-    return (await call(this.raw.nextPacketId())) as number;
+  async nextPacketId(): Promise<bigint> {
+    return callSync(() => this.raw.nextPacketId()) as bigint;
   }
 
   async currentEpoch(): Promise<number> {
@@ -876,14 +926,14 @@ export class TrackSender {
   async sendVideo(
     data: Uint8Array,
     options: {
-      readonly ptsUs: number;
-      readonly packetId?: number;
-      readonly dtsUs?: number;
-      readonly durationUs?: number;
+      readonly ptsUs: number | bigint;
+      readonly packetId?: number | bigint;
+      readonly dtsUs?: number | bigint;
+      readonly durationUs?: number | bigint;
       readonly key?: boolean;
       readonly epoch?: number;
     },
-  ): Promise<number> {
+  ): Promise<bigint> {
     return (await call(
       this.raw.sendVideo({
         data: Buffer.from(data),
@@ -894,18 +944,18 @@ export class TrackSender {
         key: options.key ?? undefined,
         epoch: options.epoch ?? undefined,
       }),
-    )) as number;
+    )) as bigint;
   }
 
   async sendAudio(
     data: Uint8Array,
     options: {
-      readonly ptsUs: number;
-      readonly durationUs: number;
-      readonly packetId?: number;
+      readonly ptsUs: number | bigint;
+      readonly durationUs: number | bigint;
+      readonly packetId?: number | bigint;
       readonly epoch?: number;
     },
-  ): Promise<number> {
+  ): Promise<bigint> {
     return (await call(
       this.raw.sendAudio({
         data: Buffer.from(data),
@@ -914,7 +964,7 @@ export class TrackSender {
         durationUs: options.durationUs,
         epoch: options.epoch ?? undefined,
       }),
-    )) as number;
+    )) as bigint;
   }
 
   detach(): void {

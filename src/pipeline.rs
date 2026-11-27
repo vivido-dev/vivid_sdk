@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use vivid_protocol::media::{AudioPacket, VideoPacket};
+use vivid_protocol::messages::TrackKind;
 use vivid_protocol::revision::ChannelGeneration;
 
 use crate::{
@@ -218,19 +219,6 @@ impl TrackSender {
         }
     }
 
-    /// A sender continuing an existing track media sequence.
-    ///
-    /// Channel recovery must keep packet IDs increasing and the media epoch
-    /// non-decreasing across generations, so the sender starts past the recovery
-    /// unit's ID and at the track's current epoch.
-    pub(crate) fn seeded(channel: TrackChannel, next_packet_id: u64, epoch: u32) -> Self {
-        Self {
-            channel,
-            detached: Arc::new(AtomicBool::new(false)),
-            last_packet_id: Arc::new(AtomicU64::new(next_packet_id.saturating_sub(1))),
-            epoch: Arc::new(AtomicU32::new(epoch)),
-        }
-    }
     pub fn channel(&self) -> &TrackChannel {
         &self.channel
     }
@@ -243,8 +231,28 @@ impl TrackSender {
     pub fn detach(&self) {
         self.detached.store(true, Ordering::Release);
     }
+    /// Reserves a packet ID, returning zero when no ID is available.
+    ///
+    /// Zero is invalid for media sends. Use [`Self::try_next_packet_id`] to handle the error
+    /// before constructing a packet.
     pub fn next_packet_id(&self) -> u64 {
-        self.last_packet_id.fetch_add(1, Ordering::Relaxed) + 1
+        self.try_next_packet_id().unwrap_or(0)
+    }
+
+    /// Reserves an ID after all prior reservations and successfully sent packets.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when IDs are exhausted or the track sequence is unavailable.
+    pub fn try_next_packet_id(&self) -> io::Result<u64> {
+        let next = self.channel.next_media_id()?;
+        let previous = self
+            .last_packet_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                last.checked_add(1).map(|candidate| candidate.max(next))
+            })
+            .map_err(|_| invalid_data("track media ID space exhausted"))?;
+        Ok((previous + 1).max(next))
     }
     pub fn bump_epoch(&self) -> u32 {
         self.epoch.fetch_add(1, Ordering::Relaxed) + 1
@@ -309,9 +317,6 @@ pub fn recover_channel(
     track: &Track,
     key_unit_or_fresh_au: &[u8],
 ) -> io::Result<TrackSender> {
-    let _new_gen =
-        session.advance_channel(track, 3 /* recovery */, &RequestMetadata::default())?;
-    let channel = session.open_track_channel(track)?;
     let (next_id, epoch) = {
         let snapshot = lock(&track.inner, "track")?.clone();
         let sequence = lock(&snapshot.media_sequence, "track media sequence")?;
@@ -321,20 +326,37 @@ pub fn recover_channel(
             .ok_or_else(|| invalid_data("track media ID space exhausted"))?;
         (id, sequence.last_epoch.max(1))
     };
-    // Send the recovery unit as the next media ID at the current epoch.
-    channel.send_video(VideoPacket {
-        epoch,
-        packet_id: next_id,
-        pts_us: 0,
-        dts_us: 0,
-        duration_us: 0,
-        key: true,
-        data: key_unit_or_fresh_au,
-    })?;
-    let next = next_id
-        .checked_add(1)
-        .ok_or_else(|| invalid_data("track media ID space exhausted"))?;
-    Ok(TrackSender::seeded(channel, next, epoch))
+    let kind = track.kind();
+    if !matches!(kind, TrackKind::Audio | TrackKind::Video) {
+        return Err(invalid_data("recovery requires audio or video"));
+    }
+    let _new_gen =
+        session.advance_channel(track, 3 /* recovery */, &RequestMetadata::default())?;
+    let channel = session.open_track_channel(track)?;
+    match kind {
+        TrackKind::Audio => channel.send_audio(AudioPacket {
+            epoch,
+            packet_id: next_id,
+            pts_us: 0,
+            dts_us: 0,
+            duration_us: 0,
+            trim_start_samples: 0,
+            trim_end_samples: 0,
+            data: key_unit_or_fresh_au,
+        })?,
+        _ => channel.send_video(VideoPacket {
+            epoch,
+            packet_id: next_id,
+            pts_us: 0,
+            dts_us: 0,
+            duration_us: 0,
+            key: true,
+            data: key_unit_or_fresh_au,
+        })?,
+    };
+    let sender = TrackSender::new(channel);
+    sender.epoch.store(epoch, Ordering::Relaxed);
+    Ok(sender)
 }
 
 #[cfg(test)]

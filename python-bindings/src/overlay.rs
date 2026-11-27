@@ -545,6 +545,7 @@ impl PyOverlayEvent {
         dict.set_item("kind", data.kind)?;
         dict.set_item("revision", data.revision)?;
         dict.set_item("region", data.region)?;
+        dict.set_item("refresh_interval_us", data.refresh_interval_us)?;
         dict.set_item("values", data.values)?;
         dict.set_item("text", data.text)?;
         Ok(dict.unbind())

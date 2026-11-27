@@ -653,6 +653,7 @@ pub struct EventData {
     pub kind: &'static str,
     pub revision: u64,
     pub region: u64,
+    pub refresh_interval_us: Option<u64>,
     pub values: Vec<f64>,
     pub text: String,
 }
@@ -662,6 +663,7 @@ pub fn event_data(event: &vivid_sdk::OverlayLaneEvent) -> EventData {
         kind: "connection-lost",
         revision: 0,
         region: 0,
+        refresh_interval_us: None,
         values: vec![],
         text: String::new(),
     };
@@ -691,6 +693,7 @@ pub fn event_data(event: &vivid_sdk::OverlayLaneEvent) -> EventData {
                 data.revision = update.revision;
                 data.text = update.environment.font_family.clone();
                 let env = &update.environment;
+                data.refresh_interval_us = env.refresh_interval_us;
                 data.values = vec![
                     env.font_size.get(),
                     // Appearance and the two optional readings are flattened; a negative value
@@ -702,8 +705,6 @@ pub fn event_data(event: &vivid_sdk::OverlayLaneEvent) -> EventData {
                     },
                     env.reduced_motion
                         .map_or(-1., |on| if on { 1. } else { 0. }),
-                    env.refresh_interval_us.map_or(-1., |us| us as f64),
-                    update.revision as f64,
                 ];
             }
             vivid_sdk::OverlayLaneEvent::Outcome(result) => {

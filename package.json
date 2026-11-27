@@ -31,14 +31,25 @@
     "test:bun": "bun test ts/tests",
     "test:conformance": "node --test conformance/compare.test.mjs && node conformance/compare.mjs",
     "build:examples": "tsc -p examples/typescript",
-    "typecheck:examples": "tsc -p examples/typescript --noEmit"
+    "typecheck:examples": "tsc -p examples/typescript --noEmit",
+    "pack:native": "node scripts/pack-native.mjs",
+    "test:packed": "node scripts/test-packed.mjs"
   },
   "devDependencies": {
     "@napi-rs/cli": "^3.0.0",
     "@types/node": "^22.0.0",
     "typescript": "^5.6.0"
   },
-  "optionalDependencies": {},
+  "optionalDependencies": {
+    "@vivido/vivid-sdk-darwin-arm64": "2.0.0",
+    "@vivido/vivid-sdk-darwin-x64": "2.0.0",
+    "@vivido/vivid-sdk-linux-arm64-gnu": "2.0.0",
+    "@vivido/vivid-sdk-linux-arm64-musl": "2.0.0",
+    "@vivido/vivid-sdk-linux-x64-gnu": "2.0.0",
+    "@vivido/vivid-sdk-linux-x64-musl": "2.0.0",
+    "@vivido/vivid-sdk-win32-arm64": "2.0.0",
+    "@vivido/vivid-sdk-win32-x64": "2.0.0"
+  },
   "napi": {
     "binaryName": "vivid_sdk_node"
   }

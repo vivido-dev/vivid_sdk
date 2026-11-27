@@ -119,7 +119,13 @@ pub(crate) struct Endpoints {
     pub(crate) bulk: Option<Endpoint>,
 }
 
+// Older or duplicate replies outside this per-session window remain protocol errors.
+const MAX_LATE_FILE_REPLIES: usize = 64;
+
 pub(crate) struct PendingControl {
+    // A timed-out file acceptance/status may still receive one correlated reply.
+    // Remember a bounded set of exact request, reply type and object identities.
+    late_file_replies: Mutex<VecDeque<(u64, u16, u64)>>,
     pub(crate) last_inbound: Mutex<Instant>,
     pub(crate) requests: Mutex<HashMap<u64, mpsc::Sender<Result<Record, String>>>>,
     pub(crate) events: Mutex<VecDeque<SessionEvent>>,
@@ -279,6 +285,17 @@ impl ControlPlane {
         object_id: u64,
         body: &[u8],
     ) -> io::Result<Option<Record>> {
+        self.request_wait(request_id, record_type, object_id, body, None)
+    }
+
+    pub(crate) fn request_wait(
+        &self,
+        request_id: u64,
+        record_type: u16,
+        object_id: u64,
+        body: &[u8],
+        file_reply: Option<(Duration, u16)>,
+    ) -> io::Result<Option<Record>> {
         match self {
             Self::Offline { connection } => {
                 lock(connection, "offline control connection")?.write_record(
@@ -322,12 +339,38 @@ impl ControlPlane {
                     }
                     return Err(error);
                 }
-                let result = receive.recv().map_err(|_| {
+                let stopped = || {
                     io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "Vivid control dispatcher stopped",
                     )
-                })?;
+                };
+                let result = if let Some((timeout, reply_type)) = file_reply {
+                    match receive.recv_timeout(timeout) {
+                        Ok(result) => result,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Err(stopped()),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let mut requests = lock(&pending.requests, "pending request table")?;
+                            if requests.remove(&request_id).is_some() {
+                                let mut late =
+                                    lock(&pending.late_file_replies, "late file replies")?;
+                                if late.len() == MAX_LATE_FILE_REPLIES {
+                                    late.pop_front();
+                                }
+                                late.push_back((request_id, reply_type, object_id));
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "file control reply timed out",
+                                ));
+                            }
+                            // The dispatcher (or cancellation) has claimed this exact reply.
+                            drop(requests);
+                            receive.recv().map_err(|_| stopped())?
+                        }
+                    }
+                } else {
+                    receive.recv().map_err(|_| stopped())?
+                };
                 result
                     .map(Some)
                     .map_err(|message| io::Error::new(io::ErrorKind::BrokenPipe, message))
@@ -436,6 +479,13 @@ impl std::fmt::Debug for EstablishmentAttempt {
 
 impl EstablishmentAttempt {
     pub fn new(mut config: ProducerConfig, retry_timeout: std::time::Duration) -> io::Result<Self> {
+        Self::prepare(&mut config, retry_timeout)
+    }
+
+    pub(crate) fn prepare(
+        config: &mut ProducerConfig,
+        retry_timeout: std::time::Duration,
+    ) -> io::Result<Self> {
         config.validate()?;
         if config.is_offline()
             || retry_timeout.is_zero()
@@ -449,7 +499,7 @@ impl EstablishmentAttempt {
             ConnectionKind::Control,
             vivid_protocol::CONTROL_MAX_RECORD_BODY,
         );
-        let (hello, secret) = build_hello(&config, &preface)?;
+        let (hello, secret) = build_hello(config, &preface)?;
         let body = zeroize::Zeroizing::new(hello.encode(1)?);
         // The prepared HELLO/secret now own the authentication data, not the retained options.
         if let ProducerAuthentication::LeaseActivation {
@@ -461,7 +511,7 @@ impl EstablishmentAttempt {
         }
         config.authentication = ProducerAuthentication::RootFromEnvironment;
         Ok(Self {
-            config,
+            config: std::mem::take(config),
             prepared: Some((hello, secret, body)),
             deadline: std::time::Instant::now() + retry_timeout,
             carrier_key: None,
@@ -752,6 +802,7 @@ impl Session {
         let info = session_info(&welcome);
         let (reader, writer) = connection.split()?;
         let pending = Arc::new(PendingControl {
+            late_file_replies: Mutex::new(VecDeque::new()),
             requests: Mutex::new(HashMap::new()),
             events: Mutex::new(VecDeque::new()),
             events_ready: Condvar::new(),
@@ -1237,14 +1288,24 @@ pub(crate) fn spawn_control_reader(
                         continue;
                     }
                     if envelope.request_id != 0 {
-                        let Some(sender) = lock(&pending.requests, "pending request table")?
-                            .remove(&envelope.request_id)
-                        else {
-                            return Err(invalid_data(
-                                "control reply has no matching pending request",
-                            ));
-                        };
-                        let _ = sender.send(Ok(record));
+                        let sender = lock(&pending.requests, "pending request table")?
+                            .remove(&envelope.request_id);
+                        if let Some(sender) = sender {
+                            let _ = sender.send(Ok(record));
+                        } else {
+                            let mut late = lock(&pending.late_file_replies, "late file replies")?;
+                            let Some(index) = late.iter().position(|&(id, kind, object)| {
+                                id == envelope.request_id
+                                    && (record.record_type == messages::ERROR
+                                        || (record.record_type == kind
+                                            && record.object_id == object))
+                            }) else {
+                                return Err(invalid_data(
+                                    "control reply has no matching pending request",
+                                ));
+                            };
+                            late.remove(index);
+                        }
                         if fatal {
                             return Err(invalid_data("presenter sent a fatal control error"));
                         }
@@ -1514,6 +1575,7 @@ mod audit_tests {
         }
         for reply in [Some(messages::OK), Some(messages::ERROR), None] {
             let pending = Arc::new(PendingControl {
+                late_file_replies: Mutex::new(VecDeque::new()),
                 requests: Mutex::new(HashMap::new()),
                 events: Mutex::new(VecDeque::new()),
                 events_ready: Condvar::new(),
@@ -1559,6 +1621,7 @@ mod audit_tests {
             session.control = ControlPlane::Live {
                 writer: connection.writer(),
                 pending: Arc::new(PendingControl {
+                    late_file_replies: Mutex::new(VecDeque::new()),
                     requests: Mutex::new(HashMap::from([(7, send)])),
                     events: Mutex::new(VecDeque::new()),
                     events_ready: Condvar::new(),
@@ -1641,6 +1704,7 @@ mod audit_tests {
         let (reader, writer) = connection.split().unwrap();
         let (send, receive) = mpsc::channel();
         let pending = Arc::new(PendingControl {
+            late_file_replies: Mutex::new(VecDeque::new()),
             requests: Mutex::new(HashMap::from([(7, send)])),
             events: Mutex::new(VecDeque::new()),
             events_ready: Condvar::new(),
@@ -1661,6 +1725,7 @@ mod audit_tests {
     #[test]
     fn control_watchdog_distinguishes_media_waiting_from_control_silence() {
         let pending = Arc::new(PendingControl {
+            late_file_replies: Mutex::new(VecDeque::new()),
             requests: Mutex::new(HashMap::new()),
             events: Mutex::new(VecDeque::new()),
             events_ready: Condvar::new(),
@@ -1712,6 +1777,7 @@ mod audit_tests {
     #[test]
     fn waiting_for_an_event_parks_wakes_and_stops_at_the_close() {
         let pending = Arc::new(PendingControl {
+            late_file_replies: Mutex::new(VecDeque::new()),
             requests: Mutex::new(HashMap::new()),
             events: Mutex::new(VecDeque::new()),
             events_ready: Condvar::new(),
@@ -1827,6 +1893,7 @@ mod audit_tests {
         let (reader, writer) = connection.split().unwrap();
         let lifecycle = Arc::new(SessionLifecycle::new());
         let pending = Arc::new(PendingControl {
+            late_file_replies: Mutex::new(VecDeque::new()),
             requests: Mutex::new(HashMap::new()),
             events: Mutex::new(VecDeque::new()),
             events_ready: Condvar::new(),

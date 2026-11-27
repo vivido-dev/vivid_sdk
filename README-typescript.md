@@ -1,13 +1,12 @@
 # vivid-sdk for TypeScript
 
-See [pane overlays](OVERLAYS.md) for interactive windows, submission receipts, and viewport events.
+See [pane overlays](docs/OVERLAYS.md) for interactive windows, submission receipts, and viewport events.
 
 See the [progressive examples](examples/README.md) for six runnable tutorials in each language, from displaying an image to a producer/presenter round trip.
 
-`@vivido/vivid-sdk` is the TypeScript SDK for Vivid Protocol 1.5, for both roles. The current local build is tested with Node 22 and Bun 1.3.14;
-Deno and the full advertised runtime/platform matrix still need verification.
+`@vivido/vivid-sdk` is the TypeScript SDK for Vivid Protocol 1.5, for both roles. On macOS arm64, a clean install of the local 2.0.0 wrapper and matching addon tarballs passed a producer/presenter pixel round trip with Node 20, 22 and 24, Bun 1.3.14 and Deno 2.9.6. Other native targets require their own packed-install qualification.
 
-The package produces media; `vivid-sdk/presenter` (via `import { presenter }`) accepts it. One
+The package produces media. Its `presenter` export accepts it. One
 artifact carries both, so a program can be either end of a session — or, as the tests do, both at
 once.
 
@@ -213,8 +212,21 @@ This is a source-build preview: npm platform prebuild packages and optional depe
 wired for distribution yet. Run `npm ci` and `npm run build:debug` in this checkout. The sibling
 `vivid_protocol` branch is a build prerequisite.
 
-Integer inputs must be finite safe JavaScript integers and fit their destination field. Invalid
-values reject; they are never narrowed or clamped to another ID. Full-width wire `u64`/`i64`
-values still require a lossless public representation: existing `number` output DTOs are not full
-integer parity with Rust/Python. Lease/resume identity queries also do not yet provide an
-activation/resume connection workflow. Neither area should be treated as complete parity.
+Lease IDs, session metadata, resource contracts, control payload keys and unsigned scalar values
+use `bigint`. Lease options also accept safe integer numbers. Use `bigint` for timed-media packet
+IDs, durations and signed microsecond timestamps. Legacy number-typed results support safe
+integers and reject an out-of-range result.
+
+Mint a lease with `lease.createSessionLease` and call `await grant.activation.prepare(options)`
+followed by `await grant.activation.connect()`. For a resumable session, request
+`CLEANUP_SUSPEND_ON_UNCLEAN_LOSS` and positive `disconnectGraceUs`. Call
+`await lease.prepareResume(session)` before unclean loss. `session.disconnect()` drops the transport
+without GOODBYE. Prepare and connect the credential, then call `resumed.adoptSurface(surface)`
+and `resumed.adoptTrack(track)` before querying retained state. A prepared credential may retry
+transport failures within its original deadline. Authentication bytes stay in the native addon.
+
+## Qualifying native packages
+
+Run `npm run build` on the target machine, then `npm run test:packed`. This packs the wrapper and the platform addon into separate tarballs, installs them in a fresh offline directory with install scripts disabled, and checks exact pixels over a loopback connection. The test also checks the diagnostic when the optional addon is missing.
+
+To retain the tarballs, run `npm pack --pack-destination DIR` and `npm run pack:native -- DIR` with an existing output directory. Both package versions must match. On Linux the addon name also identifies the C library (`gnu` or `musl`). Public registry availability is independent of local packaging.

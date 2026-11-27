@@ -411,6 +411,20 @@ impl TrackChannel {
         Ok(packet)
     }
 
+    /// Returns the next available media ID for this track across transport generations.
+    ///
+    /// Sending validates the ID again if another sender advances the track.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sequence lock is poisoned or all IDs are exhausted.
+    pub fn next_media_id(&self) -> io::Result<u64> {
+        lock(&self.track_sequence, "track media sequence")?
+            .last_id
+            .checked_add(1)
+            .ok_or_else(|| invalid_input("track media ID exhausted"))
+    }
+
     pub fn generation(&self) -> ChannelGeneration {
         self.generation
     }

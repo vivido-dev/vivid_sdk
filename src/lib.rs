@@ -148,6 +148,7 @@ pub use pipeline::{
     AudioPacketData, BoundedQueue, EncodedPacket, LatestFrame, MINIMUM_TARGET_BITS_PER_SECOND,
     TrackSender, VideoPacketData, VideoRateControl, VideoRateSnapshot, recover_channel,
 };
+pub use resume::LeaseConnection;
 pub use scene::{
     COORDINATE_SPACE_GRID_CELL, SceneCommit, SlotBinding, TEXT_LAYER_BETWEEN_BACKGROUND_AND_GLYPH,
     TerminalDisplay, TerminalPlacement,

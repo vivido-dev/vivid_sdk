@@ -455,7 +455,7 @@ class Environment:
     font_size: float
     appearance: Appearance
     reduced_motion: Optional[bool]
-    refresh_interval_us: Optional[float]
+    refresh_interval_us: Optional[int]
 
 @dataclass(frozen=True)
 class AccessibilityEvent(OverlayEvent):
@@ -504,9 +504,9 @@ def _event(raw: Any) -> OverlayEvent:
                 data["text"], values[0],
                 "dark" if values[1] else "light",
                 None if values[2] < 0 else bool(values[2]),
-                None if values[3] < 0 else values[3],
+                data["refresh_interval_us"],
             ),
-            int(values[4]),
+            revision,
         )
     if kind == "wheel": return WheelEvent(revision, raw, Point(*values[:2]), values[2], values[3], int(values[4]), bool(values[5]), _SCROLL_PHASES[int(values[6])])
     if kind == "key": return KeyEvent(revision, raw, int(values[0]), bool(values[1]), bool(values[2]), int(values[3]))

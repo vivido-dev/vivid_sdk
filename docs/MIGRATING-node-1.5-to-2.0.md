@@ -48,5 +48,33 @@ drop, session leases, media resources, and the presenter role. See `README-types
 
 ## Platform support
 
-2.0 ships per-platform prebuilt addons. Node 20 or newer; Bun and Deno work through the same
-addon. A browser presenter is a different artifact — this package is Node-side.
+The JavaScript wrapper requires a matching native addon. The package targets Node 20 or newer. The source checkout has also run under Bun. Public npm metadata for `@vivido/vivid-sdk` returned 404 on 2026-11-27. Deno and native binaries for other platforms require independent install tests.
+
+### Timed media and microphone values
+
+Packet IDs, durations and signed PTS/DTS inputs accept `bigint` or a safe integer
+`number`. Use microseconds for timestamps and durations. Timed sends return a
+`bigint` record sequence. The channel chooses the next packet ID from the track’s
+current sequence when the caller omits it, including after an explicit ID.
+
+`Session.queryTrack()` returns a typed `TrackStatus`. Its 64-bit IDs, revisions,
+counters and timestamps are `bigint`; its 32-bit media epoch remains a number.
+Playback hold identities, serial, reasons and position timestamps are also
+`bigint`. Compare these fields with literals such as `0n`, and convert to a
+decimal string when serializing them to JSON. Microphone packets returned by
+`TrackChannel.takeAudioInput()` carry a `bigint` packet ID and signed PTS.
+
+### Lease credentials and wire integers
+
+`lease.createSessionLease()` returns an opaque `activation` object. The previous hexadecimal
+secret field has been removed. `lease.prepareResume()` returns the same handle type, bound to
+the original context, lease, session and generation. Call `await handle.prepare(options)` once
+and `await handle.connect()` to open a session. A worker that explicitly relinquishes its
+transport for later resume calls `session.disconnect()`; `session.close()` sends a clean GOODBYE.
+Adopt the previous surface first, followed by its tracks. Handles can only be used within the
+process holding the credential.
+
+Compare identifiers, revisions and unsigned control payload scalars using bigint literals such
+as `1n`. Protocol map keys also use bigint. Lease input accepts a safe number or bigint.
+Use decimal strings for JSON interchange and convert them with `BigInt` when reading. A
+local wait uses milliseconds; lease activation and disconnect windows use microseconds.

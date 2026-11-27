@@ -11,9 +11,9 @@ accessibility adapter likewise shares the framework's AccessKit 0.24 tree and
 action types. These local compatibility constraints are independent of broader
 workspace dependency upgrades. The current compositor passes real AppKit
 visibility/input recovery and ordinary-window capture on the unlocked local Mac;
-see [current native evidence](../../vivid_compositor/docs/performance/2026-11-14-vivido-vector-wire-resume-macos.json).
+see current native evidence[^historical-1].
 Affected Apple package and downstream compositor checks pass. A subsequent
-[qualification follow-up](../../vivid_compositor/docs/performance/2026-11-14-vivido-vector-native-window-macos.json)
+qualification follow-up[^historical-2]
 repairs two GUI test observation errors: writer waiting is distinct from
 exclusive lock ownership, and a thread-local foreground measurement must not
 assert that process-wide frame timings contain no unrelated draws. A real foreign
@@ -1189,3 +1189,10 @@ Test contexts expose `simulate_accessibility_activation` and
 `simulate_accessibility_action` through the actual window adapter callbacks. Pump
 the executor and draw after activation. These test utilities do not install an OS
 screen reader or establish physical platform acceptance.
+
+## Historical artifact availability
+
+Only the recorded descriptions were available for the following results on 2026-11-27. The original artifacts were absent from the checkout, reachable project commits and local snapshots inspected.
+
+[^historical-1]: `2026-11-14-vivido-vector-wire-resume-macos.json`
+[^historical-2]: `2026-11-14-vivido-vector-native-window-macos.json`

@@ -301,9 +301,10 @@ impl PyInputLane {
     root_secret=None,
     producer_name="vivid-sdk-python".to_owned(),
     producer_version=env!("CARGO_PKG_VERSION").to_owned(),
-    target_profile="terminal-surface-v1".to_owned(),
+    target_profile=None,
     required_profiles=None,
-    optional_profiles=None
+    optional_profiles=None,
+    maximum_control_body=None
 ))]
 fn connect(
     py: Python<'_>,
@@ -317,9 +318,10 @@ fn connect(
     root_secret: Option<String>,
     producer_name: String,
     producer_version: String,
-    target_profile: String,
+    target_profile: Option<String>,
     required_profiles: Option<Vec<String>>,
     optional_profiles: Option<Vec<String>>,
+    maximum_control_body: Option<u32>,
 ) -> PyResult<PySession> {
     let base = if desktop {
         ProducerConfig::desktop()
@@ -333,7 +335,8 @@ fn connect(
         endpoint_bulk,
         producer_name,
         producer_version,
-        target_profile,
+        target_profile: target_profile.unwrap_or(base.target_profile),
+        maximum_control_body: maximum_control_body.unwrap_or(base.maximum_control_body),
         dry_run,
         trace_dir,
         ..base
@@ -1344,6 +1347,15 @@ fn session_event_to_pydict(py: Python<'_>, event: SessionEvent) -> PyResult<Boun
 }
 
 #[pyfunction]
+fn disconnect(py: Python<'_>, session: PyRef<'_, PySession>) -> PyResult<()> {
+    let session = lock(&session.inner, "session")?
+        .take()
+        .ok_or_else(closed_session)?;
+    py.detach(|| drop(session));
+    Ok(())
+}
+
+#[pyfunction]
 fn abort(py: Python<'_>, session: PyRef<'_, PySession>) -> PyResult<()> {
     let mut guard = lock(&session.inner, "session")?;
     let session = guard.as_mut().ok_or_else(closed_session)?;
@@ -1412,6 +1424,20 @@ fn surface_status_to_pydict(py: Python<'_>, status: &SurfaceStatus) -> PyResult<
         payload_to_pydict(py, &status.profile_status)?,
     )?;
     Ok(dict.unbind())
+}
+
+#[pyfunction]
+fn adopt_surface(
+    py: Python<'_>,
+    session: PyRef<'_, PySession>,
+    surface: PyRef<'_, PySurface>,
+) -> PyResult<()> {
+    let handle = surface.inner.clone();
+    let mut guard = lock(&session.inner, "session")?;
+    let owner = guard.as_mut().ok_or_else(closed_session)?;
+    py.detach(|| owner.adopt_surface(&handle))
+        .map(|_| ())
+        .map_err(io_error)
 }
 
 #[pyfunction]
@@ -1486,6 +1512,20 @@ fn track_status_to_pydict(py: Python<'_>, status: &TrackStatus) -> PyResult<Py<P
         None => dict.set_item("audio_gain", PyNone::get(py))?,
     }
     Ok(dict.unbind())
+}
+
+#[pyfunction]
+fn adopt_track(
+    py: Python<'_>,
+    session: PyRef<'_, PySession>,
+    track: PyRef<'_, PyTrack>,
+) -> PyResult<()> {
+    let handle = track.inner.clone();
+    let mut guard = lock(&session.inner, "session")?;
+    let owner = guard.as_mut().ok_or_else(closed_session)?;
+    py.detach(|| owner.adopt_track(&handle))
+        .map(|_| ())
+        .map_err(io_error)
 }
 
 #[pyfunction]
@@ -2639,7 +2679,7 @@ fn create_session_lease(
                 .clone()
         }
     };
-    let (definition, mut secret) = SessionLeaseBuilder::new(context_id, lease_id)
+    let (definition, secret) = SessionLeaseBuilder::new(context_id, lease_id)
         .permitted_profiles(permitted_profiles)
         .activation_timeout_us(activation_timeout_us)
         .disconnect_grace_us(disconnect_grace_us)
@@ -2666,17 +2706,14 @@ fn create_session_lease(
     dict.set_item("contract", contract_to_array(&ready.contract))?;
     dict.set_item("revision", ready.revision)?;
     dict.set_item(
-        "activation_secret_hex",
-        secret
-            .take()
-            .map(|value| {
-                value
-                    .expose()
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            })
-            .unwrap_or_default(),
+        "activation",
+        Py::new(
+            py,
+            PyLeaseConnection::new(
+                vivid_sdk::LeaseConnection::activation(ready.context_id, secret)
+                    .map_err(io_error)?,
+            ),
+        )?,
     )?;
     Ok(dict.unbind())
 }
@@ -2702,34 +2739,98 @@ fn set_observation(py: Python<'_>, session: PyRef<'_, PySession>, mask: u64) -> 
         .map_err(io_error)
 }
 
-/// Prepare resumable authentication for a leased session. The resume key hex is capability
-/// material: keep it out of logs and diagnostics, exactly like the root secret.
-#[pyfunction]
-fn prepare_resume(py: Python<'_>, session: PyRef<'_, PySession>) -> PyResult<Py<PyDict>> {
-    let guard = lock(&session.inner, "session")?;
-    let session = guard.as_ref().ok_or_else(closed_session)?;
-    let (context_id, lease_id, session_id, resume_generation) = py.detach(|| {
-        let authentication = session.resume_authentication().map_err(io_error)?;
-        match authentication {
-            ProducerAuthentication::Resume {
-                context_id,
-                lease_id,
-                session_id,
-                resume_generation,
-                ..
-            } => Ok((context_id, lease_id, session_id, resume_generation)),
-            _ => Err(io_error(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "resume authentication is only defined for resumed sessions",
-            ))),
+#[pyclass(name = "LeaseConnection", module = "vivid_sdk._native")]
+struct PyLeaseConnection {
+    inner: Mutex<vivid_sdk::LeaseConnection>,
+    identity: (u64, u64, Option<u64>, Option<u64>),
+}
+
+impl PyLeaseConnection {
+    fn new(value: vivid_sdk::LeaseConnection) -> Self {
+        Self {
+            identity: value.identity(),
+            inner: Mutex::new(value),
         }
-    })?;
-    let dict = PyDict::new(py);
-    dict.set_item("context_id", context_id)?;
-    dict.set_item("lease_id", lease_id)?;
-    dict.set_item("session_id", session_id)?;
-    dict.set_item("resume_generation", resume_generation)?;
-    Ok(dict.unbind())
+    }
+}
+
+#[pymethods]
+impl PyLeaseConnection {
+    #[getter]
+    fn context_id(&self) -> u64 {
+        self.identity.0
+    }
+    #[getter]
+    fn lease_id(&self) -> u64 {
+        self.identity.1
+    }
+    #[getter]
+    fn session_id(&self) -> Option<u64> {
+        self.identity.2
+    }
+    #[getter]
+    fn resume_generation(&self) -> Option<u64> {
+        self.identity.3
+    }
+
+    #[pyo3(signature = (*, endpoint_control=None, endpoint_interactive=None, endpoint_realtime=None, endpoint_bulk=None, desktop=false, producer_name=None, producer_version=None, target_profile=None, required_profiles=None, optional_profiles=None, maximum_control_body=None, timeout_ms=30000))]
+    fn prepare(
+        &self,
+        py: Python<'_>,
+        endpoint_control: Option<String>,
+        endpoint_interactive: Option<String>,
+        endpoint_realtime: Option<String>,
+        endpoint_bulk: Option<String>,
+        desktop: bool,
+        producer_name: Option<String>,
+        producer_version: Option<String>,
+        target_profile: Option<String>,
+        required_profiles: Option<Vec<String>>,
+        optional_profiles: Option<Vec<String>>,
+        maximum_control_body: Option<u32>,
+        timeout_ms: u32,
+    ) -> PyResult<()> {
+        let base = if desktop {
+            ProducerConfig::desktop()
+        } else {
+            ProducerConfig::default()
+        };
+        let config = ProducerConfig {
+            endpoint_control,
+            endpoint_interactive,
+            endpoint_realtime,
+            endpoint_bulk,
+            producer_name: producer_name.unwrap_or_else(|| "vivid-sdk-python".to_owned()),
+            producer_version: producer_version.unwrap_or(base.producer_version),
+            target_profile: target_profile.unwrap_or(base.target_profile),
+            required_profiles: required_profiles.unwrap_or(base.required_profiles),
+            optional_profiles: optional_profiles.unwrap_or(base.optional_profiles),
+            maximum_control_body: maximum_control_body.unwrap_or(base.maximum_control_body),
+            ..base
+        };
+        let mut guard = lock(&self.inner, "lease credential")?;
+        let credential = &mut *guard;
+        py.detach(|| credential.prepare(config, Duration::from_millis(u64::from(timeout_ms))))
+            .map_err(io_error)
+    }
+
+    fn connect(&self, py: Python<'_>) -> PyResult<PySession> {
+        let mut guard = lock(&self.inner, "lease credential")?;
+        let credential = &mut *guard;
+        py.detach(|| credential.connect())
+            .map(|session| PySession {
+                inner: Mutex::new(Some(session)),
+            })
+            .map_err(io_error)
+    }
+}
+
+#[pyfunction]
+fn prepare_resume(session: PyRef<'_, PySession>) -> PyResult<PyLeaseConnection> {
+    let guard = lock(&session.inner, "session")?;
+    vivid_sdk::LeaseConnection::resume(guard.as_ref().ok_or_else(closed_session)?)
+        .map(PyLeaseConnection::new)
+        .map_err(io_error)
 }
 
 // ---------------------------------------------------------------------------
@@ -2761,7 +2862,11 @@ impl PyTrackSender {
 
     fn next_packet_id(&self) -> PyResult<u64> {
         let guard = lock(&self.inner, "track sender")?;
-        Ok(guard.as_ref().ok_or_else(closed_channel)?.next_packet_id())
+        guard
+            .as_ref()
+            .ok_or_else(closed_channel)?
+            .try_next_packet_id()
+            .map_err(io_error)
     }
 
     fn current_epoch(&self) -> PyResult<u32> {
@@ -2802,7 +2907,10 @@ fn sender_send_video(
 ) -> PyResult<u64> {
     let guard = lock(&sender.inner, "track sender")?;
     let sender = guard.as_ref().ok_or_else(closed_channel)?;
-    let packet_id = packet_id.unwrap_or_else(|| sender.next_packet_id());
+    let packet_id = match packet_id {
+        Some(id) => id,
+        None => sender.try_next_packet_id().map_err(io_error)?,
+    };
     let dts_us = dts_us.unwrap_or(pts_us);
     let epoch = epoch.unwrap_or_else(|| sender.current_epoch());
     py.detach(|| {
@@ -2832,7 +2940,10 @@ fn sender_send_audio(
 ) -> PyResult<u64> {
     let guard = lock(&sender.inner, "track sender")?;
     let sender = guard.as_ref().ok_or_else(closed_channel)?;
-    let packet_id = packet_id.unwrap_or_else(|| sender.next_packet_id());
+    let packet_id = match packet_id {
+        Some(id) => id,
+        None => sender.try_next_packet_id().map_err(io_error)?,
+    };
     let epoch = epoch.unwrap_or_else(|| sender.current_epoch());
     py.detach(|| {
         sender.send(&EncodedPacket::Audio(AudioPacketData {
@@ -3165,7 +3276,10 @@ fn desktop_send_video(
     let mut guard = lock(&desktop.inner, "desktop session")?;
     let desktop = guard.as_mut().ok_or_else(closed_session)?;
     let sender = desktop.video_sender();
-    let packet_id = packet_id.unwrap_or_else(|| sender.next_packet_id());
+    let packet_id = match packet_id {
+        Some(id) => id,
+        None => sender.try_next_packet_id().map_err(io_error)?,
+    };
     let dts_us = dts_us.unwrap_or(pts_us);
     let epoch = epoch.unwrap_or_else(|| sender.current_epoch());
     py.detach(|| {
@@ -3966,15 +4080,19 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("ClosedHandleError", py.get_type::<ClosedHandleError>())?;
     module.add_class::<PyPresenter>()?;
     module.add_class::<PySession>()?;
+    module.add_class::<PyLeaseConnection>()?;
     module.add_class::<PySurface>()?;
     module.add_class::<PyTrack>()?;
     module.add_class::<PyTrackChannel>()?;
     module.add_function(wrap_pyfunction!(connect, module)?)?;
     module.add_function(wrap_pyfunction!(close, module)?)?;
     module.add_function(wrap_pyfunction!(abort, module)?)?;
+    module.add_function(wrap_pyfunction!(disconnect, module)?)?;
     module.add_function(wrap_pyfunction!(take_event, module)?)?;
     module.add_function(wrap_pyfunction!(wait_event, module)?)?;
+    module.add_function(wrap_pyfunction!(adopt_surface, module)?)?;
     module.add_function(wrap_pyfunction!(query_surface, module)?)?;
+    module.add_function(wrap_pyfunction!(adopt_track, module)?)?;
     module.add_function(wrap_pyfunction!(query_track, module)?)?;
     module.add_function(wrap_pyfunction!(probe_track, module)?)?;
     module.add_function(wrap_pyfunction!(query_anchor, module)?)?;

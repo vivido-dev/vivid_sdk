@@ -60,7 +60,7 @@ export interface Environment {
   readonly fontSize: number;
   readonly appearance: Appearance;
   readonly reducedMotion?: boolean;
-  readonly refreshIntervalUs?: number;
+  readonly refreshIntervalUs?: bigint;
 }
 export type CursorShape =
   | "default" | "pointer" | "text" | "move" | "crosshair" | "not-allowed"
@@ -161,7 +161,7 @@ interface NativeSession {
   waitEvent(timeout: number): Promise<NativeEvent | null>;
   close(): Promise<void>;
 }
-interface EventData { kind: string; revision: bigint; region: bigint; values: number[]; text: string }
+interface EventData { kind: string; revision: bigint; region: bigint; refreshIntervalUs?: bigint; values: number[]; text: string }
 interface NativeEvent { targets(window: NativeWindow): boolean; data(): EventData }
 const values = (rect: Rect): number[] => [rect.x, rect.y, rect.width, rect.height];
 const asRect = (v: number[]): Rect => ({ x: v[0]!, y: v[1]!, width: v[2]!, height: v[3]! });
@@ -345,7 +345,6 @@ export function decodeOverlayEvent(raw: NativeEvent): OverlayEvent {
     };
     case "hover": return { ...base, kind: "hover", applicationId: data.region, entered: Boolean(v[0]) };
     case "accessibility": return { ...base, kind: "accessibility", applicationId: data.region, action: data.text as AccessibleActionName };
-    // The revision rides in the values as a float; revisions stay exact well past 2^53.
     case "environment": return {
       ...base, kind: "environment",
       environment: {
@@ -353,7 +352,7 @@ export function decodeOverlayEvent(raw: NativeEvent): OverlayEvent {
         fontSize: v[0]!,
         appearance: v[1] !== 0 ? "dark" : "light",
         reducedMotion: v[2]! < 0 ? undefined : v[2] !== 0,
-        refreshIntervalUs: v[3]! < 0 ? undefined : v[3]!,
+        refreshIntervalUs: data.refreshIntervalUs,
       },
     };
     case "wheel": return { ...base, kind: "wheel", position, dx: v[2]!, dy: v[3]!, modifiers: v[4]!, precise: v[5] !== 0, phase: SCROLL_PHASES[v[6]!]! };

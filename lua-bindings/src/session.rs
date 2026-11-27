@@ -19,8 +19,8 @@ use vivid_sdk::{
 };
 
 use crate::convert::{
-    Bytes, Field, arg, check_keys, geometry, get, hex, micros, need, opt, options, payload_to_lua,
-    sequence, timeout,
+    Bytes, Field, arg, check_keys, exact_i64, exact_u64, geometry, get, hex, micros, need, opt,
+    options, payload_to_lua, sequence, timeout,
 };
 use crate::error::{IoResultExt, closed, invalid};
 
@@ -32,6 +32,7 @@ pub const MAX_WAIT: Duration = Duration::from_micros(vivid_protocol::MAX_TRACK_W
 // ---------------------------------------------------------------------------
 
 const CONNECT_KEYS: &[&str] = &[
+    "maximum_control_body",
     "dry_run",
     "desktop",
     "trace_dir",
@@ -90,6 +91,9 @@ pub fn producer_config(config: &LuaTable) -> LuaResult<ProducerConfig> {
     base.required_profiles = required;
     base.optional_profiles = optional;
 
+    if let Some(limit) = get(config, "maximum_control_body")? {
+        base.maximum_control_body = limit;
+    }
     base.endpoint_control = get(config, "endpoint_control")?;
     base.endpoint_interactive = get(config, "endpoint_interactive")?;
     base.endpoint_realtime = get(config, "endpoint_realtime")?;
@@ -181,12 +185,18 @@ impl LuaUserData for LuaSession {
 
         // -- Lifecycle -------------------------------------------------------
         methods.add_method_mut("close", |_, this, ()| this.take()?.close().lua());
+        methods.add_method_mut("disconnect", |_, this, ()| {
+            drop(this.take()?);
+            Ok(())
+        });
         methods.add_method_mut("abort", |_, this, ()| this.get_mut()?.abort().lua());
         methods.add_method("info", |lua, this, ()| session_info(lua, this.get()?));
         methods.add_method("supports", |_, this, profile: LuaValue| {
             Ok(this.get()?.supports(&arg::<String>(profile, "profile")?))
         });
-        methods.add_method("allocate_id", |_, this, ()| this.get()?.allocate_id().lua());
+        methods.add_method("allocate_id", |lua, this, ()| {
+            exact_u64(lua, this.get()?.allocate_id().lua()?)
+        });
 
         // -- Events ----------------------------------------------------------
         methods.add_method("take_event", |lua, this, ()| {
@@ -250,6 +260,15 @@ impl LuaUserData for LuaSession {
             |_, this, surface: LuaUserDataRef<LuaSurface>| {
                 this.get_mut()?
                     .destroy_surface(&surface.inner, &metadata())
+                    .lua()
+            },
+        );
+        methods.add_method_mut(
+            "adopt_surface",
+            |_, this, surface: LuaUserDataRef<LuaSurface>| {
+                this.get_mut()?
+                    .adopt_surface(&surface.inner)
+                    .map(|_| ())
                     .lua()
             },
         );
@@ -324,6 +343,9 @@ impl LuaUserData for LuaSession {
                     .lua()
             },
         );
+        methods.add_method_mut("adopt_track", |_, this, track: LuaUserDataRef<LuaTrack>| {
+            this.get_mut()?.adopt_track(&track.inner).map(|_| ()).lua()
+        });
         methods.add_method(
             "query_track",
             |lua, this, track: LuaUserDataRef<LuaTrack>| {
@@ -350,19 +372,28 @@ impl LuaUserData for LuaSession {
                     .wait_track(&track.inner, condition, value, micros(wait))
                     .lua()?;
                 let table = lua.create_table()?;
-                table.set("context_id", result.context_id)?;
-                table.set("surface_id", result.surface_id)?;
-                table.set("track_id", result.track_id)?;
-                table.set("revision", result.revision.get())?;
-                table.set("channel_generation", result.channel_generation.get())?;
+                table.set("context_id", exact_u64(lua, result.context_id)?)?;
+                table.set("surface_id", exact_u64(lua, result.surface_id)?)?;
+                table.set("track_id", exact_u64(lua, result.track_id)?)?;
+                table.set("revision", exact_u64(lua, result.revision.get())?)?;
+                table.set(
+                    "channel_generation",
+                    exact_u64(lua, result.channel_generation.get())?,
+                )?;
                 table.set("condition", result.condition as u64)?;
-                table.set("observed_value", result.observed_value)?;
+                table.set(
+                    "observed_value",
+                    result
+                        .observed_value
+                        .map(|v| exact_u64(lua, v))
+                        .transpose()?,
+                )?;
                 Ok(table)
             },
         );
         methods.add_method_mut(
             "activate_track",
-            |_,
+            |lua,
              this,
              (surface, track, milestone): (
                 LuaUserDataRef<LuaSurface>,
@@ -377,18 +408,24 @@ impl LuaUserData for LuaSession {
                     required_milestone: opt::<u64>(milestone, "required_milestone")?
                         .unwrap_or(vivid_sdk::MILESTONE_OUTPUT_READY),
                 };
-                this.get_mut()?
-                    .activate_tracks(&surface.inner, &[binding], &metadata())
-                    .lua()
+                exact_u64(
+                    lua,
+                    this.get_mut()?
+                        .activate_tracks(&surface.inner, &[binding], &metadata())
+                        .lua()?,
+                )
             },
         );
         methods.add_method_mut(
             "activate_tracks",
-            |_, this, (surface, bindings): (LuaUserDataRef<LuaSurface>, LuaValue)| {
+            |lua, this, (surface, bindings): (LuaUserDataRef<LuaSurface>, LuaValue)| {
                 let bindings = slot_bindings(&arg::<LuaTable>(bindings, "bindings")?)?;
-                this.get_mut()?
-                    .activate_tracks(&surface.inner, &bindings, &metadata())
-                    .lua()
+                exact_u64(
+                    lua,
+                    this.get_mut()?
+                        .activate_tracks(&surface.inner, &bindings, &metadata())
+                        .lua()?,
+                )
             },
         );
 
@@ -520,8 +557,8 @@ impl LuaUserData for LuaSession {
                     Err(error) => return Err(crate::error::io(error)),
                 };
                 let table = lua.create_table()?;
-                table.set("context_id", status.context_id)?;
-                table.set("anchor_id", status.anchor_id)?;
+                table.set("context_id", exact_u64(lua, status.context_id)?)?;
+                table.set("anchor_id", exact_u64(lua, status.anchor_id)?)?;
                 table.set("state", status.state)?;
                 table.set(
                     "target_generation",
@@ -598,16 +635,19 @@ impl LuaUserData for LuaSession {
 pub fn session_info(lua: &Lua, session: &Session) -> LuaResult<LuaTable> {
     let info = session.info();
     let table = lua.create_table()?;
-    table.set("session_id", info.session_id)?;
+    table.set("session_id", exact_u64(lua, info.session_id)?)?;
     table.set("session_tag", hex(&info.session_tag))?;
-    table.set("root_context_id", info.root_context_id)?;
-    table.set("target_generation", info.target_generation.get())?;
+    table.set("root_context_id", exact_u64(lua, info.root_context_id)?)?;
+    table.set(
+        "target_generation",
+        exact_u64(lua, info.target_generation.get())?,
+    )?;
     table.set("target_profile", info.target_profile.as_str())?;
     table.set("accepted_profiles", info.accepted_profiles.clone())?;
-    table.set("session_revision", info.session_revision)?;
-    table.set("scene_revision", info.scene_revision.get())?;
+    table.set("session_revision", exact_u64(lua, info.session_revision)?)?;
+    table.set("scene_revision", exact_u64(lua, info.scene_revision.get())?)?;
     table.set("establishment_state", info.establishment_state)?;
-    table.set("resume_generation", info.resume_generation)?;
+    table.set("resume_generation", exact_u64(lua, info.resume_generation)?)?;
     Ok(table)
 }
 
@@ -621,10 +661,16 @@ pub struct LuaSurface {
 
 impl LuaUserData for LuaSurface {
     fn add_fields<F: LuaUserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("context_id", |_, this| Ok(this.inner.context_id()));
-        fields.add_field_method_get("id", |_, this| Ok(this.inner.id()));
-        fields.add_field_method_get("revision", |_, this| Ok(this.inner.revision().get()));
-        fields.add_field_method_get("generation", |_, this| Ok(this.inner.generation().get()));
+        fields.add_field_method_get("context_id", |lua, this| {
+            exact_u64(lua, this.inner.context_id())
+        });
+        fields.add_field_method_get("id", |lua, this| exact_u64(lua, this.inner.id()));
+        fields.add_field_method_get("revision", |lua, this| {
+            exact_u64(lua, this.inner.revision().get())
+        });
+        fields.add_field_method_get("generation", |lua, this| {
+            exact_u64(lua, this.inner.generation().get())
+        });
     }
 
     fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
@@ -646,13 +692,19 @@ pub struct LuaTrack {
 
 impl LuaUserData for LuaTrack {
     fn add_fields<F: LuaUserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("context_id", |_, this| Ok(this.inner.context_id()));
-        fields.add_field_method_get("surface_id", |_, this| Ok(this.inner.surface_id()));
-        fields.add_field_method_get("id", |_, this| Ok(this.inner.id()));
+        fields.add_field_method_get("context_id", |lua, this| {
+            exact_u64(lua, this.inner.context_id())
+        });
+        fields.add_field_method_get("surface_id", |lua, this| {
+            exact_u64(lua, this.inner.surface_id())
+        });
+        fields.add_field_method_get("id", |lua, this| exact_u64(lua, this.inner.id()));
         fields.add_field_method_get("kind", |_, this| Ok(kind_name(this.inner.kind())));
-        fields.add_field_method_get("revision", |_, this| Ok(this.inner.revision().get()));
-        fields.add_field_method_get("channel_generation", |_, this| {
-            Ok(this.inner.channel_generation().get())
+        fields.add_field_method_get("revision", |lua, this| {
+            exact_u64(lua, this.inner.revision().get())
+        });
+        fields.add_field_method_get("channel_generation", |lua, this| {
+            exact_u64(lua, this.inner.channel_generation().get())
         });
     }
 
@@ -736,11 +788,11 @@ const DELTA_KEYS: &[&str] = &[
 
 impl LuaUserData for LuaTrackChannel {
     fn add_fields<F: LuaUserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("context_id", |_, this| Ok(this.context_id));
-        fields.add_field_method_get("surface_id", |_, this| Ok(this.surface_id));
-        fields.add_field_method_get("track_id", |_, this| Ok(this.track_id));
+        fields.add_field_method_get("context_id", |lua, this| exact_u64(lua, this.context_id));
+        fields.add_field_method_get("surface_id", |lua, this| exact_u64(lua, this.surface_id));
+        fields.add_field_method_get("track_id", |lua, this| exact_u64(lua, this.track_id));
         fields.add_field_method_get("kind", |_, this| Ok(kind_name(this.kind)));
-        fields.add_field_method_get("generation", |_, this| Ok(this.generation));
+        fields.add_field_method_get("generation", |lua, this| exact_u64(lua, this.generation));
         fields.add_field_method_get("closed", |_, this| Ok(this.inner.is_none()));
     }
 
@@ -771,9 +823,12 @@ impl LuaUserData for LuaTrackChannel {
                 let epoch = get::<u32>(&config, "epoch")?.unwrap_or(0);
                 let compress = get::<bool>(&config, "compress")?.unwrap_or(false);
                 let frame_id = this.frame_id(get(&config, "frame_id")?)?;
-                this.get()?
-                    .send_raster(epoch, frame_id, &rgba.as_bytes(), compress)
-                    .lua()
+                exact_u64(
+                    lua,
+                    this.get()?
+                        .send_raster(epoch, frame_id, &rgba.as_bytes(), compress)
+                        .lua()?,
+                )
             },
         );
         methods.add_method_mut(
@@ -783,29 +838,32 @@ impl LuaUserData for LuaTrackChannel {
                 check_keys(&config, &["epoch", "frame_id"], "raster option")?;
                 let epoch = get::<u32>(&config, "epoch")?.unwrap_or(0);
                 let frame_id = this.frame_id(get(&config, "frame_id")?)?;
-                this.get()?
-                    .send_raster_adaptive(epoch, frame_id, &rgba.as_bytes())
-                    .lua()
+                exact_u64(
+                    lua,
+                    this.get()?
+                        .send_raster_adaptive(epoch, frame_id, &rgba.as_bytes())
+                        .lua()?,
+                )
             },
         );
         methods.add_method_mut(
             "send_raster_delta",
-            |_, this, (operations, value): (LuaValue, LuaValue)| {
-                send_delta(this, operations, value, false)
+            |lua, this, (operations, value): (LuaValue, LuaValue)| {
+                exact_u64(lua, send_delta(this, operations, value, false)?)
             },
         );
         methods.add_method_mut(
             "send_raster_delta_adaptive",
-            |_, this, (operations, value): (LuaValue, LuaValue)| {
-                send_delta(this, operations, value, true)
+            |lua, this, (operations, value): (LuaValue, LuaValue)| {
+                exact_u64(lua, send_delta(this, operations, value, true)?)
             },
         );
-        methods.add_method("send_image", |_, this, encoded: LuaString| {
-            this.get()?.send_image(&encoded.as_bytes()).lua()
+        methods.add_method("send_image", |lua, this, encoded: LuaString| {
+            exact_u64(lua, this.get()?.send_image(&encoded.as_bytes()).lua()?)
         });
         methods.add_method(
             "send_video",
-            |_, this, (data, value): (LuaString, LuaValue)| {
+            |lua, this, (data, value): (LuaString, LuaValue)| {
                 let config = arg::<LuaTable>(value, "video packet")?;
                 check_keys(
                     &config,
@@ -821,22 +879,25 @@ impl LuaUserData for LuaTrackChannel {
                 )?;
                 let pts_us = need::<i64>(&config, "pts_us")?;
                 let data = data.as_bytes();
-                this.get()?
-                    .send_video(VideoPacket {
-                        epoch: get(&config, "epoch")?.unwrap_or(0),
-                        packet_id: need(&config, "packet_id")?,
-                        pts_us,
-                        dts_us: get(&config, "dts_us")?.unwrap_or(pts_us),
-                        duration_us: get(&config, "duration_us")?.unwrap_or(0),
-                        key: get(&config, "key")?.unwrap_or(false),
-                        data: &data,
-                    })
-                    .lua()
+                exact_u64(
+                    lua,
+                    this.get()?
+                        .send_video(VideoPacket {
+                            epoch: get(&config, "epoch")?.unwrap_or(0),
+                            packet_id: need(&config, "packet_id")?,
+                            pts_us,
+                            dts_us: get(&config, "dts_us")?.unwrap_or(pts_us),
+                            duration_us: get(&config, "duration_us")?.unwrap_or(0),
+                            key: get(&config, "key")?.unwrap_or(false),
+                            data: &data,
+                        })
+                        .lua()?,
+                )
             },
         );
         methods.add_method(
             "send_audio",
-            |_, this, (data, value): (LuaString, LuaValue)| {
+            |lua, this, (data, value): (LuaString, LuaValue)| {
                 let config = arg::<LuaTable>(value, "audio packet")?;
                 check_keys(
                     &config,
@@ -853,21 +914,26 @@ impl LuaUserData for LuaTrackChannel {
                 )?;
                 let pts_us = need::<i64>(&config, "pts_us")?;
                 let data = data.as_bytes();
-                this.get()?
-                    .send_audio(AudioPacket {
-                        epoch: get(&config, "epoch")?.unwrap_or(0),
-                        packet_id: need(&config, "packet_id")?,
-                        pts_us,
-                        dts_us: get(&config, "dts_us")?.unwrap_or(pts_us),
-                        duration_us: need(&config, "duration_us")?,
-                        trim_start_samples: get(&config, "trim_start_samples")?.unwrap_or(0),
-                        trim_end_samples: get(&config, "trim_end_samples")?.unwrap_or(0),
-                        data: &data,
-                    })
-                    .lua()
+                exact_u64(
+                    lua,
+                    this.get()?
+                        .send_audio(AudioPacket {
+                            epoch: get(&config, "epoch")?.unwrap_or(0),
+                            packet_id: need(&config, "packet_id")?,
+                            pts_us,
+                            dts_us: get(&config, "dts_us")?.unwrap_or(pts_us),
+                            duration_us: need(&config, "duration_us")?,
+                            trim_start_samples: get(&config, "trim_start_samples")?.unwrap_or(0),
+                            trim_end_samples: get(&config, "trim_end_samples")?.unwrap_or(0),
+                            data: &data,
+                        })
+                        .lua()?,
+                )
             },
         );
-        methods.add_method("eos", |_, this, ()| this.get()?.eos().lua());
+        methods.add_method("eos", |lua, this, ()| {
+            exact_u64(lua, this.get()?.eos().lua()?)
+        });
         methods.add_method_mut("close", |_, this, ()| {
             this.inner
                 .take()
@@ -918,10 +984,16 @@ impl LuaUserData for LuaTrackChannel {
 
 pub fn send_pressure(lua: &Lua, pressure: SendPressure) -> LuaResult<LuaTable> {
     let table = lua.create_table()?;
-    table.set("rate_limited_us", micros(pressure.rate_limited))?;
-    table.set("flow_limited_us", micros(pressure.flow_limited))?;
-    table.set("transport_us", micros(pressure.transport))?;
-    table.set("records", pressure.records)?;
+    table.set(
+        "rate_limited_us",
+        exact_u64(lua, micros(pressure.rate_limited))?,
+    )?;
+    table.set(
+        "flow_limited_us",
+        exact_u64(lua, micros(pressure.flow_limited))?,
+    )?;
+    table.set("transport_us", exact_u64(lua, micros(pressure.transport))?)?;
+    table.set("records", exact_u64(lua, pressure.records)?)?;
     Ok(table)
 }
 
@@ -1207,27 +1279,33 @@ fn desktop_parameters(config: &LuaTable) -> LuaResult<vivid_sdk::DesktopSurfaceP
 
 fn surface_definition_table(lua: &Lua, definition: &SurfaceDefinition) -> LuaResult<LuaTable> {
     let table = lua.create_table()?;
-    table.set("context_id", definition.context_id)?;
-    table.set("surface_id", definition.surface_id)?;
+    table.set("context_id", exact_u64(lua, definition.context_id)?)?;
+    table.set("surface_id", exact_u64(lua, definition.surface_id)?)?;
     table.set("semantic_profile", definition.semantic_profile.as_str())?;
     table.set("coordinate_model", definition.coordinate_model as u64)?;
-    table.set("logical_width", definition.logical_width)?;
-    table.set("logical_height", definition.logical_height)?;
-    table.set("scale_numerator", definition.scale_numerator)?;
-    table.set("scale_denominator", definition.scale_denominator)?;
+    table.set("logical_width", exact_u64(lua, definition.logical_width)?)?;
+    table.set("logical_height", exact_u64(lua, definition.logical_height)?)?;
+    table.set(
+        "scale_numerator",
+        exact_u64(lua, definition.scale_numerator)?,
+    )?;
+    table.set(
+        "scale_denominator",
+        exact_u64(lua, definition.scale_denominator)?,
+    )?;
     table.set("rotation", definition.rotation)?;
     table.set("role", definition.descriptor.role as u64)?;
     table.set("title", definition.descriptor.title.as_str())?;
     table.set(
         "semantic_content_revision",
-        definition.descriptor.semantic_content_revision,
+        exact_u64(lua, definition.descriptor.semantic_content_revision)?,
     )?;
     table.set(
         "semantic_availability",
         definition.descriptor.semantic_availability,
     )?;
     table.set("locator_hint", definition.descriptor.locator_hint.as_str())?;
-    table.set("policy", definition.policy)?;
+    table.set("policy", exact_u64(lua, definition.policy)?)?;
     Ok(table)
 }
 
@@ -1455,33 +1533,42 @@ pub fn track_configuration(
 
 fn track_configuration_table(lua: &Lua, configuration: &TrackConfiguration) -> LuaResult<LuaTable> {
     let table = lua.create_table()?;
-    table.set("context_id", configuration.context_id)?;
-    table.set("surface_id", configuration.surface_id)?;
-    table.set("track_id", configuration.track_id)?;
-    table.set("slot", configuration.slot)?;
+    table.set("context_id", exact_u64(lua, configuration.context_id)?)?;
+    table.set("surface_id", exact_u64(lua, configuration.surface_id)?)?;
+    table.set("track_id", exact_u64(lua, configuration.track_id)?)?;
+    table.set("slot", exact_u64(lua, configuration.slot)?)?;
     table.set("mode", configuration.mode as u64)?;
     table.set("lane", configuration.lane as u64)?;
     table.set("direction", configuration.direction as u64)?;
     table.set("maximum_record_body", configuration.maximum_record_body)?;
     table.set(
         "maximum_rate_millihertz",
-        configuration.maximum_rate_millihertz,
+        exact_u64(lua, configuration.maximum_rate_millihertz)?,
     )?;
     table.set(
         "maximum_encoded_bits_per_second",
-        configuration.maximum_encoded_bits_per_second,
+        exact_u64(lua, configuration.maximum_encoded_bits_per_second)?,
     )?;
     table.set(
         "maximum_records_per_second",
-        configuration.maximum_records_per_second,
+        exact_u64(lua, configuration.maximum_records_per_second)?,
     )?;
     table.set(
         "maximum_inflight_body_bytes",
-        configuration.maximum_inflight_body_bytes,
+        exact_u64(lua, configuration.maximum_inflight_body_bytes)?,
     )?;
-    table.set("target_latency_us", configuration.target_latency_us)?;
-    table.set("maximum_latency_us", configuration.maximum_latency_us)?;
-    table.set("retained_pixel_charge", configuration.retained_pixel_charge)?;
+    table.set(
+        "target_latency_us",
+        exact_u64(lua, configuration.target_latency_us)?,
+    )?;
+    table.set(
+        "maximum_latency_us",
+        exact_u64(lua, configuration.maximum_latency_us)?,
+    )?;
+    table.set(
+        "retained_pixel_charge",
+        exact_u64(lua, configuration.retained_pixel_charge)?,
+    )?;
     match &configuration.kind {
         KindConfiguration::VectorScene(vector) => {
             table.set("kind", "vector")?;
@@ -1523,7 +1610,7 @@ fn track_configuration_table(lua: &Lua, configuration: &TrackConfiguration) -> L
             table.set("extradata", lua.create_string(&audio.extradata)?)?;
             table.set("sample_rate", audio.sample_rate)?;
             table.set("channels", audio.channels)?;
-            table.set("channel_mask", audio.channel_mask)?;
+            table.set("channel_mask", exact_u64(lua, audio.channel_mask)?)?;
             table.set("maximum_access_unit_bytes", audio.maximum_access_unit_bytes)?;
             table.set("codec_string", audio.codec_string.clone())?;
         }
@@ -1651,8 +1738,14 @@ fn fixed(value: f64, name: &str) -> LuaResult<i64> {
 
 fn scene_commit(lua: &Lua, commit: SceneCommit) -> LuaResult<LuaTable> {
     let table = lua.create_table()?;
-    table.set("scene_revision", commit.scene_revision.get())?;
-    table.set("target_generation", commit.target_generation.get())?;
+    table.set(
+        "scene_revision",
+        exact_u64(lua, commit.scene_revision.get())?,
+    )?;
+    table.set(
+        "target_generation",
+        exact_u64(lua, commit.target_generation.get())?,
+    )?;
     Ok(table)
 }
 
@@ -1662,19 +1755,22 @@ fn scene_commit(lua: &Lua, commit: SceneCommit) -> LuaResult<LuaTable> {
 
 pub fn playback_hold(lua: &Lua, hold: &vivid_sdk::PlaybackHold) -> LuaResult<LuaTable> {
     let table = lua.create_table()?;
-    table.set("context_id", hold.context_id)?;
-    table.set("surface_id", hold.surface_id)?;
-    table.set("serial", hold.serial)?;
+    table.set("context_id", exact_u64(lua, hold.context_id)?)?;
+    table.set("surface_id", exact_u64(lua, hold.surface_id)?)?;
+    table.set("serial", exact_u64(lua, hold.serial)?)?;
     table.set("held", hold.held)?;
-    table.set("reasons", hold.reasons)?;
+    table.set("reasons", exact_u64(lua, hold.reasons)?)?;
     table.set("playing_intent", hold.playing_intent)?;
     table.set("recovery_required", hold.recovery_required)?;
     if let Some(position) = &hold.position {
         let held = lua.create_table()?;
-        held.set("track_id", position.track_id)?;
-        held.set("channel_generation", position.channel_generation)?;
+        held.set("track_id", exact_u64(lua, position.track_id)?)?;
+        held.set(
+            "channel_generation",
+            exact_u64(lua, position.channel_generation)?,
+        )?;
         held.set("epoch", position.epoch)?;
-        held.set("pts_us", position.pts_us)?;
+        held.set("pts_us", exact_i64(lua, position.pts_us)?)?;
         held.set("estimated", position.estimated)?;
         table.set("position", held)?;
     }
@@ -1700,8 +1796,8 @@ pub fn session_event(lua: &Lua, event: SessionEvent) -> LuaResult<LuaTable> {
             payload,
         } => {
             table.set("kind", "anchor_ready")?;
-            table.set("context_id", context_id)?;
-            table.set("anchor_id", anchor_id)?;
+            table.set("context_id", exact_u64(lua, context_id)?)?;
+            table.set("anchor_id", exact_u64(lua, anchor_id)?)?;
             table.set("payload", payload_to_lua(lua, &payload)?)?;
         }
         SessionEvent::AnchorGone {
@@ -1710,18 +1806,18 @@ pub fn session_event(lua: &Lua, event: SessionEvent) -> LuaResult<LuaTable> {
             payload,
         } => {
             table.set("kind", "anchor_gone")?;
-            table.set("context_id", context_id)?;
-            table.set("anchor_id", anchor_id)?;
+            table.set("context_id", exact_u64(lua, context_id)?)?;
+            table.set("anchor_id", exact_u64(lua, anchor_id)?)?;
             table.set("payload", payload_to_lua(lua, &payload)?)?;
         }
         SessionEvent::TrackLost { object_id, payload } => {
             table.set("kind", "track_lost")?;
-            table.set("object_id", object_id)?;
+            table.set("object_id", exact_u64(lua, object_id)?)?;
             table.set("payload", payload_to_lua(lua, &payload)?)?;
         }
         SessionEvent::ContextChanged { object_id, payload } => {
             table.set("kind", "context_changed")?;
-            table.set("object_id", object_id)?;
+            table.set("object_id", exact_u64(lua, object_id)?)?;
             table.set("payload", payload_to_lua(lua, &payload)?)?;
         }
         SessionEvent::FileDropOffered(offer) => {
@@ -1749,7 +1845,7 @@ pub fn session_event(lua: &Lua, event: SessionEvent) -> LuaResult<LuaTable> {
         } => {
             table.set("kind", "other")?;
             table.set("record_type", record_type)?;
-            table.set("object_id", object_id)?;
+            table.set("object_id", exact_u64(lua, object_id)?)?;
             table.set("payload", payload_to_lua(lua, &payload)?)?;
         }
         SessionEvent::ConnectionClosed { diagnostic } => {
@@ -1782,29 +1878,32 @@ fn channel_event(lua: &Lua, event: ChannelEvent) -> LuaResult<LuaTable> {
 
 fn surface_status(lua: &Lua, status: &SurfaceStatus) -> LuaResult<LuaTable> {
     let table = lua.create_table()?;
-    table.set("context_id", status.context_id)?;
-    table.set("surface_id", status.surface_id)?;
-    table.set("revision", status.revision.get())?;
-    table.set("generation", status.generation.get())?;
+    table.set("context_id", exact_u64(lua, status.context_id)?)?;
+    table.set("surface_id", exact_u64(lua, status.surface_id)?)?;
+    table.set("revision", exact_u64(lua, status.revision.get())?)?;
+    table.set("generation", exact_u64(lua, status.generation.get())?)?;
     table.set("semantic_profile", status.semantic_profile.as_str())?;
     table.set("coordinate_model", status.coordinate_model as u64)?;
-    table.set("logical_width", status.logical_width)?;
-    table.set("logical_height", status.logical_height)?;
-    table.set("scale_numerator", status.scale_numerator)?;
-    table.set("scale_denominator", status.scale_denominator)?;
+    table.set("logical_width", exact_u64(lua, status.logical_width)?)?;
+    table.set("logical_height", exact_u64(lua, status.logical_height)?)?;
+    table.set("scale_numerator", exact_u64(lua, status.scale_numerator)?)?;
+    table.set(
+        "scale_denominator",
+        exact_u64(lua, status.scale_denominator)?,
+    )?;
     table.set("rotation", status.rotation)?;
     table.set("role", status.descriptor.role as u64)?;
     table.set("title", status.descriptor.title.as_str())?;
     table.set(
         "semantic_content_revision",
-        status.descriptor.semantic_content_revision,
+        exact_u64(lua, status.descriptor.semantic_content_revision)?,
     )?;
     table.set(
         "semantic_availability",
         status.descriptor.semantic_availability,
     )?;
     table.set("locator_hint", status.descriptor.locator_hint.as_str())?;
-    table.set("effective_policy", status.effective_policy)?;
+    table.set("effective_policy", exact_u64(lua, status.effective_policy)?)?;
     table.set("active_slots", payload_to_lua(lua, &status.active_slots)?)?;
     table.set("lifecycle", status.lifecycle)?;
     table.set(
@@ -1819,29 +1918,53 @@ fn track_status(lua: &Lua, status: &TrackStatus) -> LuaResult<LuaTable> {
     if let Some(hold) = &status.playback_hold {
         table.set("playback_hold", playback_hold(lua, hold)?)?;
     }
-    table.set("context_id", status.context_id)?;
-    table.set("surface_id", status.surface_id)?;
-    table.set("track_id", status.track_id)?;
+    table.set("context_id", exact_u64(lua, status.context_id)?)?;
+    table.set("surface_id", exact_u64(lua, status.surface_id)?)?;
+    table.set("track_id", exact_u64(lua, status.track_id)?)?;
     table.set("kind", kind_name(status.kind))?;
     table.set("mode", status.mode as u64)?;
-    table.set("revision", status.revision.get())?;
-    table.set("channel_generation", status.channel_generation.get())?;
+    table.set("revision", exact_u64(lua, status.revision.get())?)?;
+    table.set(
+        "channel_generation",
+        exact_u64(lua, status.channel_generation.get())?,
+    )?;
     table.set("lifecycle", status.lifecycle)?;
     table.set("attachment_state", status.attachment_state)?;
     table.set("milestones", status.milestones)?;
     table.set("media_epoch", status.media_epoch)?;
-    table.set("last_media_id", status.last_media_id)?;
+    table.set("last_media_id", exact_u64(lua, status.last_media_id)?)?;
     table.set(
         "last_media_record_sequence",
-        status.last_media_record_sequence,
+        exact_u64(lua, status.last_media_record_sequence)?,
     )?;
-    table.set("last_decoded_pts_us", status.last_decoded_pts_us)?;
-    table.set("last_presented_pts_us", status.last_presented_pts_us)?;
-    table.set("last_presentation_id", status.last_presentation_id)?;
-    table.set("cumulative_body_bytes", status.cumulative_body_bytes)?;
-    table.set("cumulative_media_records", status.cumulative_media_records)?;
-    table.set("maximum_body_bytes", status.maximum_body_bytes)?;
-    table.set("maximum_media_records", status.maximum_media_records)?;
+    table.set(
+        "last_decoded_pts_us",
+        exact_i64(lua, status.last_decoded_pts_us)?,
+    )?;
+    table.set(
+        "last_presented_pts_us",
+        exact_i64(lua, status.last_presented_pts_us)?,
+    )?;
+    table.set(
+        "last_presentation_id",
+        exact_u64(lua, status.last_presentation_id)?,
+    )?;
+    table.set(
+        "cumulative_body_bytes",
+        exact_u64(lua, status.cumulative_body_bytes)?,
+    )?;
+    table.set(
+        "cumulative_media_records",
+        exact_u64(lua, status.cumulative_media_records)?,
+    )?;
+    table.set(
+        "maximum_body_bytes",
+        exact_u64(lua, status.maximum_body_bytes)?,
+    )?;
+    table.set(
+        "maximum_media_records",
+        exact_u64(lua, status.maximum_media_records)?,
+    )?;
     table.set("ingress_depth_bucket", status.ingress_depth_bucket)?;
     if let Some(playback) = &status.playback_state {
         table.set("playback_state", payload_to_lua(lua, playback)?)?;

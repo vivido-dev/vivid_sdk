@@ -289,3 +289,53 @@ fn competing_authenticated_waiters_cannot_both_advance_the_same_resume_generatio
     winner.close().unwrap();
     peer.close().unwrap();
 }
+
+#[test]
+fn opaque_lease_connection_rejects_a_retired_credential_after_suspension() {
+    let (presenter, _gate, original, peer, _) = fixture();
+    let owner = original.info().session_id;
+    let surface = local_surface(&original);
+    let track = local_track(&original);
+    let prepared = |client: &Session| {
+        let mut config = producer(presenter.endpoint(), &"11".repeat(32));
+        config.authentication = ProducerAuthentication::RootFromEnvironment;
+        let mut handle = crate::LeaseConnection::resume(client).unwrap();
+        assert!(handle.prepare(config, Duration::ZERO).is_err());
+        let mut config = producer(presenter.endpoint(), &"11".repeat(32));
+        config.authentication = ProducerAuthentication::RootFromEnvironment;
+        handle.prepare(config, Duration::from_secs(5)).unwrap();
+        handle
+    };
+    let mut replacement = prepared(&original);
+    let mut retired = prepared(&original);
+    let suspended =
+        || lock(&presenter.state).leases[&(7, 1)].machine.state() == LeaseState::Suspended;
+    drop(original);
+    wait(suspended);
+
+    let mut resumed = replacement.connect().unwrap();
+    assert_eq!(
+        (resumed.info().session_id, resumed.info().resume_generation),
+        (owner, 1)
+    );
+    assert!(replacement.connect().is_err());
+    resumed.adopt_surface(&surface).unwrap();
+    resumed.adopt_track(&track).unwrap();
+    let mut current = prepared(&resumed);
+    drop(resumed);
+    wait(suspended);
+
+    assert!(retired.connect().is_err());
+    let recovered = current.connect().unwrap();
+    assert_eq!(
+        (
+            recovered.info().session_id,
+            recovered.info().resume_generation
+        ),
+        (owner, 2)
+    );
+    peer.query_surface(&local_surface(&peer)).unwrap();
+    peer.query_track(&local_track(&peer)).unwrap();
+    recovered.close().unwrap();
+    peer.close().unwrap();
+}

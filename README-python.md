@@ -196,8 +196,15 @@ in `vivid_sdk.aio`. Use `vivid_sdk.overlay` for Canvas builders and typed events
 are supported; the SDK's terminating presenter explicitly rejects the overlay profiles.
 
 The bindings cover both roles, but method coverage is not yet proof of full Rust parity.
-In particular, lease/resume identity queries do not yet provide an activation/resume connection
-workflow. Cross-language tests cover public constants, raster capture, and invalid dimensions;
+A lease grant's `activation` and `lease.prepare_resume(session)` return opaque credentials.
+Call `handle.prepare(required_profiles=profiles, optional_profiles=[])` and `handle.connect()`.
+A resumable lease needs `CLEANUP_SUSPEND_ON_UNCLEAN_LOSS` and a positive disconnect grace in
+microseconds. Prepare the resume credential while connected, call `disconnect(session)` to
+drop the transport, then connect and adopt the original surface and track using
+`adopt_surface` and `adopt_track`. Root sessions cannot resume. See the live example in
+[lease_live.py](bindings/tests/lease_live.py).
+
+Cross-language tests cover public constants, raster capture, and invalid dimensions;
 other workflows still require dedicated acceptance tests. Image probing reads header metadata,
 not pixel data or container completeness. `pipeline.MIC_PACKET_BYTES` is 1920, read from the
 shared protocol table.

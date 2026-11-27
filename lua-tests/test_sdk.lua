@@ -206,21 +206,40 @@ test("a pane session adopts a session, which is then closed", function()
   t.raises("closed", "pane session is closed", pane.clear, pane)
 end)
 
-test("a lease secret is returned once and is never part of the lease", function()
+test("a lease carries an opaque activation and exact identity", function()
   local session = dry_session()
-  local ready, secret = session:create_session_lease({
+  local ready = session:create_session_lease({
     context_id = 1,
-    lease_id = 2,
+    lease_id = "18446744073709551615",
     permitted_profiles = { vivid.PROFILE_TERMINAL_SURFACE, vivid.PROFILE_CORE },
   })
-  t.eq(#secret, 64)
-  t.ok(secret:match("^%x+$"))
-  for key, value in pairs(ready) do
-    t.ok(value ~= secret, "the lease table holds no secret")
-    t.ok(not tostring(key):lower():find("secret", 1, true))
-  end
-  t.eq(ready.lease_id, 2)
+  t.eq(type(ready.activation), "userdata")
+  t.eq(ready.lease_id, "18446744073709551615")
+  t.eq(ready.activation.lease_id, ready.lease_id)
+  t.eq(ready.activation.context_id, ready.context_id)
+  t.raises("invalid", "prepare", ready.activation.connect, ready.activation)
   t.eq(#ready.permitted_profiles, 2)
+  session:close()
+end)
+
+test("wide surface identities and signed packet timestamps pass without aliasing", function()
+  local session = dry_session()
+  local ids = { "9007199254740992", "9007199254740993", "18446744073709551615" }
+  for _, id in ipairs(ids) do
+    local surface = session:create_surface({ logical_width = 2, logical_height = 2, surface_id = id })
+    local expected = math.tointeger and math.tointeger(id) or nil
+    t.eq(surface.id, expected or id)
+    t.eq(session:query_surface(surface).surface_id, expected or id)
+  end
+  local surface = pixels_surface(session)
+  local opus_head = "OpusHead" .. string.char(1, 1, 0, 0, 128, 187, 0, 0, 0, 0, 0)
+  local track = session:create_track(surface, { kind = "audio", sample_rate = 48000, channels = 1, extradata = opus_head })
+  local channel = session:open_track_channel(track)
+  for index, pts in ipairs({ "-9223372036854775808", "9223372036854775807" }) do
+    channel:send_audio("aa", { packet_id = index, pts_us = pts, duration_us = 20000 })
+  end
+  t.raises("invalid", nil, channel.send_audio, channel, "a",
+    { packet_id = 3, pts_us = "9223372036854775808", duration_us = 1 })
   session:close()
 end)
 
@@ -303,8 +322,8 @@ test("integers are integral, in range, and exact", function()
     { logical_width = 1.5, logical_height = 2 })
   t.raises("invalid", "must be a non-negative integer", session.create_surface, session,
     { logical_width = -1, logical_height = 2 })
-  t.raises("invalid", "must be a non-negative integer", session.create_surface, session,
-    { logical_width = "2", logical_height = 2 })
+  t.raises("invalid", "canonical unsigned decimal", session.create_surface, session,
+    { logical_width = "02", logical_height = 2 })
   t.raises("invalid", "must be a non-negative integer", session.create_surface, session,
     { logical_width = 0 / 0, logical_height = 2 })
   -- A double cannot say 2^53 + 1, so no float at or beyond 2^53 is exact, on any Lua.

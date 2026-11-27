@@ -16,7 +16,7 @@ use vivid_sdk::{
     IncomingFileTransfer, IncomingFileTransferEvent, IncomingFileTransferRequest, RequestMetadata,
 };
 
-use crate::convert::{arg, check_keys, get, need, timeout};
+use crate::convert::{arg, check_keys, exact_u64, get, need, timeout};
 use crate::error::{IoResultExt, closed, invalid};
 use crate::session::LuaSession;
 
@@ -33,12 +33,21 @@ const TUPLE_KEYS: &[&str] = &[
 /// identifier name somebody else's file.
 pub fn drop_tuple(lua: &Lua, binding: &FileDropTuple) -> LuaResult<LuaTable> {
     let table = lua.create_table()?;
-    table.set("producer_epoch", binding.producer_epoch.get())?;
-    table.set("grant_generation", binding.grant_generation.get())?;
-    table.set("context_id", binding.context_id)?;
-    table.set("surface_id", binding.surface_id)?;
-    table.set("surface_generation", binding.surface_generation.get())?;
-    table.set("drop_id", binding.drop_id)?;
+    table.set(
+        "producer_epoch",
+        exact_u64(lua, binding.producer_epoch.get())?,
+    )?;
+    table.set(
+        "grant_generation",
+        exact_u64(lua, binding.grant_generation.get())?,
+    )?;
+    table.set("context_id", exact_u64(lua, binding.context_id)?)?;
+    table.set("surface_id", exact_u64(lua, binding.surface_id)?)?;
+    table.set(
+        "surface_generation",
+        exact_u64(lua, binding.surface_generation.get())?,
+    )?;
+    table.set("drop_id", exact_u64(lua, binding.drop_id)?)?;
     Ok(table)
 }
 
@@ -102,22 +111,37 @@ pub fn add_session_methods<M: LuaUserDataMethods<LuaSession>>(methods: &mut M) {
             .set_file_drop_binding(&binding, &RequestMetadata::default())
             .lua()?;
         let table = lua.create_table()?;
-        table.set("producer_epoch", grant.producer_epoch.get())?;
-        table.set("grant_generation", grant.grant_generation.get())?;
-        table.set("context_id", grant.context_id)?;
-        table.set("surface_id", grant.surface_id)?;
-        table.set("surface_generation", grant.surface_generation.get())?;
+        table.set(
+            "producer_epoch",
+            exact_u64(lua, grant.producer_epoch.get())?,
+        )?;
+        table.set(
+            "grant_generation",
+            exact_u64(lua, grant.grant_generation.get())?,
+        )?;
+        table.set("context_id", exact_u64(lua, grant.context_id)?)?;
+        table.set("surface_id", exact_u64(lua, grant.surface_id)?)?;
+        table.set(
+            "surface_generation",
+            exact_u64(lua, grant.surface_generation.get())?,
+        )?;
         table.set("state", grant.state as u64)?;
         table.set(
             "destination",
             grant.destination.map(|destination| destination as u64),
         )?;
-        table.set("maximum_file_bytes", grant.maximum_file_bytes)?;
+        table.set(
+            "maximum_file_bytes",
+            exact_u64(lua, grant.maximum_file_bytes)?,
+        )?;
         table.set("maximum_pending_offers", grant.maximum_pending_offers)?;
         table.set("maximum_active_transfers", grant.maximum_active_transfers)?;
         table.set("maximum_record_body", grant.maximum_record_body)?;
-        table.set("acceptance_timeout_us", grant.acceptance_timeout_us)?;
-        table.set("idle_timeout_us", grant.idle_timeout_us)?;
+        table.set(
+            "acceptance_timeout_us",
+            exact_u64(lua, grant.acceptance_timeout_us)?,
+        )?;
+        table.set("idle_timeout_us", exact_u64(lua, grant.idle_timeout_us)?)?;
         table.set("reason", grant.reason)?;
         Ok(table)
     });
@@ -148,10 +172,13 @@ pub fn add_session_methods<M: LuaUserDataMethods<LuaSession>>(methods: &mut M) {
             .accept_file_drop(acceptance, &RequestMetadata::default())
             .lua()?;
         let table = lua.create_table()?;
-        table.set("drop_id", accepted.drop_id)?;
-        table.set("transfer_id", accepted.transfer_id)?;
-        table.set("transfer_generation", accepted.transfer_generation.get())?;
-        table.set("open_timeout_us", accepted.open_timeout_us)?;
+        table.set("drop_id", exact_u64(lua, accepted.drop_id)?)?;
+        table.set("transfer_id", exact_u64(lua, accepted.transfer_id)?)?;
+        table.set(
+            "transfer_generation",
+            exact_u64(lua, accepted.transfer_generation.get())?,
+        )?;
+        table.set("open_timeout_us", exact_u64(lua, accepted.open_timeout_us)?)?;
         Ok(table)
     });
     methods.add_method(
@@ -199,10 +226,13 @@ pub fn add_session_methods<M: LuaUserDataMethods<LuaSession>>(methods: &mut M) {
             .advance_file_transfer(advance, &RequestMetadata::default())
             .lua()?;
         let table = lua.create_table()?;
-        table.set("transfer_id", advanced.transfer_id)?;
-        table.set("generation", advanced.generation.get())?;
-        table.set("committed_offset", advanced.committed_offset)?;
-        table.set("open_timeout_us", advanced.open_timeout_us)?;
+        table.set("transfer_id", exact_u64(lua, advanced.transfer_id)?)?;
+        table.set("generation", exact_u64(lua, advanced.generation.get())?)?;
+        table.set(
+            "committed_offset",
+            exact_u64(lua, advanced.committed_offset)?,
+        )?;
+        table.set("open_timeout_us", exact_u64(lua, advanced.open_timeout_us)?)?;
         Ok(table)
     });
     methods.add_method("query_file_drop", |lua, this, drop_id: LuaValue| {
@@ -212,11 +242,11 @@ pub fn add_session_methods<M: LuaUserDataMethods<LuaSession>>(methods: &mut M) {
             .query_file_drop(QueryFileDrop { drop_id }, &RequestMetadata::default())
             .lua()?;
         let table = lua.create_table()?;
-        table.set("drop_id", status.drop_id)?;
+        table.set("drop_id", exact_u64(lua, status.drop_id)?)?;
         table.set("state", status.state as u64)?;
-        table.set("transfer_id", status.transfer_id)?;
-        table.set("generation", status.generation.get())?;
-        table.set("committed_offset", status.committed_offset)?;
+        table.set("transfer_id", exact_u64(lua, status.transfer_id)?)?;
+        table.set("generation", exact_u64(lua, status.generation.get())?)?;
+        table.set("committed_offset", exact_u64(lua, status.committed_offset)?)?;
         table.set("result", status.result.map(|code| code as u64))?;
         table.set("final_name", status.final_name)?;
         Ok(table)
@@ -311,17 +341,17 @@ impl LuaUserData for LuaIncomingFileTransfer {
             match event {
                 IncomingFileTransferEvent::Data { offset, bytes } => {
                     table.set("kind", "data")?;
-                    table.set("offset", offset)?;
+                    table.set("offset", exact_u64(lua, offset)?)?;
                     table.set("bytes", lua.create_string(&bytes)?)?;
                 }
                 IncomingFileTransferEvent::Finished(finish) => {
                     table.set("kind", "finished")?;
-                    table.set("final_length", finish.final_length)?;
+                    table.set("final_length", exact_u64(lua, finish.final_length)?)?;
                 }
                 IncomingFileTransferEvent::Aborted(abort) => {
                     table.set("kind", "aborted")?;
                     table.set("reason", abort.reason)?;
-                    table.set("final_offset", abort.final_offset)?;
+                    table.set("final_offset", exact_u64(lua, abort.final_offset)?)?;
                 }
             }
             Ok(table)

@@ -13,13 +13,13 @@ export interface Payload {
 }
 
 export interface PayloadScalar {
-  readonly key: number;
-  readonly unsigned?: number;
+  readonly key: bigint;
+  readonly unsigned?: bigint;
   readonly text?: string;
 }
 
 export interface PayloadRaw {
-  readonly key: number;
+  readonly key: bigint;
   readonly value: Uint8Array;
 }
 
@@ -31,38 +31,38 @@ export interface PayloadRaw {
  * which a presenter would reject as the wrong shape rather than silently misread.
  */
 export function encodeSceneGeometry(
-  geometry: Readonly<Record<number, number | string | boolean>>,
+  geometry: Readonly<Record<string, number | bigint | string | boolean>>,
 ): Payload {
   const scalars: PayloadScalar[] = [];
   for (const [rawKey, value] of Object.entries(geometry)) {
-    const key = Number(rawKey);
-    if (!Number.isSafeInteger(key) || key < 0) {
+    if (!/^(?:0|[1-9][0-9]{0,19})$/.test(rawKey) || BigInt(rawKey) > (1n << 64n) - 1n) {
       throw new RangeError(`scene geometry key ${rawKey} is not a non-negative integer`);
     }
+    const key = BigInt(rawKey);
     if (typeof value === "string") {
       scalars.push({ key, text: value });
     } else if (typeof value === "boolean") {
-      scalars.push({ key, unsigned: value ? 1 : 0 });
-    } else if (Number.isSafeInteger(value) && value >= 0) {
-      scalars.push({ key, unsigned: value });
+      scalars.push({ key, unsigned: value ? 1n : 0n });
+    } else if ((typeof value === "bigint" || Number.isSafeInteger(value)) && value >= 0 && BigInt(value) < (1n << 64n)) {
+      scalars.push({ key, unsigned: BigInt(value) });
     } else {
       throw new RangeError(
-        `scene geometry value for key ${key} must be a non-negative safe integer, text, or a boolean`,
+        `scene geometry value for key ${key} must be a u64 bigint, non-negative safe integer, text, or a boolean`,
       );
     }
   }
-  scalars.sort((left, right) => left.key - right.key);
+  scalars.sort((left, right) => left.key < right.key ? -1 : left.key > right.key ? 1 : 0);
   return { scalars, raw: [] };
 }
 
 /** The scalar entries of a payload as a plain object, for the fields a host reads by name. */
-export function scalarFields(payload: Payload): Record<number, number | string> {
-  const fields: Record<number, number | string> = {};
+export function scalarFields(payload: Payload): Record<string, bigint | string> {
+  const fields: Record<string, bigint | string> = {};
   for (const scalar of payload.scalars) {
     if (scalar.unsigned !== undefined) {
-      fields[scalar.key] = scalar.unsigned;
+      fields[scalar.key.toString()] = scalar.unsigned;
     } else if (scalar.text !== undefined) {
-      fields[scalar.key] = scalar.text;
+      fields[scalar.key.toString()] = scalar.text;
     }
   }
   return fields;
