@@ -41,6 +41,11 @@ pub struct ActivationSecret {
 
 impl ActivationSecret {
     /// Mint a fresh activation secret for a lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operating system cannot supply random bytes for the activation
+    /// secret.
     pub fn new(lease_id: u64) -> io::Result<Self> {
         let mut bytes = [0_u8; 32];
         crate::wire::random_bytes(&mut bytes)?;
@@ -149,14 +154,29 @@ pub struct LeaseGrant {
 /// The authority a controller exercises over a presenter.
 pub trait PresenterAdmin: Send + Sync {
     /// What this presenter can do, learned once and cached.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the presenter is unreachable or its capabilities cannot be read or
+    /// validated.
     fn capabilities(&self) -> io::Result<PresenterCapabilities>;
 
     /// Issue a lease. Retriable: a lost `SESSION_LEASE_READY` does not mint a second secret — the
     /// same verifier is resent until the presenter answers, and the returned grant carries the one
     /// secret the controller minted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the requested lease is invalid, exceeds the presenter's authority
+    /// or resources, or its grant cannot be obtained.
     fn issue(&self, request: &LeaseRequest) -> io::Result<LeaseGrant>;
 
     /// Revoke a lease synchronously. The lease is gone when this returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the admin service cannot complete or acknowledge revocation of
+    /// this grant.
     fn revoke(&self, grant: &LeaseGrant) -> io::Result<()>;
 }
 
@@ -195,6 +215,10 @@ impl LeaseHandle {
     }
 
     /// Revoke the lease and drop the handle. Idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns the admin service error if it cannot revoke the grant held by this handle.
     pub fn revoke(mut self) -> io::Result<()> {
         if let Some(grant) = self.grant.take() {
             self.admin.revoke(&grant)?;
@@ -276,6 +300,11 @@ impl SessionLeaseBuilder {
     ///
     /// Returns the definition (verifier only) and the secret separately: the definition goes to the
     /// presenter, the secret goes to the worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unregistered or incomplete permitted profiles, missing core
+    /// control, or failure to generate the activation secret.
     pub fn build(self) -> io::Result<(SessionLeaseDefinition, ActivationSecret)> {
         let mut profiles = self.permitted_profiles.clone();
         profiles.sort();
@@ -363,6 +392,11 @@ impl VividoAdmin {
     /// multiplexes every lane onto the control endpoint simply leaves the variables unset. The
     /// `target_profile` must match what the presenter actually presents — a terminal profile against
     /// a desktop presenter is refused, not silently answered.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid root secret, failed control connection, authentication
+    /// failure or incompatible target profile.
     pub fn connect(
         control: impl Into<String>,
         root_secret_hex: &str,
@@ -493,6 +527,11 @@ fn grant_from_ready(
 }
 
 /// Issue a lease and wrap it in a handle.
+///
+/// # Errors
+///
+/// Returns the error from [`PresenterAdmin::issue`] when the presenter cannot issue the
+/// requested lease.
 pub fn issue_handle(
     admin: &Arc<dyn PresenterAdmin>,
     request: &LeaseRequest,
@@ -809,6 +848,12 @@ pub struct DirectBrowserAdmin {
 }
 
 impl DirectBrowserAdmin {
+    /// Discovers the transparent lane endpoints and opens a desktop controller session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if native admin discovery fails, the endpoint response is malformed
+    /// or incomplete, or the authenticated desktop session cannot be opened.
     pub fn connect(
         admin_socket: impl Into<String>,
         route_id: [u8; 16],

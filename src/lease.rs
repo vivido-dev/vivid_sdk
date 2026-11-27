@@ -43,6 +43,12 @@ pub(crate) struct TrackReadyValues {
 }
 
 impl Session {
+    /// Creates a child context with bounded authority and lifetime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid definition, a failed control request, or a reply with
+    /// inconsistent identity, operation classes, lifetime or revision.
     pub fn create_context(
         &mut self,
         definition: &ContextDefinition,
@@ -89,6 +95,12 @@ impl Session {
         }
     }
 
+    /// Issues a session lease under the requested parent context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the definition is invalid, the presenter refuses creation, the
+    /// control request fails, or the returned grant is inconsistent with the requested lease.
     pub fn create_session_lease(
         &mut self,
         definition: &SessionLeaseDefinition,
@@ -156,6 +168,11 @@ impl Session {
     ///
     /// Security §8: cleanup is synchronous, so once this returns the child session, its objects,
     /// and its reserved capacity are gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the control exchange fails or the presenter does not acknowledge
+    /// revocation of this lease.
     pub fn revoke_session_lease(
         &self,
         context_id: u64,
@@ -184,6 +201,11 @@ impl Session {
     /// Observations are non-actionable: they may be coalesced latest-wins and dropped under
     /// bounded writer pressure, and `OBSERVATION_GAP` names what was lost so current truth is
     /// recovered by query rather than assumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the control request fails, the presenter rejects the mask, or the
+    /// reply is not the expected acknowledgement.
     pub fn set_observation(&self, mask: u64) -> io::Result<()> {
         let reply = self.request(
             messages::SET_OBSERVATION,
@@ -204,6 +226,11 @@ impl Session {
     /// After an authenticated resume a producer compares these revisions against what it retained
     /// rather than replaying requests. This returns the unparsed initial page;
     /// [`Self::query_session_page`] validates pages and accepts continuation cursors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the control request fails or the presenter returns an invalid
+    /// session status envelope. Offline validation returns an empty map.
     pub fn query_session(&self) -> io::Result<PayloadMap> {
         let reply = self.request(
             messages::QUERY_SESSION,

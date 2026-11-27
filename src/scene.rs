@@ -27,6 +27,12 @@ pub struct SceneCommit {
 }
 
 impl Session {
+    /// Creates a scene node in a single committed transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid node or precondition, an unsuccessful transaction
+    /// exchange, or an invalid presentation reply.
     pub fn create_node(
         &mut self,
         node: &SceneNode,
@@ -47,6 +53,11 @@ impl Session {
     /// The node keeps its identity and its surface reference; only geometry, fit, ordering,
     /// visibility, opacity, and clip change. Track replacement uses [`Session::activate_tracks`],
     /// never a scene transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid node or revision precondition, presenter rejection, or
+    /// failure to send the update and validate its commit.
     pub fn update_node(
         &mut self,
         node: &SceneNode,
@@ -65,6 +76,11 @@ impl Session {
     /// Remove one node from the scene inside its own transaction.
     ///
     /// Deleting a node does not destroy the surface it referenced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either identity is zero, the presenter refuses the deletion, or
+    /// the transaction or its acknowledgement fails.
     pub fn delete_node(
         &mut self,
         context_id: u64,
@@ -187,6 +203,13 @@ impl Session {
         )
     }
 
+    /// Activates the requested slot bindings on this surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty list, duplicate or unknown slots, invalid milestones, or
+    /// a track whose owner, slot or channel generation does not match the surface binding. A
+    /// failed control exchange or invalid activation reply also returns an error.
     pub fn activate_tracks(
         &mut self,
         surface: &Surface,
@@ -307,6 +330,12 @@ impl Session {
         clippy::too_many_arguments,
         reason = "public signature; grouping the geometry into a type would break callers"
     )]
+    /// Places a surface at the given terminal coordinates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for nonpositive extents, an unknown text layer, or any node
+    /// validation or transaction failure reported by [`Self::create_node`].
     pub fn place_terminal_surface(
         &mut self,
         surface: &Surface,
@@ -343,6 +372,12 @@ impl Session {
         self.create_node(&node, &RequestMetadata::default())
     }
 
+    /// Encodes the authenticated terminal anchor marker for this session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a zero context or anchor ID, or if the encoded marker exceeds its
+    /// size limit.
     pub fn anchor_marker(&self, context_id: u64, anchor_id: u64) -> io::Result<String> {
         anchor::encode_marker(
             &self.anchor_key,
@@ -353,6 +388,12 @@ impl Session {
         .map_err(io::Error::from)
     }
 
+    /// Encodes the authenticated anchor marker for ConPTY transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either identity is zero or marker encoding exceeds the protocol
+    /// length bound.
     pub fn conpty_anchor_marker(&self, context_id: u64, anchor_id: u64) -> io::Result<String> {
         anchor::encode_conpty_marker(
             &self.anchor_key,
@@ -363,6 +404,12 @@ impl Session {
         .map_err(io::Error::from)
     }
 
+    /// Asks the presenter for the current status of a terminal anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for zero IDs, a failed control exchange, or a status reply with
+    /// inconsistent identity or unknown lifecycle.
     pub fn query_anchor(&self, context_id: u64, anchor_id: u64) -> io::Result<AnchorStatus> {
         if context_id == 0 || anchor_id == 0 {
             return Err(invalid_input("anchor identity must be nonzero"));
@@ -412,6 +459,11 @@ impl Session {
         })
     }
 
+    /// Writes and flushes the authenticated marker to the supplied terminal output.
+    ///
+    /// # Errors
+    ///
+    /// Returns marker encoding errors and any error from writing or flushing the output.
     pub fn emit_anchor<W: io::Write>(
         &self,
         output: &mut W,
@@ -465,6 +517,11 @@ pub struct TerminalPlacement {
 
 impl TerminalPlacement {
     /// Fit `source_width` by `source_height` into the grid, reserving the last row for status.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for empty source or cell geometry, a grid too small to reserve the
+    /// status row, or an unrepresentable placement.
     pub fn calculate(
         display: TerminalDisplay,
         source_width: u32,
@@ -474,6 +531,11 @@ impl TerminalPlacement {
     }
 
     /// Fit into the whole grid with no status row reserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for empty source, grid or cell geometry, or an unrepresentable
+    /// placement.
     pub fn calculate_full(
         display: TerminalDisplay,
         source_width: u32,

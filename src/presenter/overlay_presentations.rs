@@ -353,6 +353,11 @@ impl OverlayPresentationAttempt {
     /// Returns `WouldBlock` for temporary receipt or byte pressure; retry this same
     /// attempt after downstream progress. Returns `BrokenPipe` after route or
     /// presenter retirement. This method performs no waiting or transport I/O.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internally validated source loses its window identity or the presenter
+    /// forwards a frame without reserving receipt credit while holding its state lock.
     pub fn capture(&self) -> io::Result<OverlayPresentationCapture> {
         let (Some(shared), Some(alive)) = (self.state.upgrade(), self.alive.upgrade()) else {
             return Err(io::ErrorKind::BrokenPipe.into());

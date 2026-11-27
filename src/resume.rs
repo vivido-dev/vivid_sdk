@@ -127,6 +127,11 @@ impl Session {
     ///
     /// Callers should retain this value before releasing the old session object. It implements
     /// neither `Debug` nor `Display`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this session has no lease identity or retained resume key, or a
+    /// fresh attempt ID cannot be generated.
     pub fn resume_authentication(&self) -> io::Result<ProducerAuthentication> {
         let (context_id, lease_id) = self.lease_identity.ok_or_else(|| {
             io::Error::new(
@@ -151,6 +156,11 @@ impl Session {
     }
 
     /// Validate and apply one terminal `TARGET_CHANGED` payload to the cached target snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid target fields, a backward generation, or reuse of a
+    /// generation for anything except its matching final settle.
     pub fn apply_target_changed(&mut self, payload: &PayloadMap) -> io::Result<TargetGeneration> {
         // The descriptor's extent depends on the negotiated target profile; the generation and
         // reason always sit immediately above it at keys 9 and 10.
@@ -194,6 +204,11 @@ impl Session {
     }
 
     /// Re-associate a retained surface handle after authenticated session resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if status cannot be reconciled, the surface is a tombstone, another
+    /// handle occupies its identity, or its ID exhausts the allocator.
     pub fn adopt_surface(&mut self, surface: &Surface) -> io::Result<SurfaceStatus> {
         let status = self.query_surface(surface)?;
         if status.lifecycle == 3 {
@@ -217,6 +232,12 @@ impl Session {
     }
 
     /// Re-associate a retained immutable track handle after its surface has been adopted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the owning surface is absent, status reconciliation fails, the
+    /// track is lost or destroyed, a different handle occupies its identity, or the allocator
+    /// is exhausted.
     pub fn adopt_track(&mut self, track: &Track) -> io::Result<TrackStatus> {
         let configuration = track.configuration()?;
         if !self

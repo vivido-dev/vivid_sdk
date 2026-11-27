@@ -142,6 +142,11 @@ impl Track {
             .map_or(ChannelGeneration::ZERO, |state| state.channel_generation)
     }
 
+    /// Returns a copy of the effective track configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the track state lock is poisoned.
     pub fn configuration(&self) -> io::Result<TrackConfiguration> {
         Ok(TrackConfiguration::clone(&*self.shared_configuration()?))
     }
@@ -151,14 +156,29 @@ impl Track {
         Ok(Arc::clone(&lock(&self.inner, "track")?.configuration))
     }
 
+    /// Returns the resource claims granted for this track.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the track state lock is poisoned.
     pub fn effective_claims(&self) -> io::Result<PayloadMap> {
         Ok(lock(&self.inner, "track")?.effective_claims.clone())
     }
 
+    /// Returns the granted channel-open deadline in microseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the track state lock is poisoned.
     pub fn channel_open_deadline_us(&self) -> io::Result<u64> {
         Ok(lock(&self.inner, "track")?.open_deadline_us)
     }
 
+    /// Reports whether the presenter requires a separate channel connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the track state lock is poisoned.
     pub fn connection_required(&self) -> io::Result<bool> {
         Ok(lock(&self.inner, "track")?.connection_required)
     }
@@ -168,6 +188,10 @@ impl Track {
     /// Zero means this track accepts no delta frames, either because it is not a raster track or
     /// because the presenter granted less than the requested configuration. A producer plans its
     /// delta operations against this value, not against the limit it asked for.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the track state lock is poisoned.
     pub fn delta_operation_limit(&self) -> io::Result<u32> {
         Ok(lock(&self.inner, "track")?.delta_operation_limit)
     }
@@ -306,6 +330,13 @@ impl Session {
         Ok(())
     }
 
+    /// Asks whether the presenter can host the proposed configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid configuration, an uplink without the audio-input profile,
+    /// a control failure, or a malformed support reply. A valid negative reply sets
+    /// `supported` to false.
     pub fn probe_track(&mut self, configuration: &TrackConfiguration) -> io::Result<TrackSupport> {
         configuration.validate(true)?;
         self.require_audio_input_profile(configuration)?;
@@ -337,6 +368,13 @@ impl Session {
         }
     }
 
+    /// Creates a track on a surface owned by this session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid configuration, a missing surface, an occupied identity,
+    /// or requirements outside the negotiated profiles or limits. Presenter refusal, invalid
+    /// grants and control I/O failures are also returned.
     pub fn create_track(
         &mut self,
         configuration: TrackConfiguration,
@@ -546,6 +584,12 @@ impl Session {
         }))
     }
 
+    /// Refreshes this track's status and reconciles its channel generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if track state is inaccessible, the query fails, or the reply
+    /// contains invalid status or identifies a different track.
     pub fn query_track(&self, track: &Track) -> io::Result<TrackStatus> {
         let snapshot = lock(&track.inner, "track")?.clone();
         let reply = self.request(
@@ -599,6 +643,13 @@ impl Session {
         Ok(status)
     }
 
+    /// Waits for the specified condition on the current track generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a retired track, an invalid condition value, or a timeout outside
+    /// 1–30,000,000 microseconds. A failed wait, stale generation, or mismatched condition
+    /// also returns an error.
     pub fn wait_track(
         &self,
         track: &Track,
@@ -709,6 +760,12 @@ impl Session {
         Ok(())
     }
 
+    /// Starts timed playback after the requested minimum buffer fills.
+    ///
+    /// # Errors
+    ///
+    /// Returns the timing, negotiation, track-state and control errors described by
+    /// [`Self::play_with`].
     pub fn play(
         &mut self,
         track: &Track,
@@ -728,6 +785,12 @@ impl Session {
         )
     }
 
+    /// Starts the track with an explicit timing and synchronization policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a retired or non-timed track, invalid timing options or an
+    /// unnegotiated start policy. Also returns control errors, including presenter refusal.
     pub fn play_with(&mut self, track: &Track, options: PlayOptions) -> io::Result<()> {
         if !self.supports(TIMED_MEDIA) {
             return Err(io::Error::new(
@@ -761,10 +824,22 @@ impl Session {
         )
     }
 
+    /// Requests a pause on this track.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the track is retired or its state cannot be read, or if the
+    /// presenter refuses or fails to acknowledge the pause.
     pub fn pause(&mut self, track: &Track) -> io::Result<()> {
         self.track_control(messages::PAUSE, track, vec![])
     }
 
+    /// Sets the gain on a live audio track.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a retired or non-audio track, a missing audio-gain profile, or a
+    /// failed control request.
     pub fn set_audio_gain(&mut self, track: &Track, gain: AudioGain) -> io::Result<()> {
         if !self.supports(AUDIO_GAIN) {
             return Err(io::Error::new(
@@ -784,6 +859,12 @@ impl Session {
         )
     }
 
+    /// Flushes the track and establishes the minimum epoch for recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the epoch does not advance, the track is retired, local state
+    /// cannot be accessed, or the presenter fails to acknowledge the flush.
     pub fn flush(&mut self, track: &Track, new_epoch: u32) -> io::Result<()> {
         let snapshot = lock(&track.inner, "track")?.clone();
         let media_sequence = snapshot.media_sequence.clone();

@@ -108,6 +108,12 @@ impl InputBindingGuard {
             _ => None,
         }
     }
+    /// Builds an input binding under the guard's default context.
+    ///
+    /// # Errors
+    ///
+    /// Returns the identity, class, watchdog, readiness and epoch errors of
+    /// [`Self::enable_for_context`].
     pub fn enable(
         &mut self,
         surface_id: u64,
@@ -126,6 +132,13 @@ impl InputBindingGuard {
         )
     }
 
+    /// Builds an input binding after checking the current desktop preconditions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid identity, classes, watchdog or reason, or if the surface,
+    /// generation, video milestone or interactive lane is not ready. The input epoch must
+    /// also have room to advance.
     pub fn enable_for_context(
         &mut self,
         context_id: u64,
@@ -186,6 +199,11 @@ impl InputBindingGuard {
             requested_watchdog_us: watchdog_us,
         })
     }
+    /// Disarms the guard and creates the binding request for the next epoch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if every input epoch has been used.
     pub fn disable(&mut self, reason: u64) -> InputBinding {
         let epoch = self.advance_epoch();
         self.release();
@@ -204,6 +222,12 @@ impl InputBindingGuard {
             requested_watchdog_us: 0,
         }
     }
+    /// Applies the presenter's binding decision to the current request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a mismatched epoch or identity, unknown state, authority on an
+    /// inactive binding, or an effective grant outside the requested bounds.
     pub fn handle_bound(&mut self, status: &InputBindingStatus) -> io::Result<()> {
         if status.producer_epoch != self.epoch {
             return Err(err("INPUT_BOUND returned a different epoch"));
@@ -286,6 +310,12 @@ impl InputBindingGuard {
         self.watchdog_deadline = deadline;
         Ok(())
     }
+    /// Updates the local watchdog after a timely grant renewal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the grant tuple, sequence or watchdog differs from the expected
+    /// renewal, the grant expired, or the new deadline overflows.
     pub fn handle_renewal(
         &mut self,
         renewal: &InputLeaseRenewal,
@@ -321,6 +351,11 @@ impl InputBindingGuard {
         self.watchdog_deadline = Some(deadline);
         Ok(())
     }
+    /// Revokes the active grant named by the termination event.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no grant is active or the event names a different grant.
     pub fn handle_revocation(&mut self, termination: &InputGrantTermination) -> io::Result<()> {
         let Some(active) = self.current_tag() else {
             return Err(err("revocation has no active grant"));
@@ -363,6 +398,15 @@ impl InputQueue {
             inner: BoundedQueue::new((events_per_sec.clamp(1, 4096)) as usize),
         }
     }
+    /// Queues an input event without waiting for capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns the supplied event when the queue refuses it because it is full or closed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the event queue mutex is poisoned.
     pub fn push(&self, event: InputEvent) -> Result<(), InputEvent> {
         self.inner.push_nonblocking(event)
     }
@@ -370,6 +414,15 @@ impl InputQueue {
         clippy::result_unit_err,
         reason = "public signature; `Err(())` only means closed and drained"
     )]
+    /// Waits for the next queued input event.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the queue is closed and exhausted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the event queue mutex is poisoned.
     pub fn pop(&self) -> Result<InputEvent, ()> {
         self.inner.pop()
     }

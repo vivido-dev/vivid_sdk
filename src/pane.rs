@@ -97,11 +97,20 @@ impl PaneSession {
         }
     }
     /// Connect using the standard Vivid discovery and authentication environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if discovery, authentication or negotiation fails, including when the
+    /// session lacks terminal-surface support.
     pub fn from_env() -> io::Result<Self> {
         Self::from_session(Session::connect(ProducerConfig::default())?)
     }
 
     /// Wrap an existing producer session, including an offline session used by tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session did not negotiate the terminal-surface profile.
     pub fn from_session(session: Session) -> io::Result<Self> {
         if !session.supports(TERMINAL_SURFACE) {
             return Err(input_error(
@@ -116,11 +125,22 @@ impl PaneSession {
     }
 
     /// Present a complete PNG or JPEG with default placement.
+    ///
+    /// # Errors
+    ///
+    /// Returns the image validation, placement, negotiation and presentation errors of
+    /// [`Self::show_encoded_image_with_options`].
     pub fn show_encoded_image(&mut self, encoded: &[u8]) -> io::Result<()> {
         self.show_encoded_image_with_options(encoded, &PaneImageOptions::default())
     }
 
     /// Present a complete PNG or JPEG with explicit descriptor and placement options.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported or malformed image headers, invalid dimensions or
+    /// placement, excessive resource claims, or failure to create, send or activate the
+    /// presentation.
     pub fn show_encoded_image_with_options(
         &mut self,
         encoded: &[u8],
@@ -159,11 +179,22 @@ impl PaneSession {
     }
 
     /// Present one complete, tightly packed sRGB RGBA8 frame with default placement.
+    ///
+    /// # Errors
+    ///
+    /// Returns the geometry, buffer length, resource and presentation errors of
+    /// [`Self::show_rgba_with_options`].
     pub fn show_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) -> io::Result<()> {
         self.show_rgba_with_options(width, height, rgba, &PaneImageOptions::default())
     }
 
     /// Present one complete, tightly packed sRGB RGBA8 frame with explicit options.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid dimensions or placement, a buffer with the wrong RGBA
+    /// length, insufficient resource limits, or a failed channel, scene or activation
+    /// request.
     pub fn show_rgba_with_options(
         &mut self,
         width: u32,
@@ -225,6 +256,11 @@ impl PaneSession {
     }
 
     /// Remove the current scene node and destroy its complete owner-scoped surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure encountered while closing the channel, deleting the node or
+    /// destroying the surface. An empty pane succeeds.
     pub fn clear(&mut self) -> io::Result<()> {
         let Some(presentation) = self.current.take() else {
             return Ok(());
@@ -252,6 +288,11 @@ impl PaneSession {
     }
 
     /// Clear the presentation and close the underlying producer session.
+    ///
+    /// # Errors
+    ///
+    /// Returns a presentation cleanup or session shutdown error. If the connection has
+    /// already ended, session closure supplies the result.
     pub fn close(mut self) -> io::Result<()> {
         // Nothing to clear over a connection that has ended: the presenter released this pane's
         // surface when the session did. Attempting it anyway would answer with whichever teardown

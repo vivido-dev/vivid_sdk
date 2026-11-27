@@ -346,6 +346,12 @@ impl TrackSender {
         }
         events
     }
+    /// Sends an encoded packet on the current track channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BrokenPipe` when detached. Packet validation, flow-control and transport
+    /// failures from the track channel are also returned.
     pub fn send(&self, packet: &EncodedPacket) -> io::Result<u64> {
         if self.detached.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -375,6 +381,16 @@ impl TrackSender {
             }),
         }
     }
+    /// Sends at most one queued packet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dequeued packet cannot be sent. A closed and drained queue
+    /// returns `Ok(None)`. An empty open queue waits for the next packet.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the queue mutex is poisoned.
     pub fn flush_one(&self, queue: &BoundedQueue<EncodedPacket>) -> io::Result<Option<u64>> {
         match queue.pop() {
             Ok(packet) => self.send(&packet).map(Some),
@@ -391,6 +407,11 @@ impl TrackSender {
 /// The returned sender continues the track's media sequence: packet IDs stay strictly increasing
 /// and the epoch never moves backward across the recovered generation, so subsequent sends through
 /// the sender pass the track sequence checks.
+///
+/// # Errors
+///
+/// Returns an error for unsupported track kinds, exhausted media identity, or failure to
+/// advance, reopen or prime the replacement channel.
 pub fn recover_channel(
     session: &mut Session,
     track: &Track,

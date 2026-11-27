@@ -33,9 +33,20 @@ impl DesktopSurface {
     pub fn generation(&self) -> SurfaceGeneration {
         self.raw.generation()
     }
+    /// Copies the current desktop surface definition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the surface state lock is poisoned.
     pub fn snapshot(&self) -> io::Result<SurfaceDefinition> {
         self.raw.definition()
     }
+    /// Decodes the current desktop surface parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the surface state cannot be read or its profile parameters do not
+    /// encode a valid desktop surface.
     pub fn desktop_params(&self) -> io::Result<DesktopSurfaceParameters> {
         let def = self.raw.definition()?;
         DesktopSurfaceParameters::decode(&def.profile_parameters).map_err(|e| {
@@ -45,16 +56,37 @@ impl DesktopSurface {
             )
         })
     }
+    /// Returns the current desktop output descriptors.
+    ///
+    /// # Errors
+    ///
+    /// Returns the state and decoding errors of [`Self::desktop_params`].
     pub fn topology(&self) -> io::Result<Vec<crate::OutputDescriptor>> {
         Ok(self.desktop_params()?.topology)
     }
+    /// Reads the current desktop semantic generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the state and decoding errors of [`Self::desktop_params`].
     pub fn semantic_generation(&self) -> io::Result<u64> {
         Ok(self.desktop_params()?.semantic_generation)
     }
+    /// Returns the currently advertised desktop input capabilities.
+    ///
+    /// # Errors
+    ///
+    /// Returns the state and decoding errors of [`Self::desktop_params`].
     pub fn input_capabilities(&self) -> io::Result<u64> {
         Ok(self.desktop_params()?.input_capabilities)
     }
 
+    /// Applies a replacement desktop definition and reports whether its mapping changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the current state cannot be read or [`Session::update_surface`]
+    /// rejects the replacement or fails to complete.
     pub fn update(
         &self,
         session: &mut Session,
@@ -100,6 +132,10 @@ impl SurfaceBuilder {
     ///
     /// The surface is a generic-content surface in desktop logical pixels until told otherwise,
     /// which is what a producer showing an image or a figure wants.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session cannot allocate another object ID.
     pub fn new(session: &Session, logical_width: u64, logical_height: u64) -> io::Result<Self> {
         Ok(Self {
             definition: SurfaceDefinition {
@@ -192,6 +228,11 @@ impl SurfaceBuilder {
     }
 
     /// The definition, validated against the protocol before it reaches the wire.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configured identity, geometry, scale, descriptor or profile
+    /// parameters violate the surface contract.
     pub fn build(self) -> io::Result<SurfaceDefinition> {
         self.definition
             .validate()
@@ -319,6 +360,10 @@ impl TrackBuilder {
     /// the packet header and `width * height * 4` bytes of pixels, and the surface retains one
     /// frame's worth of pixels. Both are computed with checked arithmetic — a geometry that
     /// overflows a claim is rejected here rather than silently wrapping into a small one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the geometry or encoded record size cannot be represented.
     pub fn raster(mut self, width: u32, height: u32) -> io::Result<Self> {
         /// Raster packet header, ahead of the pixels.
         const RASTER_PACKET_OVERHEAD: u64 = 72;
@@ -389,6 +434,10 @@ impl TrackBuilder {
     ///
     /// The configuration comes from [`probe_encoded_image`](crate::probe_encoded_image), so the
     /// declared length is the container's real length and the image is sent once, whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the decoded pixel claim cannot be represented.
     pub fn image(mut self, image: ImageConfiguration) -> io::Result<Self> {
         let pixels = u64::from(image.width)
             .checked_mul(u64::from(image.height))
@@ -432,6 +481,12 @@ impl TrackBuilder {
         self
     }
 
+    /// Validates the track configuration against the supplied resource contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an absent media kind, invalid configuration, claims above the
+    /// contract, or a record ceiling too small for the configured media.
     pub fn build(
         mut self,
         contract: &ResourceContract,
@@ -551,6 +606,12 @@ impl SurfaceSlots {
             bindings: vec![],
         }
     }
+    /// Adds a slot binding for the supplied track generation and milestone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the generation differs from the track's current generation or the
+    /// milestone contains unassigned bits.
     pub fn require(
         &mut self,
         slot: u64,
@@ -577,6 +638,12 @@ impl SurfaceSlots {
         });
         Ok(self)
     }
+    /// Requests activation of the collected slot bindings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no slots were requested or if [`Session::activate_tracks`] rejects
+    /// or fails to acknowledge the bindings.
     pub fn activate(&self, session: &mut Session) -> io::Result<()> {
         if self.bindings.is_empty() {
             return Err(err("at least one slot binding required"));

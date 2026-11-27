@@ -43,8 +43,26 @@ pub trait PresentationTarget: fmt::Debug + Send + Sync + 'static {
     fn initial_descriptor(&self) -> Option<PayloadMap>;
     fn accepts_anchors(&self) -> bool;
     fn extent(&self) -> Option<TargetExtent>;
+    /// Checks the target's own presentation policy and initial geometry.
+    ///
+    /// # Errors
+    ///
+    /// Returns a reason if the configured target cannot present its advertised profile or
+    /// geometry.
     fn validate_configuration(&self) -> Result<(), &'static str>;
+    /// Checks whether this target can host the supplied surface definition.
+    ///
+    /// # Errors
+    ///
+    /// Returns a reason if the semantic profile or its surface parameters are incompatible
+    /// with this target.
     fn validate_surface(&self, definition: &SurfaceDefinition) -> Result<(), &'static str>;
+    /// Checks the node geometry and clipping for this target.
+    ///
+    /// # Errors
+    ///
+    /// Returns a reason if the requested placement or clip cannot be represented in the
+    /// target's coordinate system.
     fn validate_node(&self, node: &SceneNode) -> Result<(), &'static str>;
 }
 

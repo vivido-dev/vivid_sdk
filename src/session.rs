@@ -53,6 +53,10 @@ impl SessionInfo {
     }
 
     /// Whether the target is settled: geometry has stopped moving for this generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the negotiated target descriptor has an invalid settled field.
     pub fn target_settled(&self) -> io::Result<bool> {
         descriptor_settled(&self.target_profile, &self.target_descriptor)
     }
@@ -525,6 +529,12 @@ impl std::fmt::Debug for EstablishmentAttempt {
 }
 
 impl EstablishmentAttempt {
+    /// Prepares one authenticated establishment attempt with a bounded retry window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for offline or invalid configuration, a zero timeout or one exceeding
+    /// 300 seconds, or failure to prepare the authenticated hello.
     pub fn new(mut config: ProducerConfig, retry_timeout: std::time::Duration) -> io::Result<Self> {
         Self::prepare(&mut config, retry_timeout)
     }
@@ -566,10 +576,22 @@ impl EstablishmentAttempt {
         })
     }
 
+    /// Connects or retries using this attempt's original hello.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for expiration, an already completed attempt, a retry of root
+    /// authentication, or a failed transport, authentication or negotiation.
     pub fn connect(&mut self) -> io::Result<Session> {
         self.connect_using(None)
     }
 
+    /// Connects this establishment attempt on a caller-supplied carrier.
+    ///
+    /// # Errors
+    ///
+    /// Returns the establishment and handshake errors of [`Self::connect`]. A retry must use
+    /// the same carrier binding.
     pub fn connect_with_factory(
         &mut self,
         factory: Arc<dyn ConnectionFactory>,
@@ -646,6 +668,12 @@ impl Session {
         })
     }
 
+    /// Opens a producer session from the supplied configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid configuration, failed endpoint discovery, authentication,
+    /// negotiation or transport setup, or failure to initialize the selected offline mode.
     pub fn connect(config: ProducerConfig) -> io::Result<Self> {
         config.validate()?;
         if config.is_offline() {
@@ -658,6 +686,11 @@ impl Session {
     ///
     /// This supports authenticated carriers such as a WebSocket route without weakening or
     /// duplicating the Vivid 1.5 protocol handshake.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for dry-run or trace mode, invalid configuration, carrier failure, or
+    /// a failed authenticated handshake.
     pub fn connect_with_factory(
         config: ProducerConfig,
         connection_factory: Arc<dyn ConnectionFactory>,
@@ -1009,6 +1042,11 @@ impl Session {
             .is_ok()
     }
 
+    /// Allocates the next object ID for this session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session's object ID space is exhausted.
     pub fn allocate_id(&self) -> io::Result<u64> {
         self.next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -1017,6 +1055,12 @@ impl Session {
             .map_err(|_| invalid_data("SDK object ID space exhausted"))
     }
 
+    /// Takes the next queued control event without waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the control event queue lock is poisoned. An empty queue returns
+    /// `Ok(None)`.
     pub fn take_event(&self) -> io::Result<Option<SessionEvent>> {
         self.control.take_event()
     }
@@ -1035,6 +1079,11 @@ impl Session {
     ///
     /// The wait is bounded by `timeout` even when the session is closing, so a caller holding a
     /// cancellation flag always regains control.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the timeout cannot be represented or the control event queue lock
+    /// is poisoned.
     pub fn wait_event(&self, timeout: Duration) -> io::Result<Option<SessionEvent>> {
         self.event_reader().wait_event(timeout)
     }
@@ -1045,12 +1094,22 @@ impl Session {
     /// a stalled presenter can exit; the quit path calls this before joining
     /// media worker threads. The session may still be closed normally
     /// afterwards, which sends the `GOODBYE` over the live control connection.
+    ///
+    /// # Errors
+    ///
+    /// Local abort is infallible and returns immediately after closing the lifecycle.
     pub fn abort(&mut self) -> io::Result<()> {
         self.lifecycle
             .close(CloseCause::Local, "Vivid session aborted");
         Ok(())
     }
 
+    /// Closes the producer session and releases local object state.
+    ///
+    /// # Errors
+    ///
+    /// Returns the recorded connection error if the peer has already disconnected. Otherwise
+    /// a failed goodbye request or an inaccessible track registry returns an error.
     pub fn close(mut self) -> io::Result<()> {
         self.close_inner()
     }

@@ -151,11 +151,22 @@ pub struct OverlayWindowStatus {
 }
 
 impl OverlaySession {
+    /// Opens an overlay session using standard producer discovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns the discovery, authentication, profile and input-lane errors of
+    /// [`Self::connect`].
     pub fn from_env() -> io::Result<Self> {
         Self::connect(ProducerConfig::default())
     }
 
     /// Require the complete overlay profile set, using the normal SDK authentication settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session cannot authenticate, a required overlay profile is
+    /// unavailable, or the interactive lane or renewal worker cannot start.
     pub fn connect(mut config: ProducerConfig) -> io::Result<Self> {
         config.target_profile = TERMINAL_SURFACE.into();
         for profile in [
@@ -202,6 +213,12 @@ impl OverlaySession {
         Self::from_session(Session::connect(config)?)
     }
 
+    /// Adds window and input services to an established producer session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session lacks a required profile or the overlay input lane or
+    /// its renewal worker cannot start.
     pub fn from_session(session: Session) -> io::Result<Self> {
         Self::from_session_generation(session, 1)
     }
@@ -246,11 +263,22 @@ impl OverlaySession {
         })
     }
 
+    /// Creates a top-level overlay window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid bounds or options, a closed session, or failure to
+    /// allocate the window's surface, vector track or channel.
     pub fn create_window(&self, options: OverlayWindowOptions) -> io::Result<OverlayWindow> {
         self.create(options, None)
     }
 
     /// Create a popup or modal child without exposing a wire identity or accepting a foreign owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the parent is foreign or dismissed, the nesting or geometry limits
+    /// are exceeded, or window setup fails.
     pub fn create_child(
         &self,
         parent: &OverlayWindow,
@@ -377,11 +405,21 @@ impl OverlaySession {
     }
 
     /// A bounded wait on the separately authenticated input transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the input lane fails, the timeout is unrepresentable, or the
+    /// received overlay event is malformed. A wait that expires normally returns `Ok(None)`.
     pub fn wait_event(&self, timeout: Duration) -> io::Result<Option<OverlayLaneEvent>> {
         self.input.wait_event(timeout)
     }
 
     /// Match a typed input event to a handle without exposing or narrowing its wire identity.
+    ///
+    /// # Errors
+    ///
+    /// This local identity check is infallible. Foreign windows and stale ordinary events
+    /// return `Ok(false)`.
     pub fn event_targets(
         &self,
         event: &vivid_protocol::overlay::wire::InputEvent,
@@ -402,6 +440,11 @@ impl OverlaySession {
     }
 
     /// Matches a document edit to this session's exact current window address.
+    ///
+    /// # Errors
+    ///
+    /// This local identity check is infallible. A foreign, mismatched or dismissed window
+    /// returns `Ok(false)`.
     pub fn editor_event_targets(
         &self,
         event: &vivid_protocol::overlay::wire::text::editor::Edit,
@@ -414,6 +457,12 @@ impl OverlaySession {
         )
     }
 
+    /// Acquires or releases pointer capture for a current window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a foreign or closed window, a failed status refresh, or a refused
+    /// or timed-out capture request on the input lane.
     pub fn capture_pointer(&self, window: &OverlayWindow, capture: bool) -> io::Result<()> {
         if !Weak::ptr_eq(&window.session, &Arc::downgrade(&self.session)) {
             return Err(invalid_input("overlay window belongs to another session"));
@@ -429,6 +478,11 @@ impl OverlaySession {
         self.input.capture(request, Duration::from_secs(1))
     }
 
+    /// Stops renewal and closes the overlay input lane and producer session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if local state is inaccessible or if lane or session shutdown fails.
     pub fn close(&self) -> io::Result<()> {
         let _ = self.renewal_stop.send(());
         let lane = self.input.close();
@@ -450,6 +504,11 @@ impl Drop for OverlaySession {
 
 impl OverlayWindow {
     /// Measure host-shaped text in logical pixels, independent of its drawing origin and color.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window or text service is unavailable, the request is invalid,
+    /// or the reply contains invalid measurements.
     pub fn measure_text(&self, text: &Text) -> io::Result<TextMeasurement> {
         self.with_state(|session, _| {
             if !session.supports(vivid_protocol::registry::OVERLAY_TEXT) {
@@ -488,6 +547,11 @@ impl OverlayWindow {
     /// refuses a tree whose revision is not the currently published scene, so assistive
     /// technology is never told about a control that is not on screen. Requires
     /// `overlay-a11y-v1`; actions arrive as `OverlayLaneEvent::Accessibility`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the semantics tree is invalid, the window or accessibility profile
+    /// is unavailable, or the host fails to acknowledge the update.
     pub fn set_semantics(&self, semantics: &Semantics) -> io::Result<()> {
         semantics.validate().map_err(io::Error::other)?;
         self.with_state(|session, _| {
@@ -523,6 +587,11 @@ impl OverlayWindow {
     /// it delivered there, because a clipboard is shared with every other application on the
     /// machine. There is no way to read a clipboard back; paste arrives as ordinary committed
     /// text. Requires `overlay-clipboard-v1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable window or clipboard service, invalid text, or a
+    /// failed clipboard request.
     pub fn set_clipboard(&self, text: &str) -> io::Result<()> {
         self.with_state(|session, _| {
             if !session.supports(vivid_protocol::registry::OVERLAY_CLIPBOARD) {
@@ -553,6 +622,11 @@ impl OverlayWindow {
     }
 
     /// Set a window-local logical IME exclusion/caret rectangle for the focused presented scene.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable window or text profile, invalid revision or caret
+    /// geometry, or failure to acknowledge the update.
     pub fn set_editor_geometry(&self, scene_revision: u64, caret: Option<Rect>) -> io::Result<()> {
         self.with_state(|session, _| {
             if !session.supports(vivid_protocol::registry::OVERLAY_TEXT) {
@@ -615,6 +689,12 @@ impl OverlayWindow {
             Ok(())
         })
     }
+    /// Uploads a retained RGBA image for this window and track generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid dimensions or byte length, a closed window, an asset too
+    /// large for the track, or failure to allocate and send the asset.
     pub fn upload_rgba(&self, width: u32, height: u32, rgba: &[u8]) -> io::Result<RetainedImage> {
         self.with_state(|session, state| {
             let bytes = u64::from(width)
@@ -661,6 +741,11 @@ impl OverlayWindow {
     }
 
     /// Add a retained image to this window's display list, rejecting handles from another window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window is closed, the image is released or from another window
+    /// or track generation, or the canvas rejects the command.
     pub fn draw_image(
         &self,
         canvas: &mut Canvas,
@@ -712,10 +797,21 @@ impl OverlayWindow {
 
     /// Submit a full replacement. Initial readiness is bounded to five seconds before activation.
     /// Success acknowledges sending and initial activation, not GPU presentation of later scenes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the submission errors of [`Self::submit`].
     pub fn present(&self, canvas: Canvas) -> io::Result<()> {
         self.submit(canvas).map(|_| ())
     }
 
+    /// Submits a new scene revision and returns its presentation receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window or lane is unavailable, canvas features or referenced
+    /// assets are invalid, the revision is exhausted, or receipt registration, scene
+    /// submission or initial activation fails.
     pub fn submit(&self, canvas: Canvas) -> io::Result<OverlaySubmission> {
         self.with_state(|session, state| {
             layout::validate_references(&canvas, &state.layouts)?;
@@ -767,6 +863,11 @@ impl OverlayWindow {
     }
 
     /// Query authoritative placement and active/presented state; recover the next scene revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window or authoritative status is unavailable, the status is
+    /// invalid, or the next scene revision cannot be represented.
     pub fn reconcile(&self) -> io::Result<OverlayWindowStatus> {
         self.with_state(|session, state| {
             let status = refresh(session, state)?;
@@ -791,6 +892,11 @@ impl OverlayWindow {
 
     /// Prime and activate a new immutable vector track, preserving this window's identity.
     /// Old-track images cannot be used in the replacement Canvas; upload new images afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a closed window or a canvas with unsupported references, or if
+    /// creation, submission, activation or cleanup of the replacement fails.
     pub fn replace_track(&self, canvas: Canvas) -> io::Result<OverlaySubmission> {
         canvas.validate().map_err(io::Error::other)?;
         let session = self.session.upgrade().ok_or_else(closed)?;
@@ -868,6 +974,12 @@ impl OverlayWindow {
         })
     }
 
+    /// Releases a retained image on its owning window and track.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window is closed, the image is foreign, stale or released, or
+    /// the channel cannot send its release.
     pub fn release_image(&self, image: &RetainedImage) -> io::Result<()> {
         self.with_state(|_, state| {
             if !Weak::ptr_eq(&self.session, &image.session)
@@ -886,6 +998,12 @@ impl OverlayWindow {
         })
     }
 
+    /// Updates the window bounds at its current revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a closed window, invalid bounds, or failure to refresh or update
+    /// the current revision.
     pub fn set_bounds(&self, bounds: Rect) -> io::Result<()> {
         self.with_state(|session, state| {
             let mut request = refresh(session, state)?.window;
@@ -895,6 +1013,12 @@ impl OverlayWindow {
         })
     }
 
+    /// Changes window visibility at its current revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window is closed or the host fails to return or update its
+    /// current revision.
     pub fn set_visible(&self, visible: bool) -> io::Result<()> {
         self.with_state(|session, state| {
             let mut request = refresh(session, state)?.window;
@@ -904,15 +1028,39 @@ impl OverlayWindow {
         })
     }
 
+    /// Asks the presenter to center this window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window is closed, its current status cannot be read, or the
+    /// presenter refuses or fails to complete the action.
     pub fn center(&self) -> io::Result<()> {
         self.action(WindowAction::Center)
     }
+    /// Requests focus for this window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window is closed, its current status cannot be read, or the
+    /// presenter refuses or fails to complete the focus request.
     pub fn request_focus(&self) -> io::Result<()> {
         self.action(WindowAction::Focus)
     }
+    /// Raises this window in the presenter's stacking order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window is closed, its current status cannot be read, or the
+    /// host refuses or fails to complete the stacking request.
     pub fn raise(&self) -> io::Result<()> {
         self.action(WindowAction::Raise)
     }
+    /// Lowers this window in the presenter's stacking order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window is closed, its current status cannot be read, or the
+    /// host refuses or fails to complete the stacking request.
     pub fn lower(&self) -> io::Result<()> {
         self.action(WindowAction::Lower)
     }
@@ -952,14 +1100,32 @@ impl OverlayWindow {
         })
     }
 
+    /// Reads the current window bounds from the presenter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window is closed or the presenter fails to return valid
+    /// current window status.
     pub fn bounds(&self) -> io::Result<Rect> {
         self.with_state(|session, state| Ok(refresh(session, state)?.window.options.bounds))
     }
+    /// Reads the window's current authoritative viewport.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window is closed or the presenter is offline or returns
+    /// invalid viewport status.
     pub fn viewport(&self) -> io::Result<Viewport> {
         self.with_state(|session, state| Ok(refresh(session, state)?.viewport))
     }
 
     /// Close this window and its child popups, then release its surface and retained resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window state is inaccessible, the active channel fails to end,
+    /// or surface destruction fails. Destruction is attempted even when ending the channel
+    /// fails.
     pub fn close(&self) -> io::Result<()> {
         self.with_state_checked(true, |session, state| {
             // Destroying the surface also closes a window already dismissed by the host.
@@ -1001,6 +1167,12 @@ impl Session {
     /// Refused before anything is sent unless this session negotiated `terminal-overlay-v1` and
     /// `vector-scene-v1`, matching the spec's requirement that a producer which did not negotiate
     /// the profile must not send this record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing overlay or vector profiles, an invalid request, a failed
+    /// control exchange, or a reply that changes the address or fails to advance the
+    /// revision.
     pub fn set_overlay_window(&self, request: &SetWindow) -> io::Result<SetWindow> {
         if !self.supports(vivid_protocol::registry::TERMINAL_OVERLAY)
             || !self.supports(vivid_protocol::registry::VECTOR_SCENE)

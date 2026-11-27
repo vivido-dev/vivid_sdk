@@ -63,20 +63,38 @@ frames also used one allocation and copy-only deltas used zero. Each zstd overwr
 needs its own compressed workspace. The benchmark counts Rust allocations and excludes
 allocations internal to the native zstd library.
 
+**Retained raster memory (M-MEM-REUSE).** The presenter reserves active canvas geometry
+across owners when a raster track is created. Capture and projection share immutable pixels.
+A full replacement or delta reuses exclusive storage, while readers holding an older generation
+keep that backing alive. Validation and retention decode each frame once. Across two concurrent
+1024×1024 tracks with reused local IDs, 24 variable-size zstd overwrites allocated 59,229,625
+Rust heap bytes cumulatively, down from 90,339,721. Active pixel storage stayed at 8 MiB.
+Keeping one prior generation per owner across an update added 8 MiB.
+[Native regression](../tests/retained_raster_memory.rs)
+
 **Remaining polling loop (M-THROUGHPUT).** `accept_loop` in `presenter/service.rs` sleeps 10 ms
 whenever `accept` returns `WouldBlock`. Custom nonblocking listeners without a shutdown hook use this fallback. The SDK and vvmux
 socket listeners park on native readiness and wake when their presenter shuts down.
 
 ## Documentation
 
-With `clippy::missing_errors_doc` and `clippy::missing_panics_doc` enabled, 188 public functions
-that return `Result` have no `# Errors` section, and one function that can panic lacks a `# Panics` section
-(M-CANONICAL-DOCS). To reproduce:
+The default native-media build with `presenter,testing` now passes both public API
+documentation lints. The starting audit reported 242 missing error sections and 44 missing
+panic sections. The documented contracts distinguish rejected requests, expired waits,
+backpressure and stale ownership from ordinary empty results. Check this feature set with:
 
 ```sh
-cargo clippy --features presenter,testing --lib -- -A clippy::all \
-  -W clippy::missing_errors_doc -W clippy::missing_panics_doc
+cargo clippy --features presenter,testing --lib -- -D warnings \
+  -D clippy::missing_errors_doc -D clippy::missing_panics_doc
 ```
+
+The September review counted 18 production `.unwrap()` or `.expect()` calls in
+`src/presenter/service.rs`. The integrated baseline at `106e8b3` contained 31.
+Lane authentication and establishment retry now retain the checked session borrow.
+Scene commit checks the next revision before mutating nodes. Its two-owner regression
+preserves the original node when the revision is exhausted and lets the peer delete its
+own same-ID node. The remaining lookups depend on owner validation under the presenter
+lock. Media admission repeats the check after a condition-variable wait may release that lock.
 
 ## Deliberate deviations
 

@@ -37,6 +37,12 @@ impl std::fmt::Debug for Reader {
 }
 
 impl Reader {
+    /// Accepts a transport preface and creates its ordered response writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a truncated, invalid or unsupported preface, a failed version
+    /// response, or failure to start the writer thread.
     pub fn new(mut stream: Transport) -> io::Result<(Self, Preface, [u8; PREFACE_SIZE])> {
         let cancel = stream.cancel();
         let mut bytes = [0_u8; PREFACE_SIZE];
@@ -86,6 +92,12 @@ impl Reader {
         ))
     }
 
+    /// Reads the next bounded record for this connection kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a reserved flag, excessive body length, an invalid first record,
+    /// an out-of-order sequence, or a transport read failure.
     pub fn read_record(&mut self, kind: ConnectionKind) -> io::Result<Record> {
         let mut body = Vec::new();
         let header = self.read_record_body_into(kind, &mut body)?;
@@ -141,6 +153,11 @@ impl Reader {
         self._cancel.clone()
     }
 
+    /// Sets the allowed incoming record body size.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a zero limit or a limit above the protocol's hard maximum.
     pub fn set_maximum(&mut self, maximum: u32) -> io::Result<()> {
         if maximum == 0 || maximum > HARD_MAX_RECORD_BODY {
             return Err(io::Error::new(
@@ -152,6 +169,11 @@ impl Reader {
         Ok(())
     }
 
+    /// Clears the deadline for subsequent transport reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport error if restoring an unbounded read fails.
     pub fn clear_read_deadline(&self) -> io::Result<()> {
         *self
             .deadline
@@ -256,6 +278,11 @@ impl Writer {
     }
 
     /// Wait for queued records outside any presenter state lock. Silent peers are bounded.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BrokenPipe` if the closed or saturated writer cannot accept a delivery
+    /// barrier, or `TimedOut` if the worker fails to acknowledge it within three seconds.
     pub fn flush(&self) -> io::Result<()> {
         let (send, receive) = mpsc::sync_channel(1);
         {
@@ -276,6 +303,11 @@ impl Writer {
         })
     }
 
+    /// Sets the maximum body size for subsequent queued records.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a zero limit or a limit above the protocol's hard maximum.
     pub fn set_maximum(&self, maximum: u32) -> io::Result<()> {
         if maximum == 0 || maximum > HARD_MAX_RECORD_BODY {
             return Err(invalid_input("invalid outgoing record limit"));
@@ -284,10 +316,22 @@ impl Writer {
         Ok(())
     }
 
+    /// Queues one record and returns its sequence number.
+    ///
+    /// # Errors
+    ///
+    /// Returns the size, sequence, and queue admission errors of
+    /// [`Self::write_record_parts`].
     pub fn write_record(&self, record_type: u16, object_id: u64, body: &[u8]) -> io::Result<u64> {
         self.write_record_parts(record_type, object_id, &[body])
     }
 
+    /// Queues one record assembled from the supplied body slices.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on length or sequence overflow, if the body exceeds the configured
+    /// limit, or if the bounded writer is closed or saturated.
     pub fn write_record_parts(
         &self,
         record_type: u16,

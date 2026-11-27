@@ -85,6 +85,11 @@ impl DesktopSession {
     /// bound track, which only exists after the presenter decodes the first media.
     /// The caller therefore streams media through the senders and then calls
     /// [`activate_slots`](Self::activate_slots).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if surface, node, track, channel, or optional input-lane setup fails
+    /// under the negotiated session contract.
     pub fn establish(
         mut session: Session,
         surface_def: SurfaceDefinition,
@@ -151,6 +156,11 @@ impl DesktopSession {
     /// `ACTIVATE_TRACK` (media §7); the caller primes media through the senders
     /// returned by [`establish`](Self::establish) and calls this once the first
     /// key unit and pre-roll are in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a failed readiness wait, stale generation, invalid binding, or
+    /// refused activation.
     pub fn activate_slots(&mut self) -> io::Result<()> {
         wait_output_ready(&mut self.session, &self.video_track)?;
         let mut slots = SurfaceSlots::new(self.surface.inner());
@@ -172,6 +182,12 @@ impl DesktopSession {
         slots.activate(&mut self.session)
     }
 
+    /// Activates a replacement video track and retires the previous track.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the replacement track or channel cannot be created, the slot
+    /// bindings cannot activate, or the old track cannot be destroyed.
     pub fn replace_video_track(
         &mut self,
         new_cfg: TrackConfiguration,
@@ -207,6 +223,10 @@ impl DesktopSession {
     }
 
     /// Remove the optional desktop audio track while leaving video and input live.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if video slot activation or removal of the old audio track fails.
     pub fn disable_audio_track(&mut self) -> io::Result<()> {
         let Some(audio_track) = self.audio_track.take() else {
             return Ok(());
@@ -228,6 +248,11 @@ impl DesktopSession {
     /// fresh connection authenticates with the prior generation's resume key, explicitly adopts
     /// the retained owner-qualified handles, advances only their detached channels, and reopens
     /// input without carrying an old binding across generations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing resume credentials, a failed authenticated reconnect, or
+    /// failure to reconcile the target, recover channels, reactivate slots or reopen input.
     pub fn resume(&mut self, endpoints: LaneEndpoints) -> io::Result<()> {
         self.guard.release();
         self.video_sender.detach();
@@ -291,6 +316,11 @@ impl DesktopSession {
         Ok(())
     }
 
+    /// Releases desktop input and closes the producer session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if lane or session shutdown fails.
     pub fn close(mut self) -> io::Result<()> {
         self.guard.release();
         if let Some(l) = self.lane.take() {

@@ -7,6 +7,12 @@ pub type OverlayHostHandle =
     Arc<dyn Fn(u16, u64, messages::PayloadMap) -> io::Result<messages::PayloadMap> + Send + Sync>;
 
 impl Session {
+    /// Reads the status of an overlay window from its presenter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid query, an offline host, a failed request, or a reply
+    /// that does not match the requested surface.
     pub fn query_overlay_window(&self, query: Query) -> io::Result<Status> {
         let reply = self
             .request(
@@ -97,6 +103,11 @@ impl Session {
         }))
     }
     /// Ask the host to shape text for an existing overlay surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the live text-layout service is unavailable, the batch is invalid,
+    /// or the host fails to return a valid measurement for this window.
     pub fn measure_overlay_text(&self, request: &MeasureBatch) -> io::Result<BatchMeasured> {
         if !self.supports(vivid_protocol::registry::OVERLAY_TEXT_LAYOUT) {
             return Err(invalid_input(
@@ -122,6 +133,12 @@ impl Session {
             .map_err(io::Error::other)
     }
 
+    /// Releases a batch of retained layout IDs on the addressed window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable host or text-layout profile, an invalid release
+    /// request, or a missing or incorrect acknowledgement.
     pub fn release_overlay_layouts(&self, request: &ReleaseLayouts) -> io::Result<()> {
         if !self.supports(vivid_protocol::registry::OVERLAY_TEXT_LAYOUT) {
             return Err(invalid_input(
@@ -203,6 +220,11 @@ pub(super) fn validate_references(canvas: &Canvas, layouts: &BTreeSet<u64>) -> i
 
 impl OverlayWindow {
     /// Shape a bounded batch in one host request without retaining host resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window or required text profiles are unavailable, the batch
+    /// exceeds protocol bounds, or the host returns inconsistent measurements.
     pub fn measure_text_batch(&self, texts: &[StyledText]) -> io::Result<Vec<TextMeasurement>> {
         Ok(self
             .text_batch(texts, false)?
@@ -211,6 +233,11 @@ impl OverlayWindow {
             .collect())
     }
     /// Shape and atomically retain a batch. Handles preserve the exact measured glyph scenes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if shaping or retention fails, the window or host is unavailable, or
+    /// the reply contains missing, duplicate or already-live layout IDs.
     pub fn layout_text_batch(&self, texts: &[StyledText]) -> io::Result<Vec<RetainedTextLayout>> {
         Ok(self
             .text_batch(texts, true)?
@@ -223,6 +250,12 @@ impl OverlayWindow {
             })
             .collect())
     }
+    /// Shapes and retains one styled text layout for this window.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shaping and retention errors of [`Self::layout_text_batch`], including a
+    /// missing result.
     pub fn layout_text(&self, text: &StyledText) -> io::Result<RetainedTextLayout> {
         self.layout_text_batch(std::slice::from_ref(text))?
             .pop()
@@ -289,6 +322,11 @@ impl OverlayWindow {
         })
     }
     /// Append the measured glyph scene at a window-local origin. Handles cannot cross windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window is closed, the layout belongs to another window or was
+    /// released, or the canvas rejects the drawing command.
     pub fn draw_text_layout(
         &self,
         canvas: &mut Canvas,
@@ -307,6 +345,11 @@ impl OverlayWindow {
         })
     }
     /// Remove this layout from future lookup. Already accepted scenes keep their references.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a closed window, foreign or released layout, or failed host
+    /// acknowledgement. The local handle remains registered until acknowledgement succeeds.
     pub fn release_text_layout(&self, layout: &RetainedTextLayout) -> io::Result<()> {
         self.with_state(|session, state| {
             self.check_text_layout(state, layout)?;

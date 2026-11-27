@@ -57,6 +57,7 @@ use pane_leases::LeaseKey;
 #[path = "session_status.rs"]
 mod session_status;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1156,6 +1157,12 @@ impl VirtualVivid {
             .get(&surface.producer)
             .map(|session| session.pane)
     }
+    /// Delivers decoded physical input to the named original overlay surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed control envelope or input payload, or if the context
+    /// does not match the named surface. An unroutable event returns `Ok(false)`.
     pub fn relay_overlay_input(&self, surface: BridgeSurfaceKey, body: &[u8]) -> io::Result<bool> {
         let envelope = messages::decode_control(body)?;
         let input = vivid_protocol::overlay::wire::InputEvent::decode(
@@ -1385,6 +1392,11 @@ impl VirtualVivid {
     }
 
     /// Enqueue without device I/O or waiting on the actor. Empty bytes revoke the current route.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if nonempty bytes do not decode as a microphone packet. A missing or
+    /// stale route, or failure to enqueue a packet, returns `Ok(false)`.
     pub fn queue_microphone(
         &self,
         source: SourceKey,
@@ -1432,10 +1444,22 @@ impl VirtualVivid {
         advance_projection(&mut state);
     }
 
+    /// Starts a terminal presenter with a pull queue for media events.
+    ///
+    /// # Errors
+    ///
+    /// Returns the configuration, capacity and worker startup errors of
+    /// [`Self::start_configured`].
     pub fn start<L: PresenterListener>(listener: L, config: MediaConfig) -> io::Result<Self> {
         Self::start_configured(listener, PresenterConfig::terminal(config), None)
     }
 
+    /// Starts a terminal presenter with the selected media-event delivery mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns the configuration, capacity and worker startup errors of
+    /// [`Self::start_configured`].
     pub fn start_with_events<L: PresenterListener>(
         listener: L,
         config: MediaConfig,
@@ -1449,6 +1473,11 @@ impl VirtualVivid {
     /// Accepted records never become bridge deliveries: successful validation is immediately
     /// reusable flow, no [`MediaEvent`] is queued, and no delivery needs retirement. Focused
     /// presenter and bridge tests use this to exercise media flow without hosting a consumer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid media capacity, unavailable randomness, or failure to
+    /// start a presenter worker.
     pub fn start_eventless<L: PresenterListener>(
         listener: L,
         config: MediaConfig,
@@ -1460,6 +1489,13 @@ impl VirtualVivid {
         )
     }
 
+    /// Starts a presenter with the supplied target policy and media-event destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid limits, incompatible negotiated profiles or target
+    /// configuration, unavailable randomness, or failure to start the listener or a
+    /// maintenance worker.
     pub fn start_configured<L: PresenterListener>(
         listener: L,
         config: PresenterConfig,
@@ -1473,6 +1509,11 @@ impl VirtualVivid {
     }
 
     /// Start a configured presenter whose consumer terminates accepted media locally.
+    ///
+    /// # Errors
+    ///
+    /// Returns the configuration and runtime startup errors described by
+    /// [`Self::start_configured`].
     pub fn start_configured_eventless<L: PresenterListener>(
         listener: L,
         config: PresenterConfig,
@@ -1729,6 +1770,11 @@ impl VirtualVivid {
     /// Returns `Ok(None)` once the runtime has been dropped and the queue is drained, which ends
     /// a caller's event loop. The wait is bounded regardless, so a worker holding a shutdown flag
     /// always regains control.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unsupported` when no pull queue was configured, or an error if its lock was
+    /// poisoned. A timeout or drained, disconnected queue returns `Ok(None)`.
     pub fn wait_media_event(&self, timeout: Duration) -> io::Result<Option<MediaEvent>> {
         let receiver = self
             .media_events
@@ -1747,6 +1793,11 @@ impl VirtualVivid {
         }
     }
 
+    /// Issues a fresh root capability for this pane.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operating system cannot generate a fresh secret.
     pub fn issue_pane_capability(&self, pane: PaneId) -> io::Result<String> {
         let mut bytes = [0_u8; 32];
         getrandom::fill(&mut bytes).map_err(io::Error::other)?;
@@ -1792,6 +1843,11 @@ impl VirtualVivid {
     ///
     /// The activation secret never crosses this API: the controller retains it and the presenter
     /// stores only the protocol verifier carried by `SessionLeaseDefinition`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid definition, incompatible permitted profiles, lease
+    /// capacity exhaustion, or reuse of an identity with different terms or a different pane.
     pub fn issue_lease(
         &self,
         pane: PaneId,
@@ -1854,6 +1910,10 @@ impl VirtualVivid {
     }
 
     /// Revokes one exact lease and removes only the session and objects owned by it.
+    ///
+    /// # Errors
+    ///
+    /// Local revocation is infallible. An absent lease is already revoked.
     pub fn revoke_lease(&self, context_id: u64, lease_id: u64) -> io::Result<()> {
         let mut state = lock(&self.state);
         let key = LeaseKey::host(context_id, lease_id);
@@ -1916,6 +1976,11 @@ impl VirtualVivid {
 
     /// Advances one desktop principal's target and announces the new descriptor to its live
     /// session. Generation one is installed when its root capability or lease is issued.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid target, a non-desktop presenter, an unknown pane, or a
+    /// target generation that cannot advance.
     pub fn update_desktop_target(
         &self,
         pane: PaneId,
@@ -1982,6 +2047,12 @@ fn announce_target_change(state: &mut State, pane: PaneId, target: &TargetState,
     }
 }
 impl VirtualVivid {
+    /// Sends a best-effort capabilities notification to live sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the notification cannot be encoded. Delivery to each session is
+    /// best effort.
     pub fn notify_capabilities_changed(&self, reason_mask: u64) -> io::Result<u64> {
         let state = lock(&self.state);
         let body = Envelope::new(
@@ -3343,6 +3414,11 @@ impl VirtualVivid {
     ///
     /// A pinned reference captures every revision, generation and epoch now, and will refuse to
     /// resolve once any of them moves. A live reference remembers only the surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResourceError::Unknown`](crate::presenter::ResourceError::Unknown) if the
+    /// source track or its owning surface is absent.
     pub fn announce_media_resource(
         &self,
         source: SourceKey,
@@ -3405,6 +3481,12 @@ impl VirtualVivid {
     /// be handed another with no way to tell.
     ///
     /// [`ResourceError::Stale`]: crate::presenter::ResourceError::Stale
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResourceError::Unknown`](crate::presenter::ResourceError::Unknown) for an
+    /// unknown ID. Returns [`ResourceError::Stale`] if the owner or surface has disappeared,
+    /// or if pinned track facts have changed.
     pub fn describe_media_resource(
         &self,
         id: &str,
@@ -3709,30 +3791,16 @@ fn handle_lane(reader: &mut Reader, shared: &Arc<Mutex<State>>) -> io::Result<()
             ));
         }
         desktop_input::revoke(&mut state, session_id, 6, true);
-        state
+        let session = state
             .sessions
             .get_mut(&session_id)
-            .expect("authenticated session")
-            .desktop_input
-            .lane_generation = open.lane_generation;
-        state
-            .sessions
-            .get_mut(&session_id)
-            .expect("authenticated session")
-            .desktop_input
-            .lane_nonce = Some(open.client_nonce);
+            .ok_or_else(|| invalid("input lane session retired"))?;
+        session.desktop_input.lane_generation = open.lane_generation;
+        session.desktop_input.lane_nonce = Some(open.client_nonce);
         writer.write_record(messages::LANE_ACCEPTED, 0, &accepted_body)?;
-        state
-            .sessions
-            .get_mut(&session_id)
-            .expect("checked above")
-            .overlay_lane = Some(writer.clone());
-        // The spec requires an initial viewport and environment snapshot right after lane
-        // authentication, not on the next unrelated change.
-        if state.sessions[&session_id]
-            .accepted_profiles
-            .contains(registry::OVERLAY_INPUT)
-        {
+        session.overlay_lane = Some(writer.clone());
+        // Deliver the initial viewport and environment as soon as the lane authenticates.
+        if session.accepted_profiles.contains(registry::OVERLAY_INPUT) {
             state.overlays.open_lane(session_id, open.lane_generation);
             advance_projection(&mut state);
             flush_overlay_lane(&mut state, session_id);
@@ -4104,7 +4172,7 @@ fn retry_establishment(
     let lease = state.leases.get_mut(&key)?;
     let retry = lease.retry.as_ref()?;
     let session_id = lease.active_session?;
-    let session = state.sessions.get(&session_id)?;
+    let session = state.sessions.get_mut(&session_id)?;
     if !session.closed
         || retry.deadline <= Instant::now()
         || !auth::verify_proof(&retry.transcript_hash, &establishment_hash(preface, body))
@@ -4162,10 +4230,6 @@ fn retry_establishment(
                 .map_err(|_| io::Error::other("retry commit failed"))?;
         }
         // The old control transport was cancelled before its session was marked closed.
-        let session = state
-            .sessions
-            .get_mut(&session_id)
-            .expect("retry session exists");
         session.writer = writer.clone();
         session.closed = false;
         if let Err(error) = writer.write_record(messages::WELCOME, 0, &welcome) {
@@ -4912,6 +4976,10 @@ impl VirtualVivid {
 
     /// Delivers a pointer event in viewport logical pixels to a pane's overlay windows. `button`
     /// is `(button, pressed)`. Returns whether any session's overlay consumed it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the coordinates cannot be represented as a protocol point.
     pub fn overlay_pointer(
         &self,
         pane: PaneId,
@@ -4932,6 +5000,11 @@ impl VirtualVivid {
     }
 
     /// Delivers a pressure sample, as a device that has one reports.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the coordinates or pressure cannot be represented by the
+    /// protocol's bounded numeric types.
     pub fn overlay_pressure(
         &self,
         pane: PaneId,
@@ -4952,6 +5025,11 @@ impl VirtualVivid {
     }
 
     /// Delivers a wheel delta in viewport logical pixels to a pane's overlay windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the coordinates or scroll deltas cannot be represented by the
+    /// protocol's bounded numeric types.
     pub fn overlay_wheel(
         &self,
         pane: PaneId,
@@ -5737,6 +5815,7 @@ fn dispatch_control_for_connection(
             let configuration = TrackConfiguration::decode(0, &value, true)
                 .map_err(|_| ControlError::bad("invalid track probe"))?;
             let supported = supports_track(&configuration, state.overlays.local_native())
+                && raster_capacity_available(&state, &configuration)
                 && (configuration.direction != crate::TrackDirection::Uplink
                     || state
                         .sessions
@@ -5841,6 +5920,12 @@ fn dispatch_control_for_connection(
                 return Err(ControlError {
                     code: messages::ERROR_LIMIT_EXCEEDED,
                     message: "track capacity is exhausted",
+                });
+            }
+            if !raster_capacity_available(&state, &configuration) {
+                return Err(ControlError {
+                    code: messages::ERROR_LIMIT_EXCEEDED,
+                    message: "aggregate retained raster canvas budget is exhausted",
                 });
             }
             let track_state = TrackState::new();
@@ -6287,15 +6372,18 @@ fn dispatch_control_for_connection(
                 .cloned()
                 .unwrap_or_default();
             validate_node_mutations(&state, session_id, &pending)?;
-            apply_node_mutations(&mut state, session_id, pending);
-            state.transactions.remove(&transaction_key);
-            let session = state.sessions.get_mut(&session_id).unwrap();
-            session.scene_revision = session
+            let session = state
+                .sessions
+                .get_mut(&session_id)
+                .ok_or_else(|| ControlError::missing("session does not exist"))?;
+            let revision = session
                 .scene_revision
                 .advance()
                 .map_err(|_| ControlError::state("scene revision exhausted"))?;
-            let revision = session.scene_revision;
+            session.scene_revision = revision;
             let target = session.target_generation;
+            apply_node_mutations(&mut state, session_id, pending);
+            state.transactions.remove(&transaction_key);
             advance_projection(&mut state);
             (
                 messages::SCENE_PRESENTED,
@@ -7385,8 +7473,14 @@ fn track_loop(
             return Ok(());
         }
         let configuration = track.configuration.clone();
-        let (epoch, media_id, random_access, pts, retained) =
-            validate_media_record(&configuration, &record)?;
+        let ValidatedMedia {
+            epoch,
+            media_id,
+            random_access,
+            pts,
+            update,
+        } = validate_media_record(&configuration, &record)?;
+        let retained = update.is_some();
         if discard_stale_media(
             key,
             state.tracks.get_mut(&key).unwrap(),
@@ -7640,7 +7734,9 @@ fn track_loop(
                 track.recovery_requested = false;
                 track.discard_blocked_for_recovery = false;
             }
-            update_retained_media(key, track, &record)?;
+            if let Some(update) = update {
+                update_retained_media(key, track, update)?;
+            }
         }
         let admitted_surface_generation = state.surfaces[&key.surface].state.generation;
         state
@@ -8047,65 +8143,64 @@ fn prune_overlay_layouts(state: &mut State, surface: SurfaceKey) {
 /// record after an outer attachment is recreated restores a blank canvas. Compose every accepted
 /// delta here so a later outer hop starts from the actual latest pixels and gets a new hop-local
 /// full-frame identity.
-fn update_retained_media(key: TrackKey, track: &mut TrackEntry, record: &Record) -> io::Result<()> {
-    match (&track.configuration.kind, record.record_type) {
-        (KindConfiguration::EncodedImage(_), messages::IMAGE_DATA) => {
-            track.retained = Some(Arc::from(record.body.clone()));
-            track.retained_raster = None;
+enum RetainedUpdate<'a> {
+    Full(media::ParsedRasterFrame<'a>, Cow<'a, [u8]>),
+    Delta(media::ParsedRasterDeltaFrame<'a>),
+    Image(&'a [u8]),
+}
+
+fn update_retained_media(
+    key: TrackKey,
+    track: &mut TrackEntry,
+    update: RetainedUpdate<'_>,
+) -> io::Result<()> {
+    match update {
+        RetainedUpdate::Image(bytes) => {
+            track.retained = Some(Arc::from(bytes));
         }
-        (KindConfiguration::Raster(config), messages::RASTER_FRAME) => {
-            let flags = record
-                .body
-                .get(4..8)
-                .and_then(|bytes| bytes.try_into().ok())
-                .map(u32::from_be_bytes)
-                .ok_or_else(|| invalid("raster record is truncated"))?;
-            track.retained = None;
-            if flags & media::RASTER_FRAME_DELTA == 0 {
-                let frame = media::parse_full_raster_frame(&record.body)?;
-                let pixels = media::decode_raster_pixels(frame)?;
+        RetainedUpdate::Full(frame, pixels) => {
+            if let Some(retained) = track.retained_raster.as_mut()
+                && let Some(previous) = Arc::get_mut(&mut retained.pixels)
+            {
+                // Raster dimensions are immutable for the lifetime of this track.
+                previous.copy_from_slice(&pixels);
+                retained.epoch = frame.epoch;
+                retained.frame_id = frame.frame_id;
+            } else {
                 track.retained_raster = Some(RetainedRaster {
                     epoch: frame.epoch,
                     frame_id: frame.frame_id,
                     width: frame.width,
                     height: frame.height,
-                    pixels: Arc::from(pixels),
+                    pixels: Arc::from(pixels.as_ref()),
                 });
-            } else {
-                let frame = media::parse_delta_raster_frame(
-                    &record.body,
-                    vivid_protocol::media::RasterSize {
-                        width: config.width,
-                        height: config.height,
-                    },
-                    u32::from(config.maximum_delta_operations),
-                )?;
-                let Some(retained) = track.retained_raster.as_mut() else {
-                    track.recovery_pending = true;
-                    send_need_full_frame(key, track);
-                    return Err(invalid("raster delta has no retained full-frame base"));
-                };
-                if retained.epoch != frame.epoch || retained.frame_id != frame.base_frame_id {
-                    track.recovery_pending = true;
-                    send_need_full_frame(key, track);
-                    return Err(invalid(
-                        "raster delta does not name the retained base frame",
-                    ));
-                }
-                let pixels = Arc::make_mut(&mut retained.pixels);
-                for operation in frame.operations {
-                    apply_retained_raster_operation(
-                        pixels,
-                        retained.width,
-                        retained.height,
-                        operation,
-                    )?;
-                }
-                retained.epoch = frame.epoch;
-                retained.frame_id = frame.frame_id;
             }
         }
-        _ => {}
+        RetainedUpdate::Delta(frame) => {
+            let Some(retained) = track.retained_raster.as_mut() else {
+                track.recovery_pending = true;
+                send_need_full_frame(key, track);
+                return Err(invalid("raster delta has no retained full-frame base"));
+            };
+            if retained.epoch != frame.epoch || retained.frame_id != frame.base_frame_id {
+                track.recovery_pending = true;
+                send_need_full_frame(key, track);
+                return Err(invalid(
+                    "raster delta does not name the retained base frame",
+                ));
+            }
+            let pixels = Arc::make_mut(&mut retained.pixels);
+            for operation in frame.operations {
+                apply_retained_raster_operation(
+                    pixels,
+                    retained.width,
+                    retained.height,
+                    operation,
+                )?;
+            }
+            retained.epoch = frame.epoch;
+            retained.frame_id = frame.frame_id;
+        }
     }
     Ok(())
 }
@@ -8227,30 +8322,44 @@ fn apply_retained_raster_operation(
     Ok(())
 }
 
-fn validate_media_record(
+struct ValidatedMedia<'a> {
+    epoch: u32,
+    media_id: u64,
+    random_access: bool,
+    pts: i64,
+    update: Option<RetainedUpdate<'a>>,
+}
+
+fn validate_media_record<'a>(
     configuration: &TrackConfiguration,
-    record: &Record,
-) -> io::Result<(u32, u64, bool, i64, bool)> {
+    record: &'a Record,
+) -> io::Result<ValidatedMedia<'a>> {
     match (&configuration.kind, record.record_type) {
         (KindConfiguration::Video(config), messages::VIDEO_PACKET) => {
             let packet = media::parse_video_packet(&record.body)?;
             if packet.data.len() > config.maximum_access_unit_bytes as usize {
                 return Err(invalid("video packet exceeds immutable configuration"));
             }
-            Ok((
-                packet.epoch,
-                packet.packet_id,
-                packet.flags & media::VIDEO_PACKET_KEY != 0,
-                packet.pts_us,
-                false,
-            ))
+            Ok(ValidatedMedia {
+                epoch: packet.epoch,
+                media_id: packet.packet_id,
+                random_access: packet.flags & media::VIDEO_PACKET_KEY != 0,
+                pts: packet.pts_us,
+                update: None,
+            })
         }
         (KindConfiguration::Audio(config), messages::AUDIO_PACKET) => {
             let packet = media::parse_audio_packet(&record.body)?;
             if packet.data.len() > config.maximum_access_unit_bytes as usize {
                 return Err(invalid("audio packet exceeds immutable configuration"));
             }
-            Ok((packet.epoch, packet.packet_id, true, packet.pts_us, false))
+            Ok(ValidatedMedia {
+                epoch: packet.epoch,
+                media_id: packet.packet_id,
+                random_access: true,
+                pts: packet.pts_us,
+                update: None,
+            })
         }
         (KindConfiguration::Raster(config), messages::RASTER_FRAME) => {
             let flags = record
@@ -8264,8 +8373,19 @@ fn validate_media_record(
                 if (frame.width, frame.height) != (config.width, config.height) {
                     return Err(invalid("raster dimensions differ from track configuration"));
                 }
-                validate_raster_alpha(config.alpha_mode, &media::decode_raster_pixels(frame)?)?;
-                Ok((frame.epoch, frame.frame_id, true, frame.pts_us, true))
+                let pixels = if frame.compressed {
+                    Cow::Owned(media::decode_raster_pixels(frame)?)
+                } else {
+                    Cow::Borrowed(frame.pixels)
+                };
+                validate_raster_alpha(config.alpha_mode, &pixels)?;
+                Ok(ValidatedMedia {
+                    epoch: frame.epoch,
+                    media_id: frame.frame_id,
+                    random_access: true,
+                    pts: frame.pts_us,
+                    update: Some(RetainedUpdate::Full(frame, pixels)),
+                })
             } else {
                 if !config.delta_enabled {
                     return Err(invalid("raster delta was not negotiated"));
@@ -8285,7 +8405,13 @@ fn validate_media_record(
                 }
                 // The composed retained canvas changed just as it does for a full frame.
                 // Snapshot subscribers must observe that revision even though this is a delta.
-                Ok((frame.epoch, frame.frame_id, false, frame.pts_us, true))
+                Ok(ValidatedMedia {
+                    epoch: frame.epoch,
+                    media_id: frame.frame_id,
+                    random_access: false,
+                    pts: frame.pts_us,
+                    update: Some(RetainedUpdate::Delta(frame)),
+                })
             }
         }
         (KindConfiguration::EncodedImage(config), messages::IMAGE_DATA) => {
@@ -8299,7 +8425,13 @@ fn validate_media_record(
                     "image length or hash differs from track configuration",
                 ));
             }
-            Ok((0, 1, true, 0, true))
+            Ok(ValidatedMedia {
+                epoch: 0,
+                media_id: 1,
+                random_access: true,
+                pts: 0,
+                update: Some(RetainedUpdate::Image(&record.body)),
+            })
         }
         _ => Err(invalid("media record type does not match its track kind")),
     }
@@ -8765,6 +8897,30 @@ fn semantic_descriptor(descriptor: &SurfaceDescriptor) -> SemanticDescriptor {
         semantic_availability: descriptor.semantic_availability,
         locator: descriptor.locator_hint.clone(),
     }
+}
+
+/// Reserve the immutable canvas at track admission, before any owner can send pixels.
+/// Capture/projection clients own any older generations they keep after an update.
+fn raster_capacity_available(state: &State, configuration: &TrackConfiguration) -> bool {
+    let KindConfiguration::Raster(requested) = &configuration.kind else {
+        return true;
+    };
+    let Ok(bytes) = media::rgba8_pixel_len(requested.width, requested.height) else {
+        return false;
+    };
+    state
+        .tracks
+        .values()
+        .try_fold(u64::from(bytes), |total, track| {
+            if let KindConfiguration::Raster(canvas) = &track.configuration.kind {
+                total.checked_add(u64::from(
+                    media::rgba8_pixel_len(canvas.width, canvas.height).ok()?,
+                ))
+            } else {
+                Some(total)
+            }
+        })
+        .is_some_and(|total| total <= state.config.media.aggregate_retained_bytes)
 }
 
 fn supports_track(configuration: &TrackConfiguration, native: bool) -> bool {
@@ -14172,6 +14328,64 @@ mod tests {
         // And a pane nobody is producing into captures nothing rather than someone else's screen.
         let empty = presenter.capture_pane(9, 0);
         assert!(empty.layers.is_empty() && empty.skipped.is_empty());
+    }
+
+    #[test]
+    fn exhausted_scene_revision_preserves_both_owners_nodes() {
+        let presenter = VirtualVivid::start_eventless(
+            super::super::SocketListener::bind("tcp:127.0.0.1:0").unwrap(),
+            MediaConfig::default(),
+        )
+        .unwrap();
+        let connect = |pane| {
+            presenter.update_metrics(pane, 80, 24, (8, 16));
+            let secret = presenter.issue_pane_capability(pane).unwrap();
+            let mut client =
+                crate::Session::connect(producer(presenter.endpoint(), &secret)).unwrap();
+            let context = client.info().root_context_id;
+            let surface = client
+                .create_surface(surface(context, 9), &RequestMetadata::default())
+                .unwrap();
+            client
+                .place_terminal_surface(&surface, 21, 0, 0, 1 << 32, 1 << 32, 1)
+                .unwrap();
+            let key = NodeKey {
+                session: client.info().session_id,
+                context,
+                node: 21,
+            };
+            (client, key)
+        };
+        let (mut first, first_key) = connect(11);
+        let (mut peer, peer_key) = connect(12);
+        let end = SceneRevision::new(u64::MAX);
+        first.info.scene_revision = end;
+        lock(&presenter.state)
+            .sessions
+            .get_mut(&first_key.session)
+            .unwrap()
+            .scene_revision = end;
+        let error = first
+            .delete_node(
+                first_key.context,
+                first_key.node,
+                &RequestMetadata::default(),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("scene revision exhausted"),
+            "{error}"
+        );
+        {
+            let state = lock(&presenter.state);
+            assert!(state.nodes.contains_key(&first_key));
+            assert!(state.nodes.contains_key(&peer_key));
+        }
+        peer.delete_node(peer_key.context, peer_key.node, &RequestMetadata::default())
+            .unwrap();
+        let state = lock(&presenter.state);
+        assert!(state.nodes.contains_key(&first_key));
+        assert!(!state.nodes.contains_key(&peer_key));
     }
 
     #[test]

@@ -56,6 +56,12 @@ impl std::fmt::Debug for AudioInputSender {
 }
 
 impl AudioInputSender {
+    /// Creates a generation-scoped microphone packet sender.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unsupported audio-input configuration, a zero generation, or a
+    /// generation too large for the packet ID space.
     pub fn new(
         config: &TrackConfiguration,
         generation: ChannelGeneration,
@@ -90,6 +96,11 @@ impl AudioInputSender {
     }
 
     /// Validate a receiver grant against this exact track and generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed grant, a different owner, track or generation,
+    /// inaccessible sender state, or credit beyond the supported packet window.
     pub fn grant(&self, record: &Record) -> io::Result<()> {
         if record.record_type != messages::MAX_CHANNEL_DATA
             || record.object_id != self.address.track_id
@@ -124,6 +135,12 @@ impl AudioInputSender {
     }
 
     /// Re-originate PCM with independent media identity. False means dropped for lack of credit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for inaccessible sender state, a failed rate calculation, exhausted
+    /// packet IDs, or a packet encoding or write failure. Ended, rate-limited and credit-
+    /// limited senders return `Ok(false)`.
     pub fn try_send(&self, packet: &InputPacket) -> io::Result<bool> {
         let _order = lock(&self.send_order, "microphone send order")?;
         let id = {
@@ -168,6 +185,11 @@ impl AudioInputSender {
     }
 
     /// Close submission without charging flow. Device lifetime is independent of this channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if sender state cannot be accessed or the end-of-stream record cannot
+    /// be encoded or sent.
     pub fn eos(&self) -> io::Result<()> {
         let _order = lock(&self.send_order, "microphone send order")?;
         let last = {

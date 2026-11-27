@@ -68,6 +68,12 @@ pub enum InputLaneEvent {
 }
 
 impl InputLaneEvent {
+    /// Decodes an ordinary input event against the given surface extent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this lane event is not ordinary input or its payload or
+    /// coordinates are invalid for the extent.
     pub fn decode_input(&self, width: u64, height: u64) -> io::Result<InputEvent> {
         let Self::Input {
             record_type,
@@ -125,6 +131,12 @@ impl InputLane {
         self.lane_generation
     }
 
+    /// Requests an input binding and validates the effective grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid request or closed lane, exhausted request capacity,
+    /// failed control I/O, or a reply with mismatched identity, epoch or effective authority.
     pub fn set_binding(&self, binding: &InputBinding) -> io::Result<InputBindingStatus> {
         self.lifecycle.ensure_active()?;
         binding.validate(binding.surface_id)?;
@@ -226,6 +238,11 @@ impl InputLane {
         Ok(status)
     }
 
+    /// Takes a queued interactive event without waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the event queue lock is poisoned.
     pub fn take_event(&self) -> io::Result<Option<InputLaneEvent>> {
         Ok(lock(&self.shared.events, "input event queue")?.pop_front())
     }
@@ -237,6 +254,11 @@ impl InputLane {
     /// far faster than any sensible poll interval, and a slow reader is what overruns
     /// `MAX_INPUT_EVENTS` — so a binding should drive its lane from here rather than
     /// [`InputLane::take_event`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the timeout cannot be represented or the event queue lock is
+    /// poisoned.
     pub fn wait_event(&self, timeout: Duration) -> io::Result<Option<InputLaneEvent>> {
         let mut events = lock(&self.shared.events, "input event queue")?;
         let deadline = Instant::now()
@@ -261,6 +283,11 @@ impl InputLane {
         }
     }
 
+    /// Wakes pending requests and shuts down this lane's writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error if the writer cannot be shut down.
     pub fn close(&self) -> io::Result<()> {
         close_input_lane(&self.shared, "interactive lane closed");
         self.writer.shutdown()
@@ -279,11 +306,21 @@ impl Session {
     ///
     /// `desktop-input-v1` must have been accepted. Lane loss never recreates an old grant; callers
     /// reconcile state and use a greater producer input epoch before enabling input again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable profile or endpoint, a zero generation, or a
+    /// failed connection, authentication, negotiation or reader startup.
     pub fn open_input_lane(&self, lane_generation: u64) -> io::Result<InputLane> {
         self.open_interactive_lane(lane_generation, false)
     }
 
     /// Open a separately authenticated lane carrying typed pane-overlay input.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the required profile or endpoint is unavailable, the generation is
+    /// zero, or lane establishment fails.
     pub fn open_overlay_input_lane(&self, lane_generation: u64) -> io::Result<OverlayInputLane> {
         Ok(OverlayInputLane {
             inner: self.open_interactive_lane(lane_generation, true)?,
@@ -702,6 +739,12 @@ impl OverlaySubmission {
     pub fn revision(&self) -> u64 {
         self.identity.revision
     }
+    /// Waits up to the supplied timeout for this submission's outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for timeouts over 60 seconds, inaccessible receipt state, or lane
+    /// loss while the receipt is outstanding. A normal timeout returns `Ok(None)`.
     pub fn wait(
         &self,
         timeout: Duration,
@@ -781,6 +824,12 @@ impl OverlayInputLane {
         self.inner.generation()
     }
 
+    /// Waits for and decodes the next typed overlay event.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid timeout, inaccessible lane state or a malformed or
+    /// unexpected event.
     pub fn wait_event(&self, timeout: Duration) -> io::Result<Option<OverlayLaneEvent>> {
         match self.inner.wait_event(timeout)? {
             None => Ok(None),
@@ -857,6 +906,12 @@ impl OverlayInputLane {
         }
     }
 
+    /// Requests pointer capture on the addressed overlay window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid capture request, a timeout outside (0, 5 seconds], a
+    /// closed or saturated lane, or a failed or refused exchange.
     pub fn capture(
         &self,
         capture: vivid_protocol::overlay::wire::Capture,
@@ -870,6 +925,12 @@ impl OverlayInputLane {
         )
     }
 
+    /// Requests renewal of the overlay input watchdog.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid renewal or timeout, an unavailable lane, or failure to
+    /// receive the expected acknowledgement.
     pub fn renew(&self, watchdog_us: u64, timeout: Duration) -> io::Result<()> {
         let renewal = vivid_protocol::overlay::wire::Renew {
             lane_generation: self.generation(),
@@ -883,6 +944,11 @@ impl OverlayInputLane {
         )
     }
 
+    /// Closes the underlying authenticated interactive lane.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport shutdown error from [`InputLane::close`].
     pub fn close(&self) -> io::Result<()> {
         self.inner.close()
     }

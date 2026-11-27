@@ -24,6 +24,11 @@ const PNG_HEADER_LENGTH: usize = 24;
 ///
 /// This is not a decoder or a completeness check: it reads dimensions from the header, but does
 /// not validate image data, checksums, or end markers. Decoding belongs to the presenter.
+///
+/// # Errors
+///
+/// Returns an error for empty or unsupported data, a malformed or truncated header, or
+/// dimensions or length outside the protocol limits.
 pub fn probe_encoded_image(data: &[u8]) -> io::Result<ImageConfiguration> {
     let encoded_length = u32::try_from(data.len())
         .map_err(|_| invalid_input("encoded image is larger than a single record body allows"))?;

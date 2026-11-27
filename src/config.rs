@@ -22,6 +22,12 @@ pub struct RequestMetadata {
 }
 
 impl RequestMetadata {
+    /// Checks that request preconditions form a valid protocol map.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when keys are unsorted, repeated, or outside the assigned range 0
+    /// through 9.
     pub fn validate(&self) -> io::Result<()> {
         if self
             .preconditions
@@ -174,6 +180,12 @@ pub trait ConnectionFactory: Send + Sync {
     /// Custom blocking carriers should override this; native sockets are cancelled separately.
     fn cancel(&self) {}
 
+    /// Opens a carrier connection for the specified role and optional media lane.
+    ///
+    /// # Errors
+    ///
+    /// Returns the carrier's connection or authentication error if it cannot open the
+    /// requested endpoint.
     fn open(&self, kind: ConnectionKind, lane: Option<LaneClass>) -> io::Result<Connection>;
 
     /// Channel binding shared by every Vivid connection opened by this factory generation.
@@ -187,6 +199,11 @@ pub trait ConnectionFactory: Send + Sync {
 }
 
 impl ProducerAuthentication {
+    /// Constructs root authentication from a hexadecimal secret.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the text does not encode exactly 32 bytes of secret material.
     pub fn root_hex(value: &str) -> io::Result<Self> {
         Ok(Self::Root {
             root_secret: Secret32::from_hex(value)
@@ -194,6 +211,12 @@ impl ProducerAuthentication {
         })
     }
 
+    /// Constructs lease activation from a hexadecimal secret and fresh attempt ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the secret does not encode exactly 32 bytes or the operating
+    /// system cannot generate the attempt ID.
     pub fn lease_activation_hex(context_id: u64, lease_id: u64, value: &str) -> io::Result<Self> {
         let mut attempt_id = [0; auth::ATTEMPT_ID_BYTES];
         random_bytes(&mut attempt_id)?;
@@ -212,6 +235,10 @@ impl ProducerAuthentication {
     /// The vvdesk path uses this and only this: the activation secret reaches the worker as raw
     /// bytes over a protected channel and never passes through a `String`. The hex constructor
     /// stays for compatibility with hand-driven sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operating system cannot generate the activation attempt ID.
     pub fn lease_activation_bytes(
         context_id: u64,
         lease_id: u64,
@@ -311,6 +338,13 @@ impl ProducerConfig {
         }
     }
 
+    /// Checks local producer configuration before opening a session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for oversized identity strings, invalid record limits or profile
+    /// lists, missing prerequisites, or an unregistered required profile. Both core control
+    /// and the chosen target must be required.
     pub fn validate(&self) -> io::Result<()> {
         if self.producer_name.len() > 256 || self.producer_version.len() > 128 {
             return Err(invalid_input("producer name or version is too long"));

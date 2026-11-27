@@ -67,12 +67,23 @@ impl Surface {
             .map_or(SurfaceGeneration::ZERO, |state| state.generation)
     }
 
+    /// Returns a copy of the current surface definition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the surface state lock is poisoned.
     pub fn definition(&self) -> io::Result<SurfaceDefinition> {
         Ok(lock(&self.inner, "surface")?.definition.clone())
     }
 }
 
 impl Session {
+    /// Creates a session surface and records its effective presenter policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid definition, an already-live identity, a failed
+    /// request, or a malformed surface grant. The initial generation must be one.
     pub fn create_surface(
         &mut self,
         definition: SurfaceDefinition,
@@ -128,6 +139,13 @@ impl Session {
         Ok(Surface { inner })
     }
 
+    /// Updates mutable surface properties at the current revision and generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a destroyed surface, invalid geometry or changes to immutable
+    /// identity or semantics. A failed control exchange, exhausted revision or generation, or
+    /// inaccessible state also returns an error.
     pub fn update_surface(
         &mut self,
         surface: &Surface,
@@ -183,6 +201,12 @@ impl Session {
         Ok(())
     }
 
+    /// Destroys a surface and retires its registered tracks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the handle is destroyed, local state is inaccessible, or the
+    /// presenter refuses or fails to acknowledge destruction.
     pub fn destroy_surface(
         &mut self,
         surface: &Surface,
@@ -216,6 +240,12 @@ impl Session {
         Ok(())
     }
 
+    /// Reads the current surface status and updates its local revisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a control failure, inaccessible local state, or a status reply
+    /// with invalid identity, semantics, lifecycle, geometry, revision or generation.
     pub fn query_surface(&self, surface: &Surface) -> io::Result<SurfaceStatus> {
         let snapshot = lock(&surface.inner, "surface")?.clone();
         let reply = self.request(

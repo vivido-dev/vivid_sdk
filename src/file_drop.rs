@@ -1010,3 +1010,80 @@ fn expect_empty_ok(record: &vivid_protocol::wire::Record) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vivid_protocol::file_drop::FileCredit;
+    use vivid_protocol::wire::RecordHeader;
+
+    #[test]
+    fn refused_data_preserves_the_resume_offset_and_record_credit() {
+        let request = IncomingFileTransferRequest {
+            context_id: 1,
+            surface_id: 0,
+            producer_epoch: FileDropEpoch::ONE,
+            grant_generation: FileDropGrantGeneration::ONE,
+            surface_generation: SurfaceGeneration::ZERO,
+            drop_id: 2,
+            transfer_id: 3,
+            transfer_generation: FileTransferGeneration::ONE,
+            resume_offset: 4,
+            declared_length: 6,
+            maximum_record_body: 1024,
+            maximum_body_bytes: 64,
+            maximum_records: 1,
+        };
+        let mut records = Vec::new();
+        for (sequence, data) in [(1, &b"abc"[..]), (2, &b"xy"[..])] {
+            let prefix = file_drop::file_data_prefix(request.resume_offset, data.len()).unwrap();
+            records.extend(
+                RecordHeader {
+                    body_length: u32::try_from(prefix.len() + data.len()).unwrap(),
+                    record_type: records::FILE_DATA,
+                    flags: 0,
+                    object_id: request.transfer_id,
+                    sequence,
+                }
+                .encode(),
+            );
+            records.extend(prefix);
+            records.extend(data);
+        }
+        let connection = Connection::from_streams(
+            io::Cursor::new(records),
+            io::sink(),
+            ConnectionKind::FileTransfer,
+        )
+        .unwrap();
+        let (reader, writer) = connection.split().unwrap();
+        let mut transfer = IncomingFileTransfer {
+            reader: Some(reader),
+            writer,
+            request,
+            flow: FileTransferFlow::new(
+                request.transfer_generation,
+                request.resume_offset,
+                FileCredit {
+                    maximum_body_bytes: request.maximum_body_bytes,
+                    maximum_records: request.maximum_records,
+                },
+            )
+            .unwrap(),
+            committed_path_allowed: false,
+        };
+        assert_eq!(
+            transfer.read_event().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(transfer.next_offset(), 4);
+        assert_eq!(
+            transfer.read_event().unwrap(),
+            IncomingFileTransferEvent::Data {
+                offset: 4,
+                bytes: b"xy".to_vec(),
+            }
+        );
+        assert_eq!(transfer.next_offset(), request.declared_length);
+    }
+}

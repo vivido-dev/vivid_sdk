@@ -79,6 +79,12 @@ impl Transport {
         self.cancel.clone()
     }
 
+    /// Applies a deadline to subsequent reads on this transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the duration overflows the monotonic clock or the transport cannot
+    /// configure its read timeout.
     pub fn set_read_deadline(&self, timeout: Duration) -> io::Result<()> {
         let deadline = Instant::now()
             .checked_add(timeout)
