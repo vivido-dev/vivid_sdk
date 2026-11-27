@@ -50,6 +50,9 @@ measurement.
 
 Validate PLAY before mutating host scene state. `configure_play` refuses unknown
 start PTS and prebuffers exceeding ring capacity, with no partial mutation.
+The linked-video watchdog measures stalled audio from the transition to enabled playback.
+Waiting for the target picture can take longer than the watchdog interval during a seek.
+Calling `start` again on an enabled output preserves its stall deadline.
 Positive prebuffer durations require at least one complete frame. Startup maps
 the requested PTS exactly, including leading silence before a future first
 packet. PAUSE retains the current timeline; resuming does not relabel already

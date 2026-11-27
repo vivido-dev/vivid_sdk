@@ -345,10 +345,22 @@ impl OutputControl {
             )
         })
     }
-    /// Enables a live output after activation; permanent stop wins over start.
+    /// Enables output after activation; permanent stop wins over start.
     pub fn start(&self) {
-        if !self.shared.stopped.load(Ordering::SeqCst) {
-            self.shared.enabled.store(true, Ordering::SeqCst);
+        let mut progress = self
+            .shared
+            .clock_progress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !self.shared.stopped.load(Ordering::SeqCst)
+            && !self.shared.enabled.swap(true, Ordering::SeqCst)
+        {
+            // A synchronized PLAY may wait for a decoded target picture. The device
+            // cannot advance during that wait. Start its watchdog at activation.
+            *progress = ClockProgress {
+                rendered_samples: self.shared.rendered_samples.load(Ordering::SeqCst),
+                observed_at: Instant::now(),
+            };
         }
     }
 
@@ -2078,6 +2090,22 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn synchronized_pre_roll_does_not_spend_the_device_stall_timeout() {
+        let output = Output::test_output();
+        output.configure_play(20_000_000, 100_000).unwrap();
+        // Model a long-GOP seek whose first eligible picture takes longer than the timeout.
+        output.force_video_gate_stall_for_test();
+        output.start();
+        assert!(!output.video_gate_stalled());
+        assert!(output.shared.error().is_none());
+
+        // Repeated starts on an already enabled output must still expose a stopped clock.
+        output.force_video_gate_stall_for_test();
+        output.start();
+        assert!(output.video_gate_stalled());
     }
 
     #[test]
