@@ -257,8 +257,9 @@ impl Popups {
         &self,
         scene: &Scene,
         root: &WlSurface,
+        windows: &[(WlSurface, [i32; 2])],
     ) -> io::Result<Vec<(WlSurface, [i32; 2])>> {
-        let mut layouts = Vec::new();
+        let mut layouts = windows.to_vec();
         for popup in &self.entries {
             if popup.dismissed
                 || !popup.role.alive()
@@ -294,11 +295,16 @@ impl Popups {
         }
         Ok(layouts)
     }
-    pub(super) fn reconcile(&mut self, scene: &Scene, root: &WlSurface) -> io::Result<()> {
+    pub(super) fn reconcile(
+        &mut self,
+        scene: &Scene,
+        root: &WlSurface,
+        windows: &[(WlSurface, [i32; 2])],
+    ) -> io::Result<()> {
         let Some(canvas) = scene.frame(root) else {
             return Ok(());
         };
-        let layouts = self.layouts(scene, root)?;
+        let layouts = self.layouts(scene, root, windows)?;
         for popup in &mut self.entries {
             if popup.dismissed || !popup.role.alive() || !popup.committed {
                 continue;

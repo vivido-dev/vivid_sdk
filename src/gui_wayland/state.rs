@@ -117,6 +117,7 @@ pub(super) struct State {
     seats: SeatState<Self>,
     pub(super) seat: Seat<Self>,
     pub(super) root: Option<ToplevelSurface>,
+    pub(super) windows: super::toplevels::Windows,
     root_failure: Option<Arc<AtomicBool>>,
     root_request_class: Option<Arc<AtomicBool>>,
     failed: bool,
@@ -146,6 +147,52 @@ impl State {
         if let Some(class) = self.root_request_class.take() {
             class.store(false, Ordering::Release);
         }
+    }
+    /// When the primary disappears, retain the original capabilities and
+    /// buffers of the oldest surviving window on this application connection.
+    fn promote_window(&mut self) -> bool {
+        let Some(index) = self
+            .windows
+            .extra
+            .iter()
+            .position(|w| w.role.alive() && self.scene.frame(w.role.wl_surface()).is_some())
+            .or_else(|| self.windows.extra.iter().position(|w| w.role.alive()))
+        else {
+            return false;
+        };
+        let window = self.windows.extra.remove(index);
+        let Some(serial) = self.root_serial.checked_add(1) else {
+            self.error = Some("Wayland root identity exhausted");
+            return false;
+        };
+        self.root_serial = serial;
+        self.root = Some(window.role);
+        self.configure = Some(window.configure);
+        self.configured = window.configured;
+        self.dirty = true;
+        true
+    }
+
+    fn remove_toplevel(&mut self, surface: &WlSurface) {
+        self.popups.destroyed(surface);
+        self.windows.forget(surface);
+        if self
+            .root
+            .as_ref()
+            .is_some_and(|root| root.wl_surface() == surface)
+        {
+            self.failed |= self.root_failed();
+            self.root = None;
+            self.frame = None;
+            self.last_frame = None;
+            self.scene.clear_rendered();
+            self.configured = false;
+            self.mapped = false;
+            if !self.promote_window() {
+                self.retire_root_request_class();
+            }
+        }
+        self.dirty = true;
     }
     pub(super) fn install_clipboard(
         &mut self,
@@ -219,6 +266,7 @@ impl State {
             seats,
             seat,
             root: None,
+            windows: Default::default(),
             root_failure: None,
             root_request_class: None,
             failed: false,
@@ -271,9 +319,12 @@ impl State {
         self.scene.hit(x, y)
     }
     pub(super) fn keyboard_focus(&self) -> Option<WlSurface> {
-        self.root
-            .as_ref()
-            .map(|root| self.popups.keyboard_focus(&self.scene, root.wl_surface()))
+        self.root.as_ref().map(|root| {
+            self.popups.keyboard_focus(
+                &self.scene,
+                self.windows.active(root.wl_surface(), &self.scene),
+            )
+        })
     }
     pub(super) fn dismiss_popups(&mut self) -> bool {
         let changed = self.popups.dismiss_all();
@@ -303,10 +354,15 @@ impl State {
             return;
         }
         let composed = self
-            .popups
-            .reconcile(&self.scene, root.wl_surface())
-            .and_then(|()| self.popups.layouts(&self.scene, root.wl_surface()))
-            .and_then(|popups| self.scene.compose(root.wl_surface(), &popups));
+            .windows
+            .layouts(root.wl_surface(), &self.scene)
+            .and_then(|windows| {
+                self.popups
+                    .reconcile(&self.scene, root.wl_surface(), &windows)?;
+                self.popups
+                    .layouts(&self.scene, root.wl_surface(), &windows)
+            })
+            .and_then(|layers| self.scene.compose(root.wl_surface(), &layers));
         match composed {
             Ok(Some((mut frame, changed))) => {
                 if changed {
@@ -493,22 +549,8 @@ impl CompositorHandler for State {
         self.surfaces = self.surfaces.saturating_sub(1);
         let rendered = self.scene.has_tree(surface);
         self.scene.remove(surface);
-        self.popups.destroyed(surface);
         self.dirty |= rendered;
-        if self
-            .root
-            .as_ref()
-            .is_some_and(|root| root.wl_surface() == surface)
-        {
-            self.retire_root_request_class();
-            self.popups.dismiss_all();
-            self.root = None;
-            self.frame = None;
-            self.last_frame = None;
-            self.scene.clear_rendered();
-            self.configured = false;
-            self.mapped = false;
-        }
+        self.remove_toplevel(surface);
     }
     fn commit(&mut self, surface: &WlSurface) {
         let single_commit = self.scene.single_commit(surface);
@@ -547,7 +589,9 @@ impl CompositorHandler for State {
             self.dirty = true;
             return;
         }
-        if root && !self.configured && !removed {
+        let window = self.windows.surface(surface);
+        let secondary = window.is_some();
+        if (root && !self.configured || window.is_some_and(|w| !w.configured)) && !removed {
             if let Some(BufferAssignment::NewBuffer(buffer)) = buffer {
                 buffer.release();
             }
@@ -575,7 +619,12 @@ impl CompositorHandler for State {
                 };
                 buffer.release();
                 match frame {
-                    Ok((frame, layout)) => self.scene.update(surface, Some(frame), Some(layout)),
+                    Ok((frame, layout)) => {
+                        if secondary && self.scene.frame(surface).is_none() {
+                            self.windows.activate(surface.clone());
+                        }
+                        self.scene.update(surface, Some(frame), Some(layout));
+                    }
                     Err(_) => surface.post_error(
                         wl_surface::Error::InvalidSize,
                         "unsupported or oversized hosted SHM buffer",
@@ -585,7 +634,7 @@ impl CompositorHandler for State {
             Some(BufferAssignment::Removed) => {
                 self.scene.update(surface, None, None);
                 if root {
-                    self.popups.dismiss_all();
+                    self.popups.destroyed(surface);
                     self.frame = None;
                     self.last_frame = None;
                     self.mapped = false;
@@ -597,6 +646,24 @@ impl CompositorHandler for State {
                     };
                     self.geometry = generation;
                     self.configure = self.root.as_ref().map(|root| root.send_configure());
+                    if let (Some(role), Some(configure)) = (self.root.clone(), self.configure)
+                        && self.promote_window()
+                    {
+                        self.windows.extra.push(super::toplevels::Window {
+                            role,
+                            configure,
+                            configured: false,
+                        });
+                    }
+                } else if let Some(window) = self
+                    .windows
+                    .extra
+                    .iter_mut()
+                    .find(|w| w.role.wl_surface() == surface)
+                {
+                    self.popups.destroyed(surface);
+                    window.configured = false;
+                    window.configure = window.role.send_configure();
                 }
             }
             None => {
@@ -622,26 +689,33 @@ impl XdgShellHandler for State {
         &mut self.shell
     }
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        if self
-            .root
-            .as_ref()
-            .is_some_and(|root| root.wl_surface() == surface.wl_surface())
-        {
-            self.retire_root_request_class();
-            self.failed |= self.root_failed();
-            self.popups.dismiss_all();
-            self.root = None;
-            self.frame = None;
-            self.last_frame = None;
-            self.scene.clear_rendered();
-            self.configured = false;
-            self.mapped = false;
-        }
+        self.scene.remove(surface.wl_surface());
+        self.remove_toplevel(surface.wl_surface());
+    }
+    fn parent_changed(&mut self, _: ToplevelSurface) {
+        self.dirty = true;
     }
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         self.failed |= self.root_failed();
-        if self.root.is_some() {
-            surface.send_close();
+        if let Some(root) = &self.root {
+            // Helper connections keep their own request budgets. A helper
+            // cannot become a window, gain focus or inherit the root class.
+            if !root
+                .wl_surface()
+                .id()
+                .same_client_as(&surface.wl_surface().id())
+                || self.windows.extra.len() >= super::toplevels::MAX_TOPLEVELS - 1
+            {
+                surface.send_close();
+                return;
+            }
+            let configure = surface.send_configure();
+            self.output.enter(surface.wl_surface());
+            self.windows.extra.push(super::toplevels::Window {
+                role: surface,
+                configure,
+                configured: false,
+            });
             return;
         }
         let Some(serial) = self.root_serial.checked_add(1) else {
@@ -672,6 +746,16 @@ impl XdgShellHandler for State {
         if let Configure::Popup(ref popup) = configure {
             self.popups.ack(&surface, popup.serial);
         }
+        if let Configure::Toplevel(ref config) = configure
+            && let Some(window) = self
+                .windows
+                .extra
+                .iter_mut()
+                .find(|w| w.role.wl_surface() == &surface)
+            && config.serial >= window.configure
+        {
+            window.configured = true;
+        }
         if self
             .root
             .as_ref()
@@ -685,15 +769,12 @@ impl XdgShellHandler for State {
         }
     }
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
-        if self
-            .popups
-            .add(
-                surface.clone(),
-                positioner,
-                self.root.as_ref().map(|root| root.wl_surface()),
-            )
-            .is_err()
-        {
+        let parent = surface.get_parent_surface();
+        let owner = parent
+            .as_ref()
+            .filter(|p| self.windows.surface(p).is_some())
+            .or_else(|| self.root.as_ref().map(|r| r.wl_surface()));
+        if self.popups.add(surface.clone(), positioner, owner).is_err() {
             surface.wl_surface().post_error(
                 wl_surface::Error::InvalidSize,
                 "popup exceeds hosted bounds",
@@ -705,7 +786,7 @@ impl XdgShellHandler for State {
             self.popups.grab(
                 &surface,
                 serial,
-                root.wl_surface(),
+                self.windows.active(root.wl_surface(), &self.scene),
                 self.root_serial,
                 Seat::<Self>::from_resource(&seat).as_ref() == Some(&self.seat),
             );

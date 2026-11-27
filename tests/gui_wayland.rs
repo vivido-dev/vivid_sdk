@@ -761,3 +761,90 @@ delegate_noop!(Fixture: ignore wl_compositor::WlCompositor);
 delegate_noop!(Fixture: ignore wl_surface::WlSurface);
 delegate_noop!(Fixture: ignore wl_shm::WlShm);
 delegate_noop!(Fixture: ignore wl_shm_pool::WlShmPool);
+
+/// Run explicitly on a Linux host with the Weston demonstration clients installed.
+#[test]
+#[ignore = "requires an installed weston-stacking executable"]
+fn weston_stacking_maps_a_transient_and_preserves_an_independent_display() {
+    let mut host = WaylandHost::new(640, 480).unwrap();
+    let mut other = WaylandHost::new(64, 48).unwrap();
+    host.set_active(true);
+    other.set_active(true);
+    let _other = client(&other);
+    let peer = next(&mut other);
+    present(&mut other, &peer);
+    let callback = next(&mut other);
+    present(&mut other, &callback);
+
+    let trace = tempfile::NamedTempFile::new().unwrap();
+    let mut weston = Client(
+        Command::new("weston-stacking")
+            .env("WAYLAND_DISPLAY", host.socket_path())
+            .env("XDG_RUNTIME_DIR", host.runtime_directory())
+            .env("WAYLAND_DEBUG", "client")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(trace.reopen().unwrap()))
+            .spawn()
+            .unwrap(),
+    );
+    let base = next(&mut host);
+    present(&mut host, &base);
+    for pressed in [true, false] {
+        assert!(
+            host.input(base.target, Input::Key { code: 20, pressed })
+                .unwrap()
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(weston.0.try_wait().unwrap().is_none());
+        if let Some(frame) = host.dispatch().unwrap() {
+            present(&mut host, &frame);
+            if frame.target != base.target && frame.rgba != base.rgba {
+                let protocol = std::fs::read_to_string(trace.path()).unwrap();
+                if protocol.contains(".set_parent(") {
+                    assert!(!protocol.contains(".close()"));
+                    assert!(
+                        !host
+                            .input(
+                                base.target,
+                                Input::Key {
+                                    code: 30,
+                                    pressed: true
+                                }
+                            )
+                            .unwrap()
+                    );
+                    break;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Weston did not present its transient window"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    drop(weston);
+    while host.input_target().is_some() {
+        if let Some(frame) = host.dispatch().unwrap() {
+            present(&mut host, &frame);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "disconnected windows retained input"
+        );
+    }
+    assert!(
+        other
+            .input(
+                callback.target,
+                Input::Key {
+                    code: 30,
+                    pressed: true
+                }
+            )
+            .unwrap()
+    );
+    assert_eq!(color(&next(&mut other))[1], 21);
+}

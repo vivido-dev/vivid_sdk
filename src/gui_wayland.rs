@@ -1,7 +1,7 @@
 //! A nested Linux Wayland display for one hosted SHM application.
 //!
 //! The caller owns dispatch and child supervision. This transport grants no Vivid
-//! authority. The backend supports one xdg toplevel, subsurfaces, bounded popups,
+//! authority. The backend supports bounded xdg toplevels, subsurfaces and popups,
 //! keyboard/pointer input and CPU copies. Clipboard globals are opt-in through
 //! [`WaylandHost::with_clipboard`]. DMA-BUF is not advertised.
 
@@ -16,6 +16,7 @@ mod scene;
 mod shapes;
 mod state;
 mod text;
+mod toplevels;
 mod viewport;
 #[doc(inline)]
 pub use cursor::{CursorImage, CursorSurface, MAX_CURSOR_DIMENSION, MAX_CURSOR_HOTSPOT};
@@ -657,6 +658,22 @@ impl WaylandHost {
                     !self.buttons.remove(&code)
                 } {
                     return Ok(false);
+                }
+                if pressed
+                    && let Some(focus) = self
+                        .state
+                        .seat
+                        .get_pointer()
+                        .expect("pointer")
+                        .current_focus()
+                    && let Some(window) = self.state.clicked_window(&focus)
+                {
+                    for key in std::mem::take(&mut self.keys) {
+                        self.key(key, false, time);
+                    }
+                    self.state.popups.clear_proofs();
+                    self.state.windows.activate(window);
+                    self.sync_focus();
                 }
                 self.button(code, pressed, time);
             }

@@ -574,7 +574,8 @@ object adoption before sending media.
 `gui-wayland` exposes `gui_wayland::WaylandHost` on Linux, using Smithay 0.7 and
 Pixman. The [vendored dependency](../vendor/smithay/UPSTREAM.md) includes required
 surface-transaction fixes and records their provenance. It creates a private
-display for one xdg toplevel, its subsurfaces and bounded xdg popups. The caller owns its
+display for one application connection, up to eight xdg toplevels, their
+subsurfaces and bounded xdg popups. The caller owns its
 dispatch loop and child supervision, supplies the child's absolute `WAYLAND_DISPLAY`
 and private `XDG_RUNTIME_DIR`, and keeps dispatching while a view is hidden. No
 Vivid authentication or protocol authority crosses this transport. The server
@@ -918,11 +919,17 @@ to platform text queries; assistance is suppressed. Physical input-method and
 secure-input behavior still require native platform acceptance. V1/v2 text-input
 and text-input-v3 version 2 behavior are not advertised.
 
-Additional toplevels, image clipboard transfers, drag-and-drop,
+Secondary windows share the primary canvas and the application resource budgets.
+Transient windows are centered over their mapped parent. Independent windows cascade
+from the top left. A newly mapped window takes keyboard focus after presentation,
+and pointer presses can focus another visible window. When the primary role is
+destroyed, a surviving window becomes the primary. Helper connections cannot
+claim additional windows on the application connection.
+
+Image clipboard transfers, drag-and-drop,
 DMA-BUF, end-to-end damage
 optimization, full protocol-object/resource quotas, physical desktop acceptance, and a direct
-seat/display backend remain later milestones. DMA-BUF globals are absent;
-extra toplevels receive close requests.
+seat/display backend remain later milestones.
 
 ## Trusted linked applications
 
