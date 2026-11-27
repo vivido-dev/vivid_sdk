@@ -337,6 +337,11 @@ impl TrackChannel {
     }
 
     /// Grant the initial bounded receive window, or replenish capacity after consumption.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a closed or non-uplink channel, exhausted credit counters,
+    /// or a failed credit update.
     pub fn grant_audio_input(&self) -> io::Result<()> {
         let configuration = self.track.shared_configuration()?;
         if configuration.direction != TrackDirection::Uplink {
@@ -386,6 +391,10 @@ impl TrackChannel {
     }
 
     /// Take one packet without waiting. Replenish with `grant_audio_input` after consuming it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the channel closed or replenishing credit for expired packets fails.
     pub fn take_audio_input(&self) -> io::Result<Option<crate::InputPacket>> {
         let mut input = lock(&self.input, "microphone queue")?;
         if lock(&self.flow.state, "microphone flow")?.closed {
@@ -429,6 +438,11 @@ impl TrackChannel {
         self.generation
     }
 
+    /// Takes the next queued reverse-channel event without waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the event queue lock is poisoned.
     pub fn take_event(&self) -> io::Result<Option<ChannelEvent>> {
         Ok(lock(&self.events.queue, "channel event queue")?.pop_front())
     }
@@ -439,6 +453,10 @@ impl TrackChannel {
     /// is drained. A keyframe request that arrives while nobody is looking is the difference
     /// between a fast recovery and a frozen picture, so a video sender should park here rather
     /// than poll [`TrackChannel::take_event`] between frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unrepresentable deadline or poisoned event or flow locks.
     pub fn wait_event(&self, timeout: Duration) -> io::Result<Option<ChannelEvent>> {
         let mut queue = lock(&self.events.queue, "channel event queue")?;
         let deadline = Instant::now()
@@ -469,6 +487,11 @@ impl TrackChannel {
     /// This is an ingress-storage barrier, not a decode or presentation acknowledgment. A caller
     /// that keeps at most one record outstanding can use it to avoid advancing another control or
     /// media connection ahead of the presenter's processing of that record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the channel closes before the required credit is available
+    /// or its flow state cannot be read.
     pub fn wait_for_reusable_media_capacity(&self) -> io::Result<()> {
         if self.rate.is_none() {
             // Offline sessions have no peer or reverse channel to return capacity.
@@ -527,6 +550,12 @@ impl TrackChannel {
         admitted.admit(body_length).is_ok()
     }
 
+    /// Sends one encoded video packet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid packet, an incompatible track or sequence,
+    /// a record exceeding its grant, or a channel write failure.
     pub fn send_video(&self, packet: VideoPacket<'_>) -> io::Result<u64> {
         if self.track.kind() != TrackKind::Video {
             return Err(invalid_input("VIDEO_PACKET requires a video track"));
@@ -543,6 +572,12 @@ impl TrackChannel {
         )
     }
 
+    /// Sends one encoded audio packet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid packet, an incompatible track or sequence,
+    /// a record exceeding its grant, or a channel write failure.
     pub fn send_audio(&self, packet: AudioPacket<'_>) -> io::Result<u64> {
         if self.track.kind() != TrackKind::Audio {
             return Err(invalid_input("AUDIO_PACKET requires an audio track"));
@@ -558,6 +593,12 @@ impl TrackChannel {
         )
     }
 
+    /// Sends a complete RGBA frame with the requested encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid geometry or pixel length, unavailable or unnegotiated
+    /// compression, an invalid track or sequence, or a failed channel write.
     pub fn send_raster(
         &self,
         epoch: u32,
@@ -631,6 +672,11 @@ impl TrackChannel {
     /// the raw framebuffer size. An incompressible zstd frame can be slightly larger than that
     /// claim, while a raw fallback is always admissible.
     /// An unavailable compression codec also selects raw encoding; malformed input still fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid pixels, a failed codec operation, an incompatible
+    /// track or sequence, or a failed channel write.
     pub fn send_raster_adaptive(&self, epoch: u32, frame_id: u64, rgba: &[u8]) -> io::Result<u64> {
         let configuration = self.track.shared_configuration()?;
         let KindConfiguration::Raster(raster) = &configuration.kind else {
@@ -675,6 +721,12 @@ impl TrackChannel {
         self.send_raw_raster(epoch, frame_id, raster, rgba)
     }
 
+    /// Applies raster operations to the preceding accepted frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid base, invalid rectangles, an exceeded operation limit,
+    /// unavailable or unnegotiated compression, or a failed channel write.
     #[expect(
         clippy::too_many_arguments,
         reason = "public signature carries the RASTER_FRAME delta fields; grouping them would break callers"
@@ -711,6 +763,11 @@ impl TrackChannel {
     /// Send a raster delta using zstd only when every negotiated constraint permits it and the
     /// resulting body is smaller than the raw delta.
     /// An unavailable compression codec selects the validated raw delta.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a full recovery frame is required, the base or operations
+    /// are invalid, or encoding or sending the delta fails.
     pub fn send_raster_delta_adaptive(
         &self,
         epoch: u32,
@@ -720,6 +777,22 @@ impl TrackChannel {
         duration_us: u64,
         operations: &[RasterDeltaOperation<'_>],
     ) -> io::Result<u64> {
+        // Copy descriptors contain no pixel payload for zstd to compress.
+        if operations.len() <= media::RASTER_DELTA_OPERATION_LIMIT as usize
+            && operations
+                .iter()
+                .all(|op| matches!(op, RasterDeltaOperation::Copy { .. }))
+        {
+            return self.send_raster_delta(
+                epoch,
+                frame_id,
+                base_frame_id,
+                pts_us,
+                duration_us,
+                operations,
+                false,
+            );
+        }
         let raw = self.raster_delta_body(
             epoch,
             frame_id,
@@ -823,6 +896,11 @@ impl TrackChannel {
         .map_err(io::Error::from)
     }
 
+    /// Sends an encoded image on an image track.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an incompatible track, an invalid image record, or a failed write.
     pub fn send_image(&self, encoded: &[u8]) -> io::Result<u64> {
         self.lifecycle.ensure_active()?;
         let _send_order = lock(&self.send_order, "channel send order")?;
@@ -860,6 +938,11 @@ impl TrackChannel {
 
     /// Submit a complete portable vector scene on this authenticated bulk channel.
     /// Scene revisions are strictly increasing across channel generations, like raster frame IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scene or its references violate the negotiated track limits,
+    /// the sequence is invalid, or the channel write fails.
     pub fn send_vector(&self, frame: &vivid_protocol::vector::Frame) -> io::Result<u64> {
         let limits = lock(&self.track.inner, "track")?
             .vector_limits
@@ -896,6 +979,11 @@ impl TrackChannel {
 
     /// Upload one immutable RGBA image retained within this channel generation.
     /// The presenter enforces negotiated per-image and retained-resource limits before admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an incompatible track, an invalid or reused asset ID, an
+    /// exceeded resource limit, or a failed channel write.
     pub fn send_vector_asset(&self, asset: &vivid_protocol::vector::ImageAsset) -> io::Result<u64> {
         self.lifecycle.ensure_active()?;
         let _send_order = lock(&self.send_order, "channel send order")?;
@@ -955,6 +1043,10 @@ impl TrackChannel {
     }
 
     /// Remove an asset from future scene lookup. Already submitted scenes retain their images.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the asset is absent, the channel has ended, or the write fails.
     pub fn release_vector_asset(&self, id: u64) -> io::Result<u64> {
         self.lifecycle.ensure_active()?;
         let _send_order = lock(&self.send_order, "channel send order")?;
@@ -984,6 +1076,11 @@ impl TrackChannel {
         Ok(sequence)
     }
 
+    /// Sends the end-of-stream record for this generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an uplink track, a repeated end-of-stream, or a failed write.
     pub fn eos(&self) -> io::Result<u64> {
         self.lifecycle.ensure_active()?;
         let _send_order = lock(&self.send_order, "channel send order")?;
@@ -1022,6 +1119,11 @@ impl TrackChannel {
         Ok(sequence)
     }
 
+    /// Closes the channel transport and wakes blocked readers and writers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the flow or event lock is poisoned or transport shutdown fails.
     pub fn close(&self) -> io::Result<()> {
         {
             let mut state = lock(&self.flow.state, "channel flow state")?;
@@ -1241,6 +1343,11 @@ impl TrackChannel {
 }
 
 impl Session {
+    /// Opens the current generation of a live track.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the track is unavailable or establishing its media connection fails.
     pub fn open_track_channel(&self, track: &Track) -> io::Result<TrackChannel> {
         self.lifecycle.ensure_active()?;
         let state = lock(&track.inner, "track")?.clone();
@@ -1304,6 +1411,12 @@ impl Session {
         )
     }
 
+    /// Requests a fresh transport generation for the track.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the track is unavailable, the generation is exhausted,
+    /// or the presenter rejects the request or returns an invalid reply.
     pub fn advance_channel(
         &mut self,
         track: &Track,

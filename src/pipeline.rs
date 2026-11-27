@@ -36,17 +36,33 @@ impl<T> LatestFrame<T> {
             dropped: AtomicU64::new(0),
         }
     }
+    /// Stores the latest frame and reports the cumulative number of displaced frames.
+    ///
+    /// Returns zero when the slot was empty. Drops the displaced frame after unlocking
+    /// so its destructor can release resources or inspect the capture pipeline.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the frame mutex was poisoned or the displaced frame's destructor panics.
     pub fn store(&self, frame: T) -> u64 {
         let mut guard = self.inner.lock().expect("latest frame");
-        let was_present = guard.is_some();
-        *guard = Some(frame);
-        self.changed.notify_one();
-        if was_present {
+        let previous = guard.replace(frame);
+        let dropped = if previous.is_some() {
             self.dropped.fetch_add(1, Ordering::Relaxed) + 1
         } else {
             0
-        }
+        };
+        drop(guard);
+        self.changed.notify_one();
+        drop(previous);
+        dropped
     }
+
+    /// Waits for a frame and removes it from the slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the frame mutex was poisoned.
     pub fn take(&self) -> Option<T> {
         let mut guard = self.inner.lock().expect("latest frame");
         loop {
@@ -56,6 +72,12 @@ impl<T> LatestFrame<T> {
             guard = self.changed.wait(guard).expect("latest frame condvar");
         }
     }
+
+    /// Takes the current frame, returning immediately when the slot is empty.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the frame mutex was poisoned.
     pub fn try_take(&self) -> Option<T> {
         self.inner.lock().expect("latest frame").take()
     }
@@ -92,6 +114,11 @@ struct BoundedInner<T> {
 }
 
 impl<T> BoundedQueue<T> {
+    /// Creates a FIFO queue with room for exactly `capacity` items.
+    ///
+    /// # Panics
+    ///
+    /// Panics if capacity is zero or cannot be represented by the backing deque.
     pub fn new(capacity: usize) -> Self {
         assert!(capacity > 0);
         Self {
@@ -105,6 +132,15 @@ impl<T> BoundedQueue<T> {
             capacity,
         }
     }
+    /// Waits for room to enqueue the item.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original item if the queue closes before insertion.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the queue mutex was poisoned.
     pub fn push_blocking(&self, item: T) -> Result<(), T> {
         let mut g = self.inner.lock().expect("bounded queue");
         while g.items.len() >= self.capacity && !g.closed {
@@ -117,6 +153,15 @@ impl<T> BoundedQueue<T> {
         self.not_empty.notify_one();
         Ok(())
     }
+    /// Tries to enqueue the item without waiting for space.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original item if the queue is full or closed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the queue mutex was poisoned.
     pub fn push_nonblocking(&self, item: T) -> Result<(), T> {
         let mut g = self.inner.lock().expect("bounded queue");
         if g.closed {
@@ -130,6 +175,15 @@ impl<T> BoundedQueue<T> {
         self.not_empty.notify_one();
         Ok(())
     }
+    /// Waits for an item, including items buffered before close.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the queue is closed and empty.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the queue mutex was poisoned.
     #[expect(
         clippy::result_unit_err,
         reason = "public signature; `Err(())` only means closed and drained"
@@ -147,21 +201,46 @@ impl<T> BoundedQueue<T> {
             g = self.not_empty.wait(g).expect("not-empty");
         }
     }
+    /// Closes the queue and wakes waiting senders and receivers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the queue mutex was poisoned.
     pub fn close(&self) {
         let mut g = self.inner.lock().expect("bounded queue");
         g.closed = true;
         self.not_empty.notify_all();
         self.not_full.notify_all();
     }
+    /// Returns the number of buffered items.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the queue mutex was poisoned.
     pub fn len(&self) -> usize {
         self.inner.lock().expect("bounded queue").items.len()
     }
+    /// Returns whether the queue currently has any buffered items.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the queue mutex was poisoned.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Returns the number of items rejected because the queue was full.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the queue mutex was poisoned.
     pub fn dropped(&self) -> u64 {
         self.inner.lock().expect("bounded queue").dropped
     }
+    /// Returns whether the queue has been closed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the queue mutex was poisoned.
     pub fn is_closed(&self) -> bool {
         self.inner.lock().expect("bounded queue").closed
     }
@@ -365,6 +444,24 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn displaced_frame_is_released_outside_the_slot_lock() {
+        struct Frame(std::sync::Weak<LatestFrame<Frame>>);
+
+        impl Drop for Frame {
+            fn drop(&mut self) {
+                if let Some(slot) = self.0.upgrade() {
+                    assert!(slot.inner.try_lock().is_ok());
+                }
+            }
+        }
+
+        let slot = Arc::new(LatestFrame::new());
+        assert_eq!(slot.store(Frame(Arc::downgrade(&slot))), 0);
+        assert_eq!(slot.store(Frame(Arc::downgrade(&slot))), 1);
+        assert!(slot.try_take().is_some());
+    }
 
     #[test]
     fn latest_frame_replaces_and_counts_drops() {

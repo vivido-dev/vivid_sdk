@@ -16,10 +16,8 @@ application-level error crate, and the allocator and `target-cpu` rules only app
 
 ## Verification gate
 
-**Presenter-only dead code.** With only the `presenter` feature, `--all-targets` reports
-`presenter/overlay_host.rs` methods as never used: `environment`, `windows_with_semantics`,
-`editor_caret`, `queue_accessibility`, `cursor`, and `clipboard`. Their callers are probably behind
-`testing`. Gate the methods on the same feature, or add an `expect(dead_code)` with a reason.
+The historical presenter-only overlay warnings no longer reproduce. On November 27,
+`cargo clippy --features presenter --all-targets -- -D warnings` passed on macOS arm64.
 
 ## API design (breaking changes)
 
@@ -57,19 +55,18 @@ Track waits park on a condition variable that every mutation they read wakes, wi
 only as a backstop.
 
 **Remaining send allocations (M-MEM-REUSE).** Compressed full frames and every delta frame still
-allocate a body, and `send_raster_delta_adaptive` builds both the raw and the compressed delta to
-compare their sizes. Removing these needs a send API that takes a reusable body buffer, which is an
-addition to the public API.
+allocate a body, and `send_raster_delta_adaptive` builds both the raw and the compressed delta for overwrites to
+compare their sizes. A copy-only delta skips compression because it has no payload. The send benchmark measures
+this case alongside raw and compressed full frames.
 
 **Remaining polling loop (M-THROUGHPUT).** `accept_loop` in `presenter/service.rs` sleeps 10 ms
-whenever `accept` returns `WouldBlock`. The `PresenterListener::accept` contract is non-blocking, so
-this loop is how shutdown gets noticed. Removing the polling needs a way to wake the listener, which
-changes a trait that products implement.
+whenever `accept` returns `WouldBlock`. Custom nonblocking listeners such as vvmux use this fallback. The SDK socket listener parks
+on native readiness and implements the optional shutdown hook to interrupt an idle accept.
 
 ## Documentation
 
-With `clippy::missing_errors_doc` and `clippy::missing_panics_doc` enabled, 243 public functions
-that return `Result` have no `# Errors` section, and 38 that can panic have no `# Panics` section
+With `clippy::missing_errors_doc` and `clippy::missing_panics_doc` enabled, 218 public functions
+that return `Result` have no `# Errors` section, and 32 that can panic have no `# Panics` section
 (M-CANONICAL-DOCS). To reproduce:
 
 ```sh

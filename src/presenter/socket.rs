@@ -9,10 +9,16 @@
 //! So the ordinary cases live here, addressed the way [`vivid_protocol::wire::Endpoint`] addresses
 //! them: `unix:/absolute/path` or `tcp:host:port`.
 
-use std::io;
-use std::net::{Shutdown, TcpListener, TcpStream};
+#[cfg(any(unix, windows))]
+use mio::net::TcpListener;
 #[cfg(unix)]
-use std::os::unix::net::UnixListener;
+use mio::net::UnixListener;
+use std::io;
+#[cfg(not(any(unix, windows)))]
+use std::net::TcpListener;
+use std::net::{Shutdown, TcpStream};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +34,10 @@ use super::listener::{ConnectionCancel, PresenterListener, Transport};
 #[derive(Debug)]
 pub struct SocketListener {
     kind: Bound,
+    #[cfg(any(unix, windows))]
+    poll: std::sync::Mutex<(mio::Poll, mio::Events)>,
+    #[cfg(any(unix, windows))]
+    wake: Arc<mio::Waker>,
     endpoint: String,
 }
 
@@ -38,6 +48,7 @@ enum Bound {
     Unix {
         listener: UnixListener,
         path: PathBuf,
+        identity: (u64, u64),
     },
 }
 
@@ -47,6 +58,11 @@ impl SocketListener {
     /// A Unix path is created with owner-only permissions, and removed when the listener drops. An
     /// existing path is an error rather than something to unlink: a live presenter may be serving
     /// it, and stealing its endpoint is worse than refusing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid endpoint, an unavailable address, or a failure to
+    /// initialize socket permissions or native readiness notifications.
     pub fn bind(endpoint: &str) -> io::Result<Self> {
         if let Some(address) = endpoint.strip_prefix("tcp:") {
             // Deliberately not `Endpoint::parse`: it refuses port 0, which is correct for a
@@ -59,28 +75,27 @@ impl SocketListener {
             if *parsed.ip() != std::net::Ipv4Addr::LOCALHOST {
                 return Err(invalid("TCP endpoint must use exact 127.0.0.1"));
             }
-            let listener = TcpListener::bind(parsed)?;
+            let listener = TcpListener::bind(std::net::SocketAddr::V4(parsed))?;
             let resolved = format!("tcp:{}", listener.local_addr()?);
-            return Ok(Self {
-                kind: Bound::Tcp(listener),
-                endpoint: resolved,
-            });
+            return Self::from_bound(Bound::Tcp(listener), resolved);
         }
 
         let endpoint = Endpoint::parse(endpoint)?;
         let path = endpoint
             .as_unix()
-            .expect("every endpoint without the tcp: prefix is a Unix path");
+            .ok_or_else(|| invalid("expected a Unix presenter endpoint"))?;
         #[cfg(unix)]
         {
-            let path = path.to_path_buf();
-            let listener = UnixListener::bind(&path)?;
-            owner_only(&path)?;
+            let listener = UnixListener::bind(path)?;
             let resolved = format!("unix:{}", path.display());
-            Ok(Self {
-                kind: Bound::Unix { listener, path },
-                endpoint: resolved,
-            })
+            let metadata = std::fs::symlink_metadata(path)?;
+            let bound = Bound::Unix {
+                identity: (metadata.dev(), metadata.ino()),
+                listener,
+                path: path.to_path_buf(),
+            };
+            owner_only(path)?;
+            Self::from_bound(bound, resolved)
         }
         #[cfg(not(unix))]
         {
@@ -90,6 +105,37 @@ impl SocketListener {
                 "Unix endpoints are not available on this platform",
             ))
         }
+    }
+
+    fn from_bound(kind: Bound, endpoint: String) -> io::Result<Self> {
+        #[cfg(any(unix, windows))]
+        let poll = mio::Poll::new()?;
+        #[cfg(any(unix, windows))]
+        let wake = Arc::new(mio::Waker::new(poll.registry(), mio::Token(1))?);
+        let mut listener = Self {
+            kind,
+            endpoint,
+            #[cfg(any(unix, windows))]
+            poll: std::sync::Mutex::new((poll, mio::Events::with_capacity(2))),
+            #[cfg(any(unix, windows))]
+            wake,
+        };
+        #[cfg(any(unix, windows))]
+        {
+            let source: &mut dyn mio::event::Source = match &mut listener.kind {
+                Bound::Tcp(tcp) => tcp,
+                #[cfg(unix)]
+                Bound::Unix { listener, .. } => listener,
+            };
+            listener
+                .poll
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .registry()
+                .register(source, mio::Token(0), mio::Interest::READABLE)?;
+        }
+        Ok(listener)
     }
 }
 
@@ -104,10 +150,13 @@ fn owner_only(path: &std::path::Path) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
-impl Drop for SocketListener {
+impl Drop for Bound {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Bound::Unix { path, .. } = &self.kind {
+        if let Self::Unix { path, identity, .. } = self
+            && std::fs::symlink_metadata(&*path)
+                .is_ok_and(|current| (current.dev(), current.ino()) == *identity)
+        {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -118,15 +167,48 @@ impl PresenterListener for SocketListener {
         self.endpoint.clone()
     }
 
+    #[cfg(any(unix, windows))]
+    fn shutdown_handle(&self) -> Option<ConnectionCancel> {
+        let wake = Arc::clone(&self.wake);
+        Some(ConnectionCancel::new(move || {
+            let _ = wake.wake();
+        }))
+    }
+
     fn accept(&self) -> io::Result<Transport> {
+        #[cfg(any(unix, windows))]
+        loop {
+            match self.accept_ready() {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+            let mut guard = self.poll.lock().unwrap_or_else(|e| e.into_inner());
+            let (poll, events) = &mut *guard;
+            poll.poll(events, None)?;
+            if events.iter().any(|event| event.token() == mio::Token(1)) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        self.accept_ready()
+    }
+}
+
+impl SocketListener {
+    fn accept_ready(&self) -> io::Result<Transport> {
         match &self.kind {
             Bound::Tcp(listener) => {
                 let (stream, _) = listener.accept()?;
+                #[cfg(any(unix, windows))]
+                let stream = TcpStream::from(stream);
+                stream.set_nonblocking(false)?;
                 Transport::from_tcp(stream)
             }
             #[cfg(unix)]
             Bound::Unix { listener, .. } => {
                 let (stream, _) = listener.accept()?;
+                let stream = std::os::unix::net::UnixStream::from(stream);
+                stream.set_nonblocking(false)?;
                 let reader = stream.try_clone()?;
                 let deadline = stream.try_clone()?;
                 let cancel = stream.try_clone()?;
@@ -217,6 +299,89 @@ mod tests {
             !endpoint.ends_with(":0"),
             "an ephemeral bind reports the resolved port, not the request: {endpoint}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retiring_a_replaced_listener_preserves_the_new_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("current");
+        let endpoint = format!("unix:{}", path.display());
+        let first = SocketListener::bind(&endpoint).unwrap();
+        std::fs::rename(&path, dir.path().join("old")).unwrap();
+        let second = SocketListener::bind(&endpoint).unwrap();
+        drop(first);
+        std::os::unix::net::UnixStream::connect(&path).unwrap();
+        drop(second);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn idle_tcp_shutdown_retires_accept_without_a_final_connection() {
+        use crate::presenter::{MediaConfig, VirtualVivid};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct Observed(SocketListener, mpsc::Sender<()>);
+
+        impl PresenterListener for Observed {
+            fn endpoint(&self) -> String {
+                self.0.endpoint()
+            }
+
+            fn accept(&self) -> io::Result<Transport> {
+                self.1.send(()).unwrap();
+                self.0.accept()
+            }
+
+            fn shutdown_handle(&self) -> Option<ConnectionCancel> {
+                self.0.shutdown_handle()
+            }
+        }
+
+        let socket = SocketListener::bind("tcp:127.0.0.1:0").unwrap();
+        let endpoint = socket.endpoint();
+        let (tx, rx) = mpsc::channel();
+        let presenter = VirtualVivid::start(Observed(socket, tx), MediaConfig::default()).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let start = Instant::now();
+        presenter.shutdown();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        SocketListener::bind(&endpoint).unwrap();
+        println!("idle TCP listener retired in {:?}", start.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_shutdown_releases_only_its_own_listener() {
+        use crate::presenter::{MediaConfig, VirtualVivid};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let peer = dir.path().join("peer");
+        let start = |path: &std::path::Path| {
+            let listener = SocketListener::bind(&format!("unix:{}", path.display())).unwrap();
+            VirtualVivid::start(listener, MediaConfig::default()).unwrap()
+        };
+        let presenter = start(&first);
+        let other = start(&peer);
+        std::thread::sleep(Duration::from_millis(50));
+        presenter.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while first.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!first.exists(), "idle listener survived shutdown");
+        std::os::unix::net::UnixStream::connect(peer).unwrap();
+        other.shutdown();
     }
 
     #[cfg(unix)]

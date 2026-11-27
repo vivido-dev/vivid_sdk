@@ -20,13 +20,14 @@ pub(super) fn retire(
     else {
         return Ok(());
     };
-    let key = (*context_id, *lease_id);
     let active = |state: &State| {
-        state.leases.get(&key).is_some_and(|lease| {
-            lease.active_session == Some(*session_id)
-                && lease.machine.state() == LeaseState::Active
-                && lease.machine.resume_generation().get() == *resume_generation
-        }) && state.sessions.get(session_id).is_some_and(|session| {
+        pane_leases::for_session(state, *session_id, *context_id, *lease_id).is_some_and(
+            |(_, lease)| {
+                lease.active_session == Some(*session_id)
+                    && lease.machine.state() == LeaseState::Active
+                    && lease.machine.resume_generation().get() == *resume_generation
+            },
+        ) && state.sessions.get(session_id).is_some_and(|session| {
             !session.closed && session.resume_generation == *resume_generation
         })
     };

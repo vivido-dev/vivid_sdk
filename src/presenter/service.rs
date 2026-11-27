@@ -43,11 +43,14 @@ pub(crate) mod overlay_clipboard;
 pub(crate) mod overlay_presentations;
 #[path = "overlay_tasks.rs"]
 mod overlay_tasks;
+#[path = "pane_leases.rs"]
+mod pane_leases;
 #[cfg(test)]
 #[path = "resume_race_tests.rs"]
 mod resume_race_tests;
 #[path = "resume_wait.rs"]
 mod resume_wait;
+use pane_leases::LeaseKey;
 #[path = "session_status.rs"]
 mod session_status;
 
@@ -708,7 +711,7 @@ struct SessionRuntime {
     seen_anchors: HashSet<(u64, u64)>,
     cancelled_waits: HashSet<u64>,
     pending_waits: usize,
-    lease: Option<(u64, u64)>,
+    lease: Option<LeaseKey>,
     resume_key: Secret32,
     resume_generation: u64,
     /// The interactive lane's writer, present once this session's overlay lane authenticates.
@@ -883,7 +886,7 @@ struct State {
     presenter: PresenterInstanceId,
     capabilities: HashMap<PaneId, Secret32>,
     root_nonces: HashMap<(PaneId, [u8; 32]), Instant>,
-    leases: HashMap<(u64, u64), LeaseEntry>,
+    leases: HashMap<LeaseKey, LeaseEntry>,
     metrics: HashMap<PaneId, Metrics>,
     targets: HashMap<PaneId, TargetState>,
     alternate_panes: HashSet<PaneId>,
@@ -1003,6 +1006,7 @@ pub struct VirtualVivid {
     state: Arc<Mutex<State>>,
     delivery_changed: Arc<Condvar>,
     shutdown: Arc<AtomicBool>,
+    listener_shutdown: Option<super::ConnectionCancel>,
     /// Present in pull mode, where the runtime owns the media event channel and a caller drains
     /// it with [`VirtualVivid::wait_media_event`]. Push mode keeps the caller's receiver instead.
     media_events: Mutex<Option<mpsc::Receiver<MediaEvent>>>,
@@ -1613,23 +1617,28 @@ impl VirtualVivid {
         let delivery_changed = Arc::new(Condvar::new());
         let shutdown = Arc::new(AtomicBool::new(false));
         let service = Self {
+            listener_shutdown: listener.shutdown_handle(),
             endpoint: advertised_endpoint,
             state: state.clone(),
             delivery_changed: delivery_changed.clone(),
             shutdown: shutdown.clone(),
             media_events,
         };
-        if lock(&state)
-            .config
-            .supported_profiles
-            .iter()
-            .any(|profile| {
-                matches!(
-                    profile.as_str(),
-                    registry::DESKTOP_INPUT | registry::OVERLAY_INPUT
-                )
-            })
-        {
+        let needs_maintenance = {
+            let state = lock(&state);
+            state
+                .config
+                .resource_contract
+                .as_ref()
+                .is_some_and(|contract| contract.get(Resource::ChildSessionLeases) > 0)
+                || state.config.supported_profiles.iter().any(|profile| {
+                    matches!(
+                        profile.as_str(),
+                        registry::DESKTOP_INPUT | registry::OVERLAY_INPUT
+                    )
+                })
+        };
+        if needs_maintenance {
             desktop_input::start_maintenance(state.clone(), shutdown.clone())?;
         }
         thread::Builder::new()
@@ -1671,6 +1680,9 @@ impl VirtualVivid {
     /// Incomplete handshakes retain their existing bounded deadline.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = &self.listener_shutdown {
+            handle.cancel();
+        }
         let mut state = lock(&self.state);
         desktop_input::shutdown(&mut state);
         let sessions: Vec<_> = state.sessions.keys().copied().collect();
@@ -1797,7 +1809,7 @@ impl VirtualVivid {
             .clone()
             .unwrap_or_else(|| presenter_contract(&state.config));
         let contract = definition.requested_contract.component_min(&ceiling);
-        let key = (definition.context_id, definition.lease_id);
+        let key = LeaseKey::host(definition.context_id, definition.lease_id);
         if let Some(existing) = state.leases.get(&key) {
             if existing.pane != pane || existing.definition != definition {
                 return Err(io::Error::new(
@@ -1819,31 +1831,14 @@ impl VirtualVivid {
                 descriptor,
             });
         }
-        let entry = LeaseEntry {
-            desktop_input_classes: 0,
-            pane,
-            machine: LeaseMachine::new(
-                definition.cleanup_policy,
-                definition.requested_disconnect_grace_us,
-            ),
-            definition,
-            contract,
-            revision: 1,
-            issued_at: Instant::now(),
-            active_session: None,
-            resume_key: None,
-            grace_deadline: None,
-            retry: None,
-        };
-        let ready = GatewayLeaseReady::from_entry(&entry);
-        state.leases.insert(key, entry);
+        let ready = pane_leases::insert(&mut state, key, pane, definition, contract);
         Ok(ready)
     }
 
     /// Revokes one exact lease and removes only the session and objects owned by it.
     pub fn revoke_lease(&self, context_id: u64, lease_id: u64) -> io::Result<()> {
         let mut state = lock(&self.state);
-        let key = (context_id, lease_id);
+        let key = LeaseKey::host(context_id, lease_id);
         let Some(lease) = state.leases.remove(&key) else {
             return Ok(());
         };
@@ -1999,7 +1994,7 @@ impl VirtualVivid {
         if !state.config.target.accepts_anchors() {
             return;
         }
-        let Some(session) = state.sessions.values_mut().find(|session| {
+        let Some((&owner, session)) = state.sessions.iter().find(|(_, session)| {
             !session.closed
                 && session.pane == pane
                 && session.session_tag == marker.session_tag
@@ -2008,6 +2003,24 @@ impl VirtualVivid {
             return;
         };
         let key = (marker.context_id, marker.anchor_id);
+        if marker.context_id != session.root_context {
+            return;
+        }
+        if pane_leases::check_count(&state, owner, Resource::ActiveTerminalAnchors, || {
+            session.anchors.len() + usize::from(!session.anchors.contains_key(&key))
+        })
+        .is_err()
+            || pane_leases::check_count(&state, owner, Resource::SeenTerminalAnchorIds, || {
+                session.seen_anchors.len() + usize::from(!session.seen_anchors.contains(&key))
+            })
+            .is_err()
+        {
+            return;
+        }
+        let session = state
+            .sessions
+            .get_mut(&owner)
+            .expect("checked original session");
         if session.seen_anchors.len() >= MAX_ACTIVE_ANCHORS && !session.seen_anchors.contains(&key)
         {
             return;
@@ -3982,12 +3995,16 @@ fn handle_control(
             .get(&session_id)
             .and_then(|session| session.lease);
         let expiry = if let Some(lease_key) = lease {
-            if !clean {
+            let invalid = terminal_error
+                .as_ref()
+                .is_some_and(|error| error.kind() == io::ErrorKind::InvalidData);
+            if !clean && !invalid {
                 suspend_session(&mut state, session_id, lease_key)
             } else {
                 cleanup_session(&mut state, session_id);
                 if let Some(mut lease) = state.leases.remove(&lease_key) {
                     let _ = lease.machine.confirm_transport_lost(true);
+                    pane_leases::notify(&state, lease_key, &lease, 1);
                 }
                 None
             }
@@ -4054,6 +4071,24 @@ fn retry_establishment(
         } => ((*context_id, *lease_id), *attempt_id),
         // Root authentication, and any kind this build does not know, have no lease to retry.
         _ => return None,
+    };
+    let hash = establishment_hash(preface, body);
+    let mut candidates = state
+        .leases
+        .iter()
+        .filter(|(identity, _)| identity.matches(key.0, key.1));
+    let (&first, _) = candidates.next()?;
+    let key = if candidates.next().is_none() {
+        first
+    } else {
+        state.leases.iter().find_map(|(&identity, lease)| {
+            (identity.matches(key.0, key.1)
+                && lease
+                    .retry
+                    .as_ref()
+                    .is_some_and(|retry| auth::verify_proof(&retry.transcript_hash, &hash)))
+            .then_some(identity)
+        })?
     };
     let lease = state.leases.get_mut(&key)?;
     let retry = lease.retry.as_ref()?;
@@ -4145,12 +4180,12 @@ fn establish_session(
             secret: Secret32,
         },
         Activation {
-            key: (u64, u64),
+            key: LeaseKey,
             secret: Secret32,
             attempt_id: [u8; 16],
         },
         Resume {
-            key: (u64, u64),
+            key: LeaseKey,
             secret: Secret32,
             attempt_id: [u8; 16],
             session_id: u64,
@@ -4221,8 +4256,9 @@ fn establish_session(
             attempt_id,
             ..
         } => {
-            let key = (*context_id, *lease_id);
-            let Some(lease) = state.leases.get(&key) else {
+            let Some((key, lease)) =
+                pane_leases::activation(&state, *context_id, *lease_id, activation_secret)
+            else {
                 return Err(send_fatal(
                     &writer,
                     request_id,
@@ -4262,8 +4298,9 @@ fn establish_session(
             attempt_id,
             ..
         } => {
-            let key = (*context_id, *lease_id);
-            let Some(lease) = state.leases.get(&key) else {
+            let Some((key, lease)) =
+                pane_leases::for_session(&state, *session_id, *context_id, *lease_id)
+            else {
                 return Err(send_fatal(
                     &writer,
                     request_id,
@@ -4339,7 +4376,7 @@ fn establish_session(
                 Some(lease.definition.permitted_profiles.clone()),
                 lease.contract.clone(),
                 messages::AUTHENTICATION_LEASE_ACTIVATION,
-                Some(key.0),
+                Some(key.context),
             )
         }
         Principal::Resume { key, .. } => {
@@ -4350,7 +4387,7 @@ fn establish_session(
                 Some(lease.definition.permitted_profiles.clone()),
                 lease.contract.clone(),
                 messages::AUTHENTICATION_RESUME,
-                Some(key.0),
+                Some(key.context),
             )
         }
     };
@@ -4465,6 +4502,13 @@ fn establish_session(
     let maximum = hello
         .maximum_control_body
         .min(vivid_protocol::CONTROL_MAX_RECORD_BODY);
+    let maximum = if lease_key.is_some_and(|key| key.issuer.is_some()) {
+        maximum.min(
+            u32::try_from(session_contract.get(Resource::ControlRecordBody)).unwrap_or(u32::MAX),
+        )
+    } else {
+        maximum
+    };
     let session_contract_input_limit = session_contract
         .get(Resource::InputEventsPerSecond)
         .min(1000);
@@ -4714,6 +4758,20 @@ fn establish_session(
         }
         return Err(error);
     }
+    if let Some(key) = lease_key
+        && let Some(lease) = state.leases.get(&key)
+    {
+        pane_leases::notify(
+            &state,
+            key,
+            lease,
+            if matches!(principal, Principal::Resume { .. }) {
+                3
+            } else {
+                0
+            },
+        );
+    }
     Ok((session_id, maximum))
 }
 
@@ -4750,6 +4808,8 @@ fn is_idempotent_mutation(record_type: u16) -> bool {
     matches!(
         record_type,
         messages::SET_OBSERVATION
+            | messages::CREATE_SESSION_LEASE
+            | messages::REVOKE_SESSION_LEASE
             | messages::CREATE_SURFACE
             | messages::UPDATE_SURFACE
             | messages::DESTROY_SURFACE
@@ -5403,6 +5463,15 @@ fn dispatch_control_for_connection(
         )));
     }
     let projection_revision_before = state.projection_revision;
+    if is_idempotent_mutation(record.record_type)
+        && envelope.idempotency_key.is_some()
+        && pane_leases::check_count(&state, session_id, Resource::IdempotencyEntries, || 1).is_err()
+    {
+        return Err(ControlError {
+            code: messages::ERROR_LIMIT_EXCEEDED,
+            message: "idempotency capacity is exhausted",
+        });
+    }
     let mutation_cache = if is_idempotent_mutation(record.record_type) {
         envelope.idempotency_key.map(|key| {
             (
@@ -5480,6 +5549,18 @@ fn dispatch_control_for_connection(
         }
     }
     let reply = match record.record_type {
+        messages::CREATE_SESSION_LEASE => {
+            let payload = pane_leases::create(&mut state, session_id, record.object_id, &value)?;
+            (
+                messages::SESSION_LEASE_READY,
+                record.object_id,
+                Envelope::new(request_id, payload).encode(),
+            )
+        }
+        messages::REVOKE_SESSION_LEASE => {
+            pane_leases::revoke(&mut state, session_id, record.object_id, &value)?;
+            (messages::OK, record.object_id, Ok(messages::ok(request_id)))
+        }
         messages::QUERY_SESSION => {
             let page = session_status::query(
                 &mut state,
@@ -5514,6 +5595,14 @@ fn dispatch_control_for_connection(
             if state.surfaces.contains_key(&key) {
                 return Err(ControlError::state("surface identity is already live"));
             }
+            pane_leases::check_count(&state, session_id, Resource::Surfaces, || {
+                state
+                    .surfaces
+                    .keys()
+                    .filter(|k| k.session == session_id)
+                    .count()
+                    + 1
+            })?;
             let surface =
                 SurfaceState::new(definition).map_err(|_| ControlError::bad("invalid surface"))?;
             let payload = surface_ready_payload(key, &surface);
@@ -5725,6 +5814,7 @@ fn dispatch_control_for_connection(
             if state.tracks.contains_key(&key) {
                 return Err(ControlError::state("track identity is already live"));
             }
+            pane_leases::check_track(&state, session_id, &configuration)?;
             let is_vector_scene = matches!(configuration.kind, KindConfiguration::VectorScene(_));
             if state.tracks.len() >= state.config.media.max_sources {
                 return Err(ControlError {
@@ -6076,6 +6166,14 @@ fn dispatch_control_for_connection(
             let context = begin.context_id;
             require_root_context(&state, session_id, context)?;
             let transaction = begin.transaction_id;
+            pane_leases::check_count(&state, session_id, Resource::OpenSceneTransactions, || {
+                state
+                    .transactions
+                    .keys()
+                    .filter(|k| k.0 == session_id)
+                    .count()
+                    + 1
+            })?;
             if state
                 .transactions
                 .insert((session_id, context, transaction), Vec::new())
@@ -6247,6 +6345,9 @@ fn dispatch_control_for_connection(
                         .encode(),
                 )
             } else {
+                pane_leases::check_count(&state, session_id, Resource::RegisteredWaits, || {
+                    state.sessions[&session_id].pending_waits + 1
+                })?;
                 let session = state.sessions.get_mut(&session_id).unwrap();
                 if session.pending_waits >= MAX_WAITS {
                     return Err(ControlError {
@@ -6631,6 +6732,23 @@ fn dispatch_control_for_connection(
     if let Some((key, fingerprint)) = mutation_cache {
         let cache_key = (session_id, key);
         if !state.idempotency.contains_key(&cache_key) {
+            if pane_leases::check_count(&state, session_id, Resource::IdempotencyEntries, || {
+                state
+                    .idempotency
+                    .keys()
+                    .filter(|(owner, _)| *owner == session_id)
+                    .count()
+                    + 1
+            })
+            .is_err()
+                && let Some(idx) = state
+                    .idempotency_order
+                    .iter()
+                    .position(|(owner, _)| *owner == session_id)
+                && let Some(old) = state.idempotency_order.remove(idx)
+            {
+                state.idempotency.remove(&old);
+            }
             while state.idempotency.len() >= 256 {
                 let Some(oldest) = state.idempotency_order.pop_front() else {
                     break;
@@ -6857,6 +6975,37 @@ fn handle_track(
             ));
         }
         admit_session_post_hello(&mut state, open.session_id);
+        if pane_leases::check_count(
+            &state,
+            open.session_id,
+            Resource::PendingChannelOpenAttempts,
+            || 1,
+        )
+        .is_err()
+            || pane_leases::check_count(&state, open.session_id, Resource::TrackConnections, || {
+                state
+                    .tracks
+                    .iter()
+                    .filter(|(key, entry)| {
+                        key.surface.session == open.session_id && entry.channel_writer.is_some()
+                    })
+                    .count()
+                    + 1
+            })
+            .is_err()
+        {
+            writer.write_record(
+                messages::ERROR,
+                open.track_id,
+                &protocol_error(
+                    request_id,
+                    messages::ERROR_LIMIT_EXCEEDED,
+                    true,
+                    "leased channel capacity exhausted",
+                )?,
+            )?;
+            return Err(io::Error::other("leased channel capacity exhausted"));
+        }
         let track = state
             .tracks
             .get_mut(&key)
@@ -8362,6 +8511,7 @@ fn validate_node_mutations(
             }
         }
     }
+    pane_leases::check_count(state, session_id, Resource::Nodes, || live.len())?;
     if live.len() > state.config.media.max_nodes {
         return Err(ControlError {
             code: messages::ERROR_LIMIT_EXCEEDED,
@@ -9160,6 +9310,7 @@ fn retire_pane_sessions(state: &mut State, pane: PaneId) {
 }
 
 fn cleanup_session(state: &mut State, session: u64) {
+    pane_leases::retire_children(state, session);
     cancel_overlay_host_requests(state, |key| key.producer == session);
     desktop_input::revoke(state, session, 5, true);
     state
@@ -9204,8 +9355,8 @@ fn cleanup_session(state: &mut State, session: u64) {
 fn suspend_session(
     state: &mut State,
     session_id: u64,
-    lease_key: (u64, u64),
-) -> Option<((u64, u64), u64, Instant)> {
+    lease_key: LeaseKey,
+) -> Option<(LeaseKey, u64, Instant)> {
     #[cfg(feature = "vector-render")]
     state.overlays.suspend_native(session_id);
     cancel_overlay_host_requests(state, |key| key.producer == session_id);
@@ -9287,6 +9438,9 @@ fn suspend_session(
         }
         let _ = track.state.detach();
     }
+    if let Some(lease) = state.leases.get(&lease_key) {
+        pane_leases::notify(state, lease_key, lease, 2);
+    }
     state.wake_waits();
     state
         .deliveries
@@ -9299,11 +9453,15 @@ fn suspend_session(
 
 fn spawn_lease_expiry(
     shared: Arc<Mutex<State>>,
-    lease_key: (u64, u64),
+    lease_key: LeaseKey,
     session_id: u64,
     generation: u64,
     deadline: Instant,
 ) {
+    if lease_key.issuer.is_some() {
+        // Wire-created leases share the bounded maintenance sweep, including repeat disconnects.
+        return;
+    }
     let _ = thread::Builder::new()
         .name("vivid-presenter-lease-grace".into())
         .spawn(move || {
@@ -9328,6 +9486,7 @@ fn spawn_lease_expiry(
                 cleanup_session(&mut state, session_id);
                 if let Some(mut lease) = state.leases.remove(&lease_key) {
                     let _ = lease.machine.expire();
+                    pane_leases::notify(&state, lease_key, &lease, 7);
                 }
                 advance_projection(&mut state);
             }
@@ -9335,6 +9494,7 @@ fn spawn_lease_expiry(
 }
 
 fn detach_session(state: &mut State, session: u64) {
+    pane_leases::retire_children(state, session);
     cancel_overlay_host_requests(state, |key| key.producer == session);
     desktop_input::revoke(state, session, 10, true);
     let Some(runtime) = state.sessions.get_mut(&session) else {
@@ -9584,7 +9744,7 @@ fn send_need_full_frame(key: TrackKey, track: &TrackEntry) {
     }
 }
 
-fn presenter_contract(policy: &PresenterConfig) -> ResourceContract {
+pub(super) fn presenter_contract(policy: &PresenterConfig) -> ResourceContract {
     let config = &policy.media;
     let target = policy.target.as_ref();
     let mut contract = ResourceContract::denied();
@@ -13958,6 +14118,17 @@ mod tests {
                 raster.pixels.iter().all(|byte| *byte == fill),
                 "pane {pane} captured another owner's pixels"
             );
+            let projected = presenter.projection_snapshot(&HashSet::from([pane]));
+            let backing = &projected.sources[0]
+                .retained_raster
+                .as_ref()
+                .unwrap()
+                .pixels;
+            assert_eq!(backing.len(), 16);
+            assert!(
+                Arc::ptr_eq(backing, &raster.pixels),
+                "capture duplicated the retained canvas"
+            );
             assert_eq!(layers[0].width, 80_i64 << 32);
             assert_eq!(layers[0].height, 24_i64 << 32);
         }
@@ -14171,11 +14342,11 @@ mod tests {
         wait(&|state| {
             state
                 .leases
-                .get(&(41, 9))
+                .get(&LeaseKey::host(41, 9))
                 .is_some_and(|lease| lease.machine.state() == LeaseState::Suspended)
         });
         let prior = Secret32::new(
-            *lock(&presenter.state).leases[&(41, 9)]
+            *lock(&presenter.state).leases[&LeaseKey::host(41, 9)]
                 .resume_key
                 .as_ref()
                 .unwrap()
@@ -14220,7 +14391,12 @@ mod tests {
             connection
         };
         let lost = connect();
-        wait(&|state| state.leases[&(41, 9)].machine.resume_generation() == ResumeGeneration::ONE);
+        wait(&|state| {
+            state.leases[&LeaseKey::host(41, 9)]
+                .machine
+                .resume_generation()
+                == ResumeGeneration::ONE
+        });
         // Close without reading WELCOME: the response never reaches the producer handshake.
         lost.writer().shutdown().unwrap();
         drop(lost);
@@ -14228,10 +14404,13 @@ mod tests {
         {
             let state = lock(&presenter.state);
             assert!(
-                state.leases[&(41, 9)].resume_key.is_none(),
+                state.leases[&LeaseKey::host(41, 9)].resume_key.is_none(),
                 "old resume key must be erased"
             );
-            assert_eq!(state.leases[&(41, 9)].machine.state(), LeaseState::Active);
+            assert_eq!(
+                state.leases[&LeaseKey::host(41, 9)].machine.state(),
+                LeaseState::Active
+            );
             assert!(!state.sessions[&other_id].closed);
         }
         // A changed proof is not an exact retry, even with the same identity and nonce.
@@ -14265,10 +14444,16 @@ mod tests {
             .write_record(messages::PING, 0, 0, &messages::empty(2))
             .unwrap();
         assert_eq!(repeated.read_record().unwrap().record_type, messages::PONG);
-        assert!(lock(&presenter.state).leases[&(41, 9)].retry.is_none());
+        assert!(
+            lock(&presenter.state).leases[&LeaseKey::host(41, 9)]
+                .retry
+                .is_none()
+        );
         repeated.writer().shutdown().unwrap();
         drop(repeated);
-        wait(&|state| state.leases[&(41, 9)].machine.state() == LeaseState::Suspended);
+        wait(&|state| {
+            state.leases[&LeaseKey::host(41, 9)].machine.state() == LeaseState::Suspended
+        });
         let mut stale = connect();
         let rejection = stale.read_record().unwrap();
         assert_eq!(rejection.record_type, messages::ERROR);
@@ -14276,10 +14461,16 @@ mod tests {
         let deadline = Instant::now();
         lock(&presenter.state)
             .leases
-            .get_mut(&(41, 9))
+            .get_mut(&LeaseKey::host(41, 9))
             .unwrap()
             .grace_deadline = Some(deadline);
-        spawn_lease_expiry(presenter.state.clone(), (41, 9), session_id, 1, deadline);
+        spawn_lease_expiry(
+            presenter.state.clone(),
+            LeaseKey::host(41, 9),
+            session_id,
+            1,
+            deadline,
+        );
         wait(&|state| !state.sessions.contains_key(&session_id));
         let state = lock(&presenter.state);
         assert!(state.surfaces.contains_key(&SurfaceKey {

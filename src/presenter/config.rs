@@ -272,6 +272,22 @@ impl PresenterConfig {
         config
     }
 
+    /// Allows authenticated root producers to issue bounded pane-local session leases.
+    ///
+    /// Children cannot delegate further. Transport loss may retain a child for up to ten seconds.
+    pub fn with_pane_session_leases(mut self) -> Self {
+        use vivid_protocol::resource::Resource;
+        let mut contract = self
+            .resource_contract
+            .take()
+            .unwrap_or_else(|| super::service::presenter_contract(&self));
+        contract.set(Resource::ChildSessionLeases, 4);
+        contract.set(Resource::SuspendedChildSessions, 4);
+        contract.set(Resource::DisconnectGraceUs, 10_000_000);
+        self.resource_contract = Some(contract);
+        self
+    }
+
     pub fn with_resource_contract(mut self, contract: ResourceContract) -> Self {
         self.resource_contract = Some(contract);
         self

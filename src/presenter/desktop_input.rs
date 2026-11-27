@@ -321,7 +321,7 @@ impl VirtualVivid {
         let mut state = lock(&self.state);
         let entry = state
             .leases
-            .get(&(context, lease))
+            .get(&LeaseKey::host(context, lease))
             .ok_or_else(|| invalid("lease is absent"))?;
         if classes != 0
             && (!entry
@@ -342,7 +342,7 @@ impl VirtualVivid {
         }
         state
             .leases
-            .get_mut(&(context, lease))
+            .get_mut(&LeaseKey::host(context, lease))
             .expect("checked lease")
             .desktop_input_classes = classes;
         Ok(())
@@ -791,7 +791,11 @@ pub(super) fn start_maintenance(
         .name("vivid-presenter-input".into())
         .spawn(move || {
             while !shutdown.load(Ordering::Acquire) {
-                maintain(&mut lock(&state));
+                {
+                    let mut locked = lock(&state);
+                    maintain(&mut locked);
+                    pane_leases::expire(&mut locked);
+                }
                 thread::sleep(MAINTENANCE_INTERVAL);
             }
         })?;

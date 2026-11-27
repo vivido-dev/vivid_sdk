@@ -923,7 +923,11 @@ mod tests {
         (first.cancel_handle())();
         drop(first);
         loop {
-            if lock(&presenter.state).leases[&(41, 9)].machine.state() == LeaseState::Suspended {
+            if lock(&presenter.state).leases[&crate::presenter::service::LeaseKey::host(41, 9)]
+                .machine
+                .state()
+                == LeaseState::Suspended
+            {
                 break;
             }
             assert!(Instant::now() < deadline);

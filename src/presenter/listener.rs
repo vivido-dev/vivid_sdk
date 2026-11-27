@@ -23,7 +23,19 @@ impl std::fmt::Debug for Transport {
 /// Product-provided accepted-connection listener used by the inner presenter.
 pub trait PresenterListener: Send + 'static {
     fn endpoint(&self) -> String;
+    /// Accepts a connection or reports that none is immediately available.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying listener or transport setup error.
     fn accept(&self) -> io::Result<Transport>;
+
+    /// Returns a cancellation handle for a blocking accept.
+    ///
+    /// Nonblocking product listeners can keep the default implementation.
+    fn shutdown_handle(&self) -> Option<ConnectionCancel> {
+        None
+    }
 }
 
 impl Transport {

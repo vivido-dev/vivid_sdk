@@ -11,7 +11,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-use vivid_protocol::media::{AudioPacket, VideoPacket};
+use vivid_protocol::media::{AudioPacket, RasterDeltaOperation, VideoPacket};
 use vivid_protocol::messages::LaneClass;
 use vivid_protocol::resource::{Resource, ResourceContract};
 use vivid_protocol::track::{KindConfiguration, TrackConfiguration};
@@ -119,6 +119,19 @@ fn main() -> io::Result<()> {
     run("raster 720p adaptive, noise", 20, || {
         frame_id += 1;
         adaptive.send_raster_adaptive(0, frame_id, &noise)
+    })?;
+
+    let copy = RasterDeltaOperation::Copy {
+        source_x: 0,
+        source_y: 0,
+        destination_x: 0,
+        destination_y: 1,
+        width: RASTER_WIDTH,
+        height: RASTER_HEIGHT - 1,
+    };
+    run("adaptive delta, scroll copy", 10_000, || {
+        frame_id += 1;
+        adaptive.send_raster_delta_adaptive(0, frame_id, frame_id - 1, 0, 0, &[copy])
     })?;
 
     let configuration = TrackBuilder::new(

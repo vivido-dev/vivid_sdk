@@ -153,7 +153,9 @@ fn authenticated_resume_waits_for_witnessed_control_eof_without_blocking_same_id
     first.cancel_handle()();
     wait(|| gate.entered.load(Ordering::Acquire));
     assert_eq!(
-        lock(&presenter.state).leases[&(7, 1)].machine.state(),
+        lock(&presenter.state).leases[&super::LeaseKey::host(7, 1)]
+            .machine
+            .state(),
         LeaseState::Active
     );
     let (tx, rx) = mpsc::sync_channel(1);
@@ -231,11 +233,13 @@ fn authenticated_resume_cannot_take_over_a_live_control_and_expires_with_its_han
     worker.join().unwrap();
     wait(|| lock(&presenter.state).waiting_resumes == 0);
     assert_eq!(
-        lock(&presenter.state).leases[&(7, 1)].machine.state(),
+        lock(&presenter.state).leases[&super::LeaseKey::host(7, 1)]
+            .machine
+            .state(),
         LeaseState::Active
     );
     assert_eq!(
-        lock(&presenter.state).leases[&(7, 1)]
+        lock(&presenter.state).leases[&super::LeaseKey::host(7, 1)]
             .machine
             .resume_generation(),
         ResumeGeneration::ZERO
@@ -308,8 +312,12 @@ fn opaque_lease_connection_rejects_a_retired_credential_after_suspension() {
     };
     let mut replacement = prepared(&original);
     let mut retired = prepared(&original);
-    let suspended =
-        || lock(&presenter.state).leases[&(7, 1)].machine.state() == LeaseState::Suspended;
+    let suspended = || {
+        lock(&presenter.state).leases[&super::LeaseKey::host(7, 1)]
+            .machine
+            .state()
+            == LeaseState::Suspended
+    };
     drop(original);
     wait(suspended);
 

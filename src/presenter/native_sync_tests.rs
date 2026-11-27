@@ -309,7 +309,7 @@ fn suspension_serial_exhaustion_retires_only_the_owning_lease() {
     until(|| !lock(&presenter.state).sessions.contains_key(&id));
     {
         let state = lock(&presenter.state);
-        assert!(!state.leases.contains_key(&(1, 9)));
+        assert!(!state.leases.contains_key(&super::LeaseKey::host(1, 9)));
         assert!(!state.surfaces.contains_key(&key(&a).surface));
     }
     assert!(
