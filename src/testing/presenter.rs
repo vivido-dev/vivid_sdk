@@ -145,6 +145,24 @@ pub struct ObservedBinding {
     pub state: u64,
 }
 
+impl ObservedBinding {
+    fn termination(&self, reason: u64) -> io::Result<Vec<u8>> {
+        Envelope::new(
+            0,
+            vec![
+                (0, Value::Unsigned(self.producer_epoch)),
+                (1, Value::Unsigned(self.grant_generation)),
+                (2, Value::Unsigned(self.context_id)),
+                (3, Value::Unsigned(self.surface_id)),
+                (4, Value::Unsigned(self.surface_generation)),
+                (5, Value::Unsigned(reason)),
+            ],
+        )
+        .encode()
+        .map_err(io::Error::other)
+    }
+}
+
 /// The presentation target, as the presenter's own truth rather than what a producer has read.
 #[derive(Debug, Clone, Copy)]
 struct Target {
@@ -332,19 +350,7 @@ impl TestPresenter {
             .last()
             .copied()
             .ok_or_else(|| io::Error::other("no input grant to revoke"))?;
-        let body = Envelope::new(
-            0,
-            vec![
-                (0, Value::Unsigned(binding.producer_epoch)),
-                (1, Value::Unsigned(binding.grant_generation)),
-                (2, Value::Unsigned(binding.context_id)),
-                (3, Value::Unsigned(binding.surface_id)),
-                (4, Value::Unsigned(binding.surface_generation)),
-                (5, Value::Unsigned(reason)),
-            ],
-        )
-        .encode()
-        .map_err(io::Error::other)?;
+        let body = binding.termination(reason)?;
         self.push_lane(messages::INPUT_REVOKED, binding.surface_id, &body)
     }
 
@@ -1686,6 +1692,20 @@ fn serve_interactive_lane(
                 binding.surface_id,
                 &bound,
             )?;
+            if state == 1
+                && let Some(reason) = script.state.lock().expect("script").next_reset.take()
+            {
+                let body = observed.termination(reason)?;
+                *lane_sequence += 1;
+                write_record(
+                    writer,
+                    *lane_sequence,
+                    messages::INPUT_RESET,
+                    0,
+                    binding.surface_id,
+                    &body,
+                )?;
+            }
         }
     }
     *lane_writer.lock().expect("lane writer") = None;

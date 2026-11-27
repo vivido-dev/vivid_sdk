@@ -53,6 +53,16 @@ local function raster()
     if not captured then
       error(err, 0)
     end
+    local deadline = os.time() + 3
+    err.afterClose = #running:capture_pane(PANE).layers
+    if err.afterClose > 0 then
+      local idle = vivid.connect({dry_run=true})
+      repeat
+        idle:wait_event(0.01)
+        err.afterClose = #running:capture_pane(PANE).layers
+      until err.afterClose == 0 or os.time() >= deadline
+      idle:close()
+    end
     return err
   end)
   running:close()
@@ -73,6 +83,44 @@ local function validation()
   end
   session:close()
   return result
+end
+
+local function input_reset()
+  local session = vivid.connect({ desktop = true, endpoint_control = os.getenv("VIVID_CONFORMANCE_INPUT_ENDPOINT"),
+    root_secret = os.getenv("VIVID_CONFORMANCE_INPUT_SECRET") })
+  local lane = session:open_input_lane(1)
+  local enabled = lane:set_binding({producer_epoch=1, context_id=1, surface_id=1, surface_generation=1,
+    requested_classes=vivid.INPUT_CLASS_KEYBOARD, reason=0, requested_watchdog_us=2000000})
+  local reset = lane:wait_event(2)
+  assert(reset and reset.kind == "reset", "expected input reset")
+  local disabled = lane:set_binding({producer_epoch=2, context_id=0, surface_id=0, surface_generation=0,
+    requested_classes=0, reason=1, requested_watchdog_us=0})
+  lane:close()
+  session:close()
+  return { enabled=enabled.state, classes=enabled.effective_classes,
+    reset={reset.producer_epoch, reset.grant_generation, reset.context_id, reset.surface_id, reset.surface_generation, reset.reason},
+    disabled=disabled.state, disabledClasses=disabled.effective_classes }
+end
+
+local function playback()
+  local session = vivid.connect({dry_run=true})
+  local surface = session:create_surface({logical_width=2, logical_height=2})
+  local track = session:create_track(surface, {kind="audio",sample_rate=48000, channels=1,mode=vivid.TRACK_MODE_TIMED,
+    extradata="OpusHead" .. string.char(1,1,0,0,128,187,0,0,0,0,0)})
+  local channel = session:open_track_channel(track)
+  local packet = string.char(0,0)
+  channel:send_audio(packet, {packet_id="9007199254740993", pts_us=-20000, duration_us=20000})
+  local before = session:query_track(track)
+  session:play(track, {minimum_buffer_us=20000, maximum_latency_us=100000})
+  session:pause(track)
+  session:flush(track, 1)
+  local ok, err = pcall(session.flush, session, track, 1)
+  local stale = not ok and vivid.error_info(err) ~= nil
+  session:recover_channel(track, packet)
+  local after = session:query_track(track)
+  session:close()
+  return { mode=before.mode, firstId=tostring(before.last_media_id), firstGeneration=before.channel_generation,
+    staleEpochRejected=stale, epoch=after.media_epoch, recoveredGeneration=after.channel_generation, recoveredId=tostring(after.last_media_id) }
 end
 
 -- JSON with sorted keys. Integers print exactly on every Lua, including those whose numbers are
@@ -110,4 +158,4 @@ local function encode(value)
   return "{" .. table.concat(parts, ",") .. "}"
 end
 
-io.write(encode({ constants = constants(), raster = raster(), validation = validation() }), "\n")
+io.write(encode({ constants = constants(), raster = raster(), validation = validation(), input = input_reset(), playback = playback() }), "\n")

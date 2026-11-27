@@ -154,7 +154,8 @@ pub use scene::{
     TerminalDisplay, TerminalPlacement,
 };
 pub use session::{
-    AnchorStatus, ChannelEvent, EstablishmentAttempt, Session, SessionEvent, SessionInfo,
+    AnchorStatus, ChannelEvent, EstablishmentAttempt, Session, SessionEvent, SessionEventReader,
+    SessionInfo,
 };
 pub use surface::{Surface, SurfaceStatus};
 pub use track::{

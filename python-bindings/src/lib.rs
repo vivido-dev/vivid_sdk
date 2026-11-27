@@ -6,7 +6,7 @@ mod overlay;
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use pyo3::create_exception;
@@ -87,7 +87,7 @@ impl PySession {
 /// in Rust, so a Python exception can never surface inside an accept loop. Keep it that way.
 #[pyclass(name = "Presenter", module = "vivid_sdk._native")]
 struct PyPresenter {
-    inner: Mutex<Option<VirtualVivid>>,
+    inner: Mutex<Option<Arc<VirtualVivid>>>,
     endpoint: String,
 }
 
@@ -261,7 +261,7 @@ impl PyTrackChannel {
 
 #[pyclass(name = "InputLane", module = "vivid_sdk._native")]
 struct PyInputLane {
-    inner: Mutex<Option<InputLane>>,
+    inner: Mutex<Option<Arc<InputLane>>>,
 }
 
 #[pymethods]
@@ -1381,8 +1381,10 @@ fn wait_event(
     session: PyRef<'_, PySession>,
     timeout_us: u64,
 ) -> PyResult<Option<Py<PyDict>>> {
-    let guard = lock(&session.inner, "session")?;
-    let session_ref = guard.as_ref().ok_or_else(closed_session)?;
+    let session_ref = lock(&session.inner, "session")?
+        .as_ref()
+        .ok_or_else(closed_session)?
+        .event_reader();
     let event = py
         .detach(|| session_ref.wait_event(Duration::from_micros(timeout_us)))
         .map_err(io_error)?;
@@ -1747,8 +1749,10 @@ fn channel_wait_event(
     channel: PyRef<'_, PyTrackChannel>,
     timeout_us: u64,
 ) -> PyResult<Option<Py<PyDict>>> {
-    let guard = lock(&channel.inner, "track channel")?;
-    let channel_ref = guard.as_ref().ok_or_else(closed_channel)?;
+    let channel_ref = lock(&channel.inner, "track channel")?
+        .as_ref()
+        .ok_or_else(closed_channel)?
+        .clone();
     let event = py
         .detach(|| channel_ref.wait_event(Duration::from_micros(timeout_us)))
         .map_err(io_error)?;
@@ -2056,13 +2060,14 @@ fn input_binding_status_to_pydict(py: Python<'_>, status: InputBindingStatus) ->
     dict.unbind()
 }
 
-fn input_tuple_to_pydict(py: Python<'_>, binding: &InputTuple) -> Py<PyDict> {
+fn input_tuple_to_pydict(py: Python<'_>, binding: &InputTuple) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
-    let _ = dict.set_item("producer_epoch", binding.producer_epoch.get());
-    let _ = dict.set_item("grant_generation", binding.grant_generation.get());
-    let _ = dict.set_item("context_id", binding.context_id);
-    let _ = dict.set_item("surface_id", binding.surface_id);
-    dict.unbind()
+    dict.set_item("producer_epoch", binding.producer_epoch.get())?;
+    dict.set_item("grant_generation", binding.grant_generation.get())?;
+    dict.set_item("context_id", binding.context_id)?;
+    dict.set_item("surface_id", binding.surface_id)?;
+    dict.set_item("surface_generation", binding.surface_generation.get())?;
+    Ok(dict.unbind())
 }
 
 fn input_lane_event_to_pydict(py: Python<'_>, event: InputLaneEvent) -> PyResult<Py<PyDict>> {
@@ -2080,18 +2085,18 @@ fn input_lane_event_to_pydict(py: Python<'_>, event: InputLaneEvent) -> PyResult
         }
         InputLaneEvent::Renew(renewal) => {
             dict.set_item("kind", "renew")?;
-            dict.set_item("binding", input_tuple_to_pydict(py, &renewal.binding))?;
+            dict.set_item("binding", input_tuple_to_pydict(py, &renewal.binding)?)?;
             dict.set_item("renewal_sequence", renewal.renewal_sequence)?;
             dict.set_item("watchdog_timeout_us", renewal.watchdog_timeout_us)?;
         }
         InputLaneEvent::Revoked(termination) => {
             dict.set_item("kind", "revoked")?;
-            dict.set_item("binding", input_tuple_to_pydict(py, &termination.binding))?;
+            dict.set_item("binding", input_tuple_to_pydict(py, &termination.binding)?)?;
             dict.set_item("reason", termination.reason)?;
         }
         InputLaneEvent::Reset(termination) => {
             dict.set_item("kind", "reset")?;
-            dict.set_item("binding", input_tuple_to_pydict(py, &termination.binding))?;
+            dict.set_item("binding", input_tuple_to_pydict(py, &termination.binding)?)?;
             dict.set_item("reason", termination.reason)?;
         }
         InputLaneEvent::LaneClosed { diagnostic } => {
@@ -2120,7 +2125,7 @@ fn open_input_lane(
         .detach(|| session.open_input_lane(lane_generation))
         .map_err(io_error)?;
     Ok(PyInputLane {
-        inner: Mutex::new(Some(lane)),
+        inner: Mutex::new(Some(Arc::new(lane))),
     })
 }
 
@@ -2167,10 +2172,10 @@ fn lane_wait_event(
     lane: PyRef<'_, PyInputLane>,
     timeout_us: u64,
 ) -> PyResult<Option<Py<PyDict>>> {
-    let guard = lock(&lane.inner, "input lane")?;
-    let lane_ref = guard
+    let lane_ref = lock(&lane.inner, "input lane")?
         .as_ref()
-        .ok_or_else(|| ClosedHandleError::new_err("input lane is closed"))?;
+        .ok_or_else(|| ClosedHandleError::new_err("input lane is closed"))?
+        .clone();
     match py
         .detach(|| lane_ref.wait_event(Duration::from_micros(timeout_us)))
         .map_err(io_error)?
@@ -2273,16 +2278,30 @@ fn file_drop_grant_to_pydict(
     dict.unbind()
 }
 
+type TransferShutdown = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+
 #[pyclass(name = "IncomingFileTransfer", module = "vivid_sdk._native")]
 struct PyIncomingFileTransfer {
+    shutdown: Mutex<Option<TransferShutdown>>,
     inner: Mutex<Option<IncomingFileTransfer>>,
 }
 
 #[pymethods]
 impl PyIncomingFileTransfer {
+    /// Interrupt a pending read and release the local transfer transport.
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let shutdown = lock(&self.shutdown, "file transfer shutdown")?.take();
+        py.detach(|| {
+            if let Some(shutdown) = shutdown {
+                shutdown().map_err(io_error)?;
+            }
+            lock(&self.inner, "file transfer")?.take();
+            Ok(())
+        })
+    }
     #[getter]
     fn closed(&self) -> PyResult<bool> {
-        Ok(lock(&self.inner, "file transfer")?.is_none())
+        Ok(lock(&self.shutdown, "file transfer shutdown")?.is_none())
     }
 
     fn __repr__(&self) -> PyResult<String> {
@@ -2490,6 +2509,7 @@ fn open_incoming_file_transfer(
         .detach(|| session.open_incoming_file_transfer(request))
         .map_err(io_error)?;
     Ok(PyIncomingFileTransfer {
+        shutdown: Mutex::new(Some(transfer.close_handle())),
         inner: Mutex::new(Some(transfer)),
     })
 }
@@ -2500,7 +2520,15 @@ fn read_transfer_event(
     py: Python<'_>,
     transfer: PyRef<'_, PyIncomingFileTransfer>,
 ) -> PyResult<Py<PyDict>> {
-    let mut guard = lock(&transfer.inner, "file transfer")?;
+    let mut guard = transfer.inner.try_lock().map_err(|error| match error {
+        std::sync::TryLockError::WouldBlock => io_error(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "file transfer already has a pending operation",
+        )),
+        std::sync::TryLockError::Poisoned(_) => {
+            io_error(io::Error::other("file transfer lock was poisoned"))
+        }
+    })?;
     let transfer = guard
         .as_mut()
         .ok_or_else(|| ClosedHandleError::new_err("file transfer is closed"))?;
@@ -3512,6 +3540,7 @@ where
     for<'a> T: FromPyObject<'a, 'py, Error = PyErr>,
 {
     dict.get_item(name)?
+        .filter(|value| !value.is_none())
         .map(|value| value.extract())
         .transpose()
 }
@@ -3562,7 +3591,7 @@ fn presenter_start(
         .map_err(io_error)?;
 
     Ok(PyPresenter {
-        inner: Mutex::new(Some(presenter)),
+        inner: Mutex::new(Some(Arc::new(presenter))),
         endpoint,
     })
 }
@@ -3594,7 +3623,11 @@ fn presenter_close(py: Python<'_>, presenter: PyRef<'_, PyPresenter>) -> PyResul
     let taken = lock(&presenter.inner, "presenter")?.take();
     // Dropping signals shutdown and wakes the accept and delivery waiters. Do it off the GIL: the
     // presenter's threads may be mid-write when it happens.
-    py.detach(move || drop(taken));
+    py.detach(move || {
+        if let Some(presenter) = taken {
+            presenter.shutdown();
+        }
+    });
     Ok(())
 }
 
@@ -3645,8 +3678,10 @@ fn presenter_wait_for_media(
     pane: u64,
     timeout_us: u64,
 ) -> PyResult<bool> {
-    let guard = lock(&presenter.inner, "presenter")?;
-    let value = guard.as_ref().ok_or_else(closed_presenter)?;
+    let value = lock(&presenter.inner, "presenter")?
+        .as_ref()
+        .ok_or_else(closed_presenter)?
+        .clone();
     Ok(py.detach(|| value.wait_for_retained_media(pane, Duration::from_micros(timeout_us))))
 }
 
@@ -3781,7 +3816,7 @@ fn io_error(error: io::Error) -> PyErr {
 fn presenter_lock<'a>(
     presenter: &'a PyPresenter,
     what: &'static str,
-) -> PyResult<std::sync::MutexGuard<'a, Option<VirtualVivid>>> {
+) -> PyResult<std::sync::MutexGuard<'a, Option<Arc<VirtualVivid>>>> {
     lock(&presenter.inner, what)
 }
 

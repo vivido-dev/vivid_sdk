@@ -186,12 +186,9 @@ def accept(
     """
     raw = _native.accept_file_drop(
         session,
-        dict(drop),
-        transfer_id,
-        transfer_generation,
-        maximum_record_body,
-        initial_maximum_body_bytes,
-        initial_maximum_records,
+        {**drop, "transfer_id": transfer_id, "transfer_generation": transfer_generation,
+         "maximum_record_body": maximum_record_body, "initial_maximum_body_bytes": initial_maximum_body_bytes,
+         "initial_maximum_records": initial_maximum_records},
     )
     return FileDropAccepted(**raw)
 

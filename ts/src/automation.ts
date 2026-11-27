@@ -13,7 +13,6 @@ import { once } from "node:events";
 import { native } from "./native.js";
 import { connect, type Socket } from "node:net";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
 
 /** The newline-delimited protocol vivido serves and vivida embeds. */
 export const PROTOCOL_VERSION = 2;
@@ -96,8 +95,8 @@ export function validateSessionName(name: string): string {
  * check is declined, never repaired.
  */
 function runtimeDir(product: string): string {
-  const base = process.env["XDG_RUNTIME_DIR"] ?? `${tmpdir()}/${product}-${currentUid() ?? "unknown"}`;
-  const root = join(base, product);
+  const base = process.env["XDG_RUNTIME_DIR"];
+  const root = base === undefined ? `/tmp/${product}-${currentUid() ?? "unknown"}` : join(base, product);
   let meta;
   try {
     meta = lstatSync(root);
@@ -508,7 +507,7 @@ async function discover(root: string | undefined, timeoutMs?: number): Promise<S
  */
 async function newestWindowed(root: string, timeoutMs?: number): Promise<Socket> {
   const display = process.env["WAYLAND_DISPLAY"] ?? process.env["DISPLAY"] ?? "";
-  const prefix = `Vivido-${display.replace(/\//g, "-")}-`;
+  const prefix = process.platform === "darwin" ? "Vivido-" : `Vivido-${display.replace(/\//g, "-")}-`;
   const candidates = readdirSync(root)
     .filter((name) => name.startsWith(prefix) && name.endsWith(".sock"))
     .sort()

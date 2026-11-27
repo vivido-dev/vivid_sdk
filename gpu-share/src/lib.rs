@@ -20,11 +20,15 @@ use objc2_metal::{
 use std::{
     fmt, io, ptr,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
+
+mod import;
+use import::Handoff;
+pub use import::PendingImport;
 
 #[cfg(any(test, feature = "test-util"))]
 mod test_gate;
@@ -343,6 +347,33 @@ impl Pool {
         queue: &wgpu::Queue,
         source: &wgpu::Texture,
     ) -> io::Result<Pending> {
+        self.submit_copy(device, queue, source, false)
+    }
+
+    /// Submits a copy whose exact native mapping can be imported before the producer is ready.
+    /// The GUI can prepare the returned ticket, but only a completed export can paint pixels.
+    ///
+    /// # Errors
+    /// Returns the same validation and admission errors as [`Self::begin_copy`].
+    ///
+    /// # Panics
+    /// As for [`Self::begin_copy`], all WGPU resources must share a logical device.
+    pub fn begin_importable_copy(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+    ) -> io::Result<Pending> {
+        self.submit_copy(device, queue, source, true)
+    }
+
+    fn submit_copy(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        importable: bool,
+    ) -> io::Result<Pending> {
         let size = source.size();
         let bytes = usize::try_from(size.width)
             .ok()
@@ -461,6 +492,11 @@ impl Pool {
         // The imported HAL texture retains the CoreVideo wrappers and permit
         // through GPU retirement, including abandoned or timed-out exports.
         let ready = &storage.allocation().ready;
+        let handoff = if importable {
+            Some(Handoff::new(&storage.allocation().handoff, &metal)?)
+        } else {
+            None
+        };
         let mut signal = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("vivid.shared-frame.signal"),
         });
@@ -472,6 +508,9 @@ impl Pool {
                     .and_then(|e| e.raw_command_buffer())
                     .ok_or_else(|| invalid("Metal export signal encoder unavailable"))?;
                 buffer.encodeSignalEvent_value(ProtocolObject::from_ref(&**ready), id);
+                if let Some(import) = &handoff {
+                    buffer.encodeSignalEvent_value(ProtocolObject::from_ref(&*import.signal), id);
+                }
                 Ok::<_, io::Error>(())
             })
         }?;
@@ -492,6 +531,7 @@ impl Pool {
                 width: size.width,
                 height: size.height,
                 device: metal.registryID(),
+                handoff,
                 _storage: storage,
             })),
         })
@@ -508,6 +548,13 @@ pub struct Pending {
     frame: Option<Arc<Frame>>,
 }
 impl Pending {
+    /// Returns an opaque import ticket for an importable copy. It cannot sample the image.
+    pub fn import_ticket(&self) -> Option<PendingImport> {
+        self.frame
+            .as_ref()
+            .filter(|frame| frame.handoff.is_some())
+            .map(|frame| PendingImport(frame.clone(), self.started))
+    }
     /// Waits for completion on a native worker, with the existing GPU deadline.
     ///
     /// Use for synchronous export or worker teardown; never call on the GUI thread.
@@ -515,8 +562,14 @@ impl Pending {
     /// # Errors
     /// Returns an error after consumption, GPU wait failure or deadline expiry.
     pub fn wait(mut self) -> io::Result<Arc<Frame>> {
-        self.complete(GPU_TIMEOUT.saturating_sub(self.started.elapsed()))?
-            .ok_or_else(expired)
+        loop {
+            if let Some(frame) =
+                self.complete(GPU_TIMEOUT.saturating_sub(self.started.elapsed()))?
+            {
+                return Ok(frame);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     /// Observes GPU progress without waiting, returning the completed frame once.
     ///
@@ -561,6 +614,11 @@ impl Pending {
                     "Metal export finished without its ready signal",
                 ));
             }
+            if let Some(import) = &frame.handoff
+                && !import.finish()?
+            {
+                return Ok(None);
+            }
             self.output.take();
             self.device
                 .poll(wgpu::PollType::Poll)
@@ -573,11 +631,23 @@ impl Pending {
         })();
         if result.is_err() {
             self.output.take();
-            self.frame.take();
+            self.cancel_import();
             // Expired work may already have completed while its owner was busy.
             let _ = self.device.poll(wgpu::PollType::Poll);
         }
         result
+    }
+    fn cancel_import(&mut self) {
+        if let Some(frame) = self.frame.take()
+            && let Some(import) = &frame.handoff
+        {
+            import.cancel(frame.id);
+        }
+    }
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel_import();
     }
 }
 fn expired() -> io::Error {
@@ -615,6 +685,7 @@ impl Drop for Storage {
 }
 struct Allocation {
     ready: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    handoff: OnceLock<Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>>,
     _buffer: CFRetained<CVPixelBuffer>,
     texture: CFRetained<CVMetalTexture>,
     _permit: Permit,
@@ -729,6 +800,7 @@ impl Allocation {
             ready: device
                 .newSharedEvent()
                 .ok_or_else(|| io::Error::other("Metal export event unavailable"))?,
+            handoff: OnceLock::new(),
             _buffer: buffer,
             texture,
             _permit: permit,
@@ -742,6 +814,7 @@ pub struct Frame {
     width: u32,
     height: u32,
     device: u64,
+    handoff: Option<Handoff>,
     _storage: Arc<Storage>,
 }
 impl fmt::Debug for Frame {
@@ -784,6 +857,10 @@ impl Frame {
 impl gpui::SurfaceLease for Frame {
     fn device_registry_id(&self) -> u64 {
         self.device
+    }
+    fn ready_for_sampling(&self) -> bool {
+        self._storage.reusable.load(Ordering::Acquire)
+            && self._storage.allocation().ready.signaledValue() == self.id
     }
 }
 

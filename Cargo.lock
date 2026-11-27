@@ -6421,6 +6421,7 @@ dependencies = [
 name = "vivid_gpu_share"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "gpui",
  "objc2 0.6.5",
  "objc2-core-foundation",

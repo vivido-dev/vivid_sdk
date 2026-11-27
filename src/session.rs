@@ -135,6 +135,22 @@ pub(crate) struct PendingControl {
     pub(crate) closed: AtomicBool,
 }
 
+impl PendingControl {
+    fn finish_events(&self, diagnostic: &str) {
+        let mut events = self
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            events.clear();
+            events.push_back(SessionEvent::ConnectionClosed {
+                diagnostic: diagnostic.to_owned(),
+            });
+        }
+        self.events_ready.notify_all();
+    }
+}
+
 pub(crate) struct PendingInput {
     pub(crate) overlay_receipts: Mutex<
         HashMap<vivid_protocol::overlay::wire::Submission, Arc<crate::input::OverlayCompletion>>,
@@ -267,6 +283,58 @@ impl SessionLifecycle {
     }
 }
 
+/// A read-only consumer of the session event queue. Waiting does not keep its transport open.
+pub struct SessionEventReader(EventSource);
+
+type OfflineEnd = (Mutex<bool>, Condvar);
+enum EventSource {
+    Live(Arc<PendingControl>),
+    Offline(Arc<OfflineEnd>),
+}
+
+impl SessionEventReader {
+    /// Wait for the next event, the deadline, or closure of the session.
+    ///
+    /// # Errors
+    /// Reports an out-of-range timeout or poisoned event queue.
+    pub fn wait_event(&self, timeout: Duration) -> io::Result<Option<SessionEvent>> {
+        match &self.0 {
+            EventSource::Live(pending) => {
+                let mut events = lock(&pending.events, "control event queue")?;
+                let deadline = Instant::now()
+                    .checked_add(timeout)
+                    .ok_or_else(|| crate::invalid_input("event timeout is out of range"))?;
+                loop {
+                    if let Some(event) = events.pop_front() {
+                        return Ok(Some(event));
+                    }
+                    // The reader clears the queue and pushes `ConnectionClosed` before it sets
+                    // this, so a closed session still delivers its final event above.
+                    if pending.closed.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return Ok(None);
+                    };
+                    let (guard, _) = pending
+                        .events_ready
+                        .wait_timeout(events, remaining)
+                        .map_err(|_| invalid_data("control event queue lock was poisoned"))?;
+                    events = guard;
+                }
+            }
+            EventSource::Offline(ended) => {
+                let closed = lock(&ended.0, "offline session")?;
+                let _wait = ended
+                    .1
+                    .wait_timeout_while(closed, timeout, |closed| !*closed)
+                    .map_err(|_| invalid_data("offline session lock was poisoned"))?;
+                Ok(None)
+            }
+        }
+    }
+}
+
 pub(crate) enum ControlPlane {
     Live {
         writer: ConnectionWriter,
@@ -274,6 +342,7 @@ pub(crate) enum ControlPlane {
     },
     Offline {
         connection: Mutex<Connection>,
+        ended: Arc<OfflineEnd>,
     },
 }
 
@@ -297,7 +366,7 @@ impl ControlPlane {
         file_reply: Option<(Duration, u16)>,
     ) -> io::Result<Option<Record>> {
         match self {
-            Self::Offline { connection } => {
+            Self::Offline { connection, .. } => {
                 lock(connection, "offline control connection")?.write_record(
                     record_type,
                     0,
@@ -387,39 +456,16 @@ impl ControlPlane {
         }
     }
 
-    pub(crate) fn wait_event(&self, timeout: Duration) -> io::Result<Option<SessionEvent>> {
+    fn event_reader(&self) -> SessionEventReader {
         match self {
-            Self::Live { pending, .. } => {
-                let mut events = lock(&pending.events, "control event queue")?;
-                let deadline = Instant::now()
-                    .checked_add(timeout)
-                    .ok_or_else(|| crate::invalid_input("event timeout is out of range"))?;
-                loop {
-                    if let Some(event) = events.pop_front() {
-                        return Ok(Some(event));
-                    }
-                    // The reader clears the queue and pushes `ConnectionClosed` before it sets
-                    // this, so a closed session still delivers its final event above.
-                    if pending.closed.load(Ordering::Acquire) {
-                        return Ok(None);
-                    }
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                        return Ok(None);
-                    };
-                    let (guard, _) = pending
-                        .events_ready
-                        .wait_timeout(events, remaining)
-                        .map_err(|_| invalid_data("control event queue lock was poisoned"))?;
-                    events = guard;
-                }
-            }
-            // A dry-run session has no reader and will never produce an event. Waiting out the
-            // timeout keeps a caller's event loop honest instead of turning it into a spin.
-            Self::Offline { .. } => {
-                thread::sleep(timeout);
-                Ok(None)
-            }
+            Self::Live { pending, .. } => SessionEventReader(EventSource::Live(pending.clone())),
+            Self::Offline { ended, .. } => SessionEventReader(EventSource::Offline(ended.clone())),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_event(&self, timeout: Duration) -> io::Result<Option<SessionEvent>> {
+        self.event_reader().wait_event(timeout)
     }
 }
 
@@ -588,7 +634,7 @@ impl Session {
             if let Some((writer, pending)) = &control {
                 // Wake request waiters directly; cancelling transport I/O need not synchronously
                 // finish the control reader (in particular on Windows).
-                pending.closed.store(true, Ordering::Release);
+                pending.finish_events("Vivid session cancelled");
                 if let Ok(mut requests) = pending.requests.lock() {
                     for (_, sender) in requests.drain() {
                         let _ = sender.send(Err("Vivid session cancelled".to_owned()));
@@ -920,6 +966,7 @@ impl Session {
         Ok(Self {
             control: ControlPlane::Offline {
                 connection: Mutex::new(connection),
+                ended: Arc::default(),
             },
             lifecycle: Arc::new(SessionLifecycle::new()),
             endpoints: Endpoints {
@@ -973,6 +1020,11 @@ impl Session {
         self.control.take_event()
     }
 
+    /// Obtain a reader that can wait concurrently with local close or disconnect.
+    pub fn event_reader(&self) -> SessionEventReader {
+        self.control.event_reader()
+    }
+
     /// Take the next session event, waiting up to `timeout` for one to arrive.
     ///
     /// Returns `None` when the timeout elapses with no event, and `None` once the session has
@@ -983,7 +1035,7 @@ impl Session {
     /// The wait is bounded by `timeout` even when the session is closing, so a caller holding a
     /// cancellation flag always regains control.
     pub fn wait_event(&self, timeout: Duration) -> io::Result<Option<SessionEvent>> {
-        self.control.wait_event(timeout)
+        self.event_reader().wait_event(timeout)
     }
 
     /// Close the session lifecycle without a `GOODBYE` round trip.
@@ -1137,8 +1189,16 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let ControlPlane::Live { writer, .. } = &self.control {
-            let _ = writer.shutdown();
+        match &self.control {
+            ControlPlane::Live { writer, .. } => {
+                let _ = writer.shutdown();
+            }
+            ControlPlane::Offline { ended, .. } => {
+                if let Ok(mut closed) = ended.0.lock() {
+                    *closed = true;
+                    ended.1.notify_all();
+                }
+            }
         }
         if !self.closed {
             // Dropping is cancellation/unclean loss, not a clean GOODBYE. This is intentional:
@@ -1381,14 +1441,7 @@ pub(crate) fn spawn_control_reader(
             // for it is a moment away from being stored.
             lifecycle.close(CloseCause::Lost, &message);
             let _ = writer.shutdown();
-            pending.closed.store(true, Ordering::Release);
-            if let Ok(mut events) = pending.events.lock() {
-                events.clear();
-                events.push_back(SessionEvent::ConnectionClosed {
-                    diagnostic: message.clone(),
-                });
-            }
-            pending.events_ready.notify_all();
+            pending.finish_events(&message);
             if let Ok(mut requests) = pending.requests.lock() {
                 for (_, sender) in requests.drain() {
                     let _ = sender.send(Err(message.clone()));

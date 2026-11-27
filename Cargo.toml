@@ -194,6 +194,11 @@ harness = false
 required-features = ["native-media"]
 
 [[example]]
+name = "conformance-input-host"
+path = "conformance/input_host.rs"
+required-features = ["testing"]
+
+[[example]]
 name = "conformance"
 path = "examples/rust/conformance.rs"
 required-features = ["presenter"]

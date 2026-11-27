@@ -28,6 +28,8 @@ pub enum Fault {
     StallFlow { track_id: u64 },
     /// Narrow every input grant to exclude these classes.
     DenyInputClasses { classes: u64 },
+    /// Send INPUT_RESET immediately after the next enabled binding is acknowledged.
+    ResetNextInputGrant { reason: u64 },
     /// Refuse to advance the target beyond this generation.
     FreezeTarget,
 }
@@ -41,6 +43,7 @@ pub(crate) struct ScriptState {
     close_after: HashMap<u64, u64>,
     stalled: Vec<u64>,
     denied_classes: u64,
+    pub(super) next_reset: Option<u64>,
     frozen_target: bool,
 }
 
@@ -100,6 +103,7 @@ impl ScriptState {
                 }
             }
             Fault::DenyInputClasses { classes } => self.denied_classes |= classes,
+            Fault::ResetNextInputGrant { reason } => self.next_reset = Some(reason),
             Fault::FreezeTarget => self.frozen_target = true,
         }
     }

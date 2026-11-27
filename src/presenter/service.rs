@@ -3447,9 +3447,14 @@ impl VirtualVivid {
     /// know when there is something to capture, and a bounded condvar wait is strictly better than
     /// the polling loop it would otherwise write.
     pub fn wait_for_retained_media(&self, pane: PaneId, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return false;
+        };
         let mut state = lock(&self.state);
         loop {
+            if self.shutdown.load(Ordering::Acquire) {
+                return false;
+            }
             if state.tracks.iter().any(|(key, track)| {
                 has_retained_media(track)
                     && state

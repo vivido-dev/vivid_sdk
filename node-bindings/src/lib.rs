@@ -315,10 +315,12 @@ fn session_info(info: &vivid_sdk::SessionInfo) -> SessionInfoPayload {
 /// One session event, flattened by `kind`; only the fields the variant carries are set.
 #[napi(object)]
 pub struct SessionEventPayload {
+    pub declared_length: Option<BigInt>,
+    pub suggested_name: Option<String>,
     pub kind: String,
     pub context_id: Option<f64>,
     pub anchor_id: Option<f64>,
-    pub object_id: Option<f64>,
+    pub object_id: Option<Either<BigInt, f64>>,
     pub record_type: Option<f64>,
     pub diagnostic: Option<String>,
     pub payload: Option<PayloadPayload>,
@@ -431,6 +433,8 @@ fn push_raw(raw: &mut Vec<PayloadRaw>, key: u64, value: &Value) -> Result<()> {
 fn session_event(event: vivid_sdk::SessionEvent) -> Result<SessionEventPayload> {
     use vivid_sdk::SessionEvent as E;
     let mut out = SessionEventPayload {
+        declared_length: None,
+        suggested_name: None,
         kind: String::new(),
         context_id: None,
         anchor_id: None,
@@ -444,7 +448,7 @@ fn session_event(event: vivid_sdk::SessionEvent) -> Result<SessionEventPayload> 
         E::PlaybackHold(hold) => {
             out.kind = "playbackHold".into();
             out.hold = Some(playback_hold_payload(&hold));
-            out.object_id = Some(hold.surface_id as f64);
+            out.object_id = Some(js_id(hold.surface_id));
             out.payload = Some(payload_payload(
                 &hold.payload().map_err(io::Error::from).map_err(io_error)?,
             )?);
@@ -475,21 +479,23 @@ fn session_event(event: vivid_sdk::SessionEvent) -> Result<SessionEventPayload> 
         }
         E::TrackLost { object_id, payload } => {
             out.kind = "trackLost".into();
-            out.object_id = Some(object_id as f64);
+            out.object_id = Some(js_id(object_id));
             out.payload = Some(payload_payload(&payload)?);
         }
         E::ContextChanged { object_id, payload } => {
             out.kind = "contextChanged".into();
-            out.object_id = Some(object_id as f64);
+            out.object_id = Some(js_id(object_id));
             out.payload = Some(payload_payload(&payload)?);
         }
         E::FileDropOffered(offer) => {
             out.kind = "fileDropOffered".into();
-            out.object_id = Some(offer.binding.drop_id as f64);
+            out.declared_length = Some(offer.declared_length.into());
+            out.suggested_name = Some(offer.suggested_name);
+            out.object_id = Some(js_id(offer.binding.drop_id));
         }
         E::FileDropCancelled(cancel) => {
             out.kind = "fileDropCancelled".into();
-            out.object_id = Some(cancel.binding.drop_id as f64);
+            out.object_id = Some(js_id(cancel.binding.drop_id));
         }
         E::Other {
             record_type,
@@ -498,7 +504,7 @@ fn session_event(event: vivid_sdk::SessionEvent) -> Result<SessionEventPayload> 
         } => {
             out.kind = "other".into();
             out.record_type = Some(record_type as f64);
-            out.object_id = Some(object_id as f64);
+            out.object_id = Some(js_id(object_id));
             out.payload = Some(payload_payload(&payload)?);
         }
         E::ConnectionClosed { diagnostic } => {
@@ -597,10 +603,11 @@ impl Session {
         let timeout = duration_ms(timeout_ms, "timeoutMs")?;
         let inner = Arc::clone(&self.inner);
         blocking(move || {
-            let guard = locked(&inner, "session")?;
-            guard
+            let reader = locked(&inner, "session")?
                 .as_ref()
                 .ok_or_else(closed_session)?
+                .event_reader();
+            reader
                 .wait_event(timeout)
                 .map_err(io_error)?
                 .map(session_event)
@@ -1413,6 +1420,15 @@ pub struct TrackChannel {
 }
 
 // Keep safe-number callers working and preserve all 64 bits for bigint callers.
+/// Keep existing small numeric IDs while preserving the full wire identity on wider values.
+fn js_id(value: u64) -> Either<BigInt, f64> {
+    if value < 1_u64 << 53 {
+        Either::B(value as f64)
+    } else {
+        Either::A(value.into())
+    }
+}
+
 fn wide_u64(value: &Either<BigInt, f64>, name: &str) -> Result<u64> {
     match value {
         Either::A(integer) => bigint_u64(integer, name),
@@ -1738,10 +1754,11 @@ impl TrackChannel {
         let timeout = duration_ms(timeout_ms, "timeoutMs")?;
         let inner = Arc::clone(&self.inner);
         blocking(move || {
-            let guard = locked(&inner, "track channel")?;
-            guard
+            let reader = locked(&inner, "track channel")?
                 .as_ref()
                 .ok_or_else(closed_channel)?
+                .clone();
+            reader
                 .wait_event(timeout)
                 .map_err(io_error)?
                 .map(channel_event)
@@ -2596,7 +2613,7 @@ fn input_lane_event(event: InputLaneEvent) -> Result<InputLaneEventPayload> {
 
 #[napi]
 pub struct InputLane {
-    inner: Arc<Mutex<Option<InputLane_>>>,
+    inner: Arc<Mutex<Option<Arc<InputLane_>>>>,
 }
 
 type InputLane_ = vivid_sdk::InputLane;
@@ -2667,10 +2684,11 @@ impl InputLane {
         let timeout = duration_ms(timeout_ms, "timeoutMs")?;
         let inner = Arc::clone(&self.inner);
         blocking(move || {
-            let guard = locked(&inner, "input lane")?;
-            guard
+            let reader = locked(&inner, "input lane")?
                 .as_ref()
                 .ok_or_else(|| tagged(CLOSED, "input lane is closed"))?
+                .clone();
+            reader
                 .wait_event(timeout)
                 .map_err(io_error)?
                 .map(input_lane_event)
@@ -2703,7 +2721,7 @@ impl Session {
             session
                 .open_input_lane(lane_generation)
                 .map(|lane| InputLane {
-                    inner: Arc::new(Mutex::new(Some(lane))),
+                    inner: Arc::new(Mutex::new(Some(Arc::new(lane)))),
                 })
                 .map_err(io_error)
         })
@@ -2786,12 +2804,12 @@ pub struct FileDropTupleSpec {
     pub context_id: f64,
     pub surface_id: f64,
     pub surface_generation: f64,
-    pub drop_id: f64,
+    pub drop_id: Either<BigInt, f64>,
 }
 
 #[napi(object)]
 pub struct FileDropAcceptedPayload {
-    pub drop_id: f64,
+    pub drop_id: Either<BigInt, f64>,
     pub transfer_id: f64,
     pub transfer_generation: f64,
     pub open_timeout_us: f64,
@@ -2807,7 +2825,7 @@ pub struct FileTransferAdvancedPayload {
 
 #[napi(object)]
 pub struct FileDropStatusPayload {
-    pub drop_id: f64,
+    pub drop_id: Either<BigInt, f64>,
     pub state: f64,
     pub transfer_id: f64,
     pub generation: f64,
@@ -2832,11 +2850,24 @@ fn tuple_from_spec(spec: &FileDropTupleSpec) -> Result<FileDropTuple> {
             Some(spec.surface_generation),
             "surfaceGeneration",
         )?),
-        drop_id: opt_u64(Some(spec.drop_id), "dropId")?,
+        drop_id: wide_u64(&spec.drop_id, "dropId")?,
     })
 }
 
 fn binding_from_spec(spec: FileDropBindingSpec) -> Result<FileDropBinding> {
+    // A disable carries zero limits. Explicit invalid values still fail conversion.
+    let limit = |value: Option<f64>, name, default| {
+        value
+            .map(|number| opt_u64(Some(number), name))
+            .transpose()
+            .map(|number| {
+                number.unwrap_or(if spec.destination.is_some() {
+                    default
+                } else {
+                    0
+                })
+            })
+    };
     Ok(FileDropBinding {
         producer_epoch: vivid_protocol::revision::FileDropEpoch::new(opt_u64(
             Some(spec.producer_epoch),
@@ -2856,14 +2887,19 @@ fn binding_from_spec(spec: FileDropBindingSpec) -> Result<FileDropBinding> {
             ),
         },
         maximum_file_bytes: opt_u64(Some(spec.maximum_file_bytes), "maximumFileBytes")?,
-        maximum_pending_offers: opt_u64(spec.maximum_pending_offers, "maximumPendingOffers")
-            .unwrap_or(8),
-        maximum_active_transfers: opt_u64(spec.maximum_active_transfers, "maximumActiveTransfers")
-            .unwrap_or(4),
+        maximum_pending_offers: limit(spec.maximum_pending_offers, "maximumPendingOffers", 8)?,
+        maximum_active_transfers: limit(
+            spec.maximum_active_transfers,
+            "maximumActiveTransfers",
+            4,
+        )?,
         maximum_record_body: unsigned::<u32>(Some(spec.maximum_record_body), "maximumRecordBody")?,
-        acceptance_timeout_us: opt_u64(spec.acceptance_timeout_us, "acceptanceTimeoutUs")
-            .unwrap_or(20_000_000),
-        idle_timeout_us: opt_u64(spec.idle_timeout_us, "idleTimeoutUs").unwrap_or(5_000_000),
+        acceptance_timeout_us: limit(
+            spec.acceptance_timeout_us,
+            "acceptanceTimeoutUs",
+            20_000_000,
+        )?,
+        idle_timeout_us: limit(spec.idle_timeout_us, "idleTimeoutUs", 5_000_000)?,
     })
 }
 
@@ -2871,7 +2907,7 @@ fn binding_from_spec(spec: FileDropBindingSpec) -> Result<FileDropBinding> {
 pub struct FileTransferAdvanceSpec {
     pub context_id: f64,
     pub surface_id: f64,
-    pub drop_id: f64,
+    pub drop_id: Either<BigInt, f64>,
     pub transfer_id: f64,
     pub expected_generation: f64,
     pub new_generation: f64,
@@ -2887,7 +2923,7 @@ pub struct IncomingFileTransferSpec {
     pub producer_epoch: f64,
     pub grant_generation: f64,
     pub surface_generation: f64,
-    pub drop_id: f64,
+    pub drop_id: Either<BigInt, f64>,
     pub transfer_id: f64,
     pub transfer_generation: f64,
     pub resume_offset: Option<f64>,
@@ -2948,16 +2984,34 @@ fn transfer_event(event: IncomingFileTransferEvent) -> TransferEventPayload {
     }
 }
 
+type TransferShutdown = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+
 #[napi]
 pub struct IncomingFileTransfer {
+    shutdown: Mutex<Option<TransferShutdown>>,
     inner: Arc<Mutex<Option<vivid_sdk::IncomingFileTransfer>>>,
 }
 
 #[napi]
 impl IncomingFileTransfer {
+    /// Interrupt a pending read and release the local transfer transport.
+    #[napi]
+    pub async fn close(&self) -> Result<()> {
+        let shutdown = locked(&self.shutdown, "file transfer shutdown")?.take();
+        let inner = Arc::clone(&self.inner);
+        blocking(move || {
+            if let Some(shutdown) = shutdown {
+                shutdown().map_err(io_error)?;
+            }
+            locked(&inner, "file transfer")?.take();
+            Ok(())
+        })
+        .await
+    }
+
     #[napi(getter, js_name = "closed")]
     pub fn closed(&self) -> Result<bool> {
-        Ok(locked(&self.inner, "file transfer")?.is_none())
+        Ok(locked(&self.shutdown, "file transfer shutdown")?.is_none())
     }
 
     /// Read the next transfer event on a worker thread. Bound the socket with
@@ -2966,7 +3020,15 @@ impl IncomingFileTransfer {
     pub async fn read_event(&self) -> Result<TransferEventPayload> {
         let inner = Arc::clone(&self.inner);
         blocking(move || {
-            let mut guard = locked(&inner, "file transfer")?;
+            let mut guard = inner.try_lock().map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => io_error(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "file transfer already has a pending operation",
+                )),
+                std::sync::TryLockError::Poisoned(_) => {
+                    io_error(io::Error::other("file transfer lock was poisoned"))
+                }
+            })?;
             let transfer = guard
                 .as_mut()
                 .ok_or_else(|| tagged(CLOSED, "file transfer is closed"))?;
@@ -3122,7 +3184,7 @@ impl Session {
                 .accept_file_drop(acceptance, &RequestMetadata::default())
                 .map_err(io_error)?;
             Ok(FileDropAcceptedPayload {
-                drop_id: accepted.drop_id as f64,
+                drop_id: js_id(accepted.drop_id),
                 transfer_id: accepted.transfer_id as f64,
                 transfer_generation: accepted.transfer_generation.get() as f64,
                 open_timeout_us: accepted.open_timeout_us as f64,
@@ -3157,7 +3219,7 @@ impl Session {
         let advance = AdvanceFileTransfer {
             context_id: opt_u64(Some(spec.context_id), "contextId")?,
             surface_id: opt_u64(Some(spec.surface_id), "surfaceId")?,
-            drop_id: opt_u64(Some(spec.drop_id), "dropId")?,
+            drop_id: wide_u64(&spec.drop_id, "dropId")?,
             transfer_id: opt_u64(Some(spec.transfer_id), "transferId")?,
             expected_generation: vivid_protocol::revision::FileTransferGeneration::new(opt_u64(
                 Some(spec.expected_generation),
@@ -3189,9 +3251,12 @@ impl Session {
     }
 
     #[napi(ts_return_type = "Promise<FileDropStatusPayload>")]
-    pub async fn query_file_drop(&self, drop_id: f64) -> Result<FileDropStatusPayload> {
+    pub async fn query_file_drop(
+        &self,
+        drop_id: Either<BigInt, f64>,
+    ) -> Result<FileDropStatusPayload> {
         let query = QueryFileDrop {
-            drop_id: opt_u64(Some(drop_id), "dropId")?,
+            drop_id: wide_u64(&drop_id, "dropId")?,
         };
         let inner = Arc::clone(&self.inner);
         blocking(move || {
@@ -3201,7 +3266,7 @@ impl Session {
                 .query_file_drop(query, &RequestMetadata::default())
                 .map_err(io_error)?;
             Ok(FileDropStatusPayload {
-                drop_id: status.drop_id as f64,
+                drop_id: js_id(status.drop_id),
                 state: status.state as u64 as f64,
                 transfer_id: status.transfer_id as f64,
                 generation: status.generation.get() as f64,
@@ -3234,7 +3299,7 @@ impl Session {
                 Some(spec.surface_generation),
                 "surfaceGeneration",
             )?),
-            drop_id: opt_u64(Some(spec.drop_id), "dropId")?,
+            drop_id: wide_u64(&spec.drop_id, "dropId")?,
             transfer_id: opt_u64(Some(spec.transfer_id), "transferId")?,
             transfer_generation: vivid_protocol::revision::FileTransferGeneration::new(opt_u64(
                 Some(spec.transfer_generation),
@@ -3256,6 +3321,7 @@ impl Session {
             session
                 .open_incoming_file_transfer(request)
                 .map(|transfer| IncomingFileTransfer {
+                    shutdown: Mutex::new(Some(transfer.close_handle())),
                     inner: Arc::new(Mutex::new(Some(transfer))),
                 })
                 .map_err(io_error)
@@ -4227,7 +4293,7 @@ pub struct PresenterStartOptions {
 
 #[napi]
 pub struct Presenter {
-    inner: Arc<Mutex<Option<VirtualVivid>>>,
+    inner: Arc<Mutex<Option<Arc<VirtualVivid>>>>,
 }
 
 #[napi(object)]
@@ -4377,12 +4443,11 @@ impl Presenter {
         let timeout = duration_ms(timeout_ms, "timeoutMs")?;
         let inner = Arc::clone(&self.inner);
         blocking(move || {
-            let guard = locked(&inner, "presenter")?;
-            let waited = guard
+            let presenter = locked(&inner, "presenter")?
                 .as_ref()
                 .ok_or_else(closed_presenter)?
-                .wait_for_retained_media(pane, timeout);
-            Ok(waited)
+                .clone();
+            Ok(presenter.wait_for_retained_media(pane, timeout))
         })
         .await
     }
@@ -4510,7 +4575,7 @@ impl Presenter {
         // Dropping on a worker matches the Python binding: the presenter's threads may be
         // mid-write, and the JS thread must not wait on them.
         blocking(move || {
-            drop(presenter);
+            presenter.shutdown();
             Ok(())
         })
         .await
@@ -4811,7 +4876,7 @@ impl Presenter {
     }
 }
 
-/// The Python binding reads the presenter behind `Mutex<Option<VirtualVivid>>` from multiple
+/// The Python binding reads the presenter behind `Mutex<Option<Arc<VirtualVivid>>>` from multiple
 /// threads by locking; here the same lock guards it, and the unsafe exists only to move an
 /// `Arc`-shared view of that same mutex into a worker. `VirtualVivid` is `Send + Sync` — its
 /// state is a mutex-protected runtime with its own threads.
@@ -4864,7 +4929,7 @@ pub async fn presenter_start(options: PresenterStartOptions) -> Result<Presenter
         };
         VirtualVivid::start_configured(listener, config, None)
             .map(|inner| Presenter {
-                inner: Arc::new(Mutex::new(Some(inner))),
+                inner: Arc::new(Mutex::new(Some(Arc::new(inner)))),
             })
             .map_err(io_error)
     })

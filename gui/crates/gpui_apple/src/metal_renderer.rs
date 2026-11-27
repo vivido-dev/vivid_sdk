@@ -1559,6 +1559,9 @@ impl MetalRenderer {
                     lease.device_registry_id() == self.device.registryID(),
                     "surface belongs to another Metal device"
                 );
+                if !lease.ready_for_sampling() {
+                    continue;
+                }
             }
             if pixel_format == kCVPixelFormatType_32BGRA
                 || pixel_format == kCVPixelFormatType_32RGBA

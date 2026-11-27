@@ -6,7 +6,7 @@
  * Nothing here injects input; a lane only reports what arrived.
  */
 
-import { call, callSync, native } from "./native.js";
+import { ClosedHandleError, call, callSync, native } from "./native.js";
 import type { Session } from "./index.js";
 import type { NativeInputLane } from "./native-types.js";
 import { MAX_WATCHDOG_US } from "./constants.js";
@@ -99,13 +99,19 @@ export class InputLane {
     return (await call(this.raw.waitEvent(timeoutMs))) as InputLaneEvent | null;
   }
 
-  /** Iterate lane events until it closes or the signal aborts. */
+  /** Iterate until the idle timeout, closure, or abort signal. */
   async *events(
     options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
   ): AsyncGenerator<InputLaneEvent> {
     const timeoutMs = options.timeoutMs ?? DEFAULT_LANE_WAIT_MS;
     while (options.signal?.aborted !== true) {
-      const event = await this.waitEvent(timeoutMs);
+      let event: InputLaneEvent | null;
+      try {
+        event = await this.waitEvent(timeoutMs);
+      } catch (error) {
+        if (error instanceof ClosedHandleError) return;
+        throw error;
+      }
       if (event === null || event.kind === "lane_closed") {
         return;
       }

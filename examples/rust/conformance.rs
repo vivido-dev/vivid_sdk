@@ -10,6 +10,9 @@
 //! cargo run --example conformance --features presenter
 //! ```
 
+#[path = "../../conformance/live.rs"]
+mod live;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -30,10 +33,22 @@ const PIXELS: [u8; 16] = [
 const PANE: u64 = 1;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--live") {
+        println!("{}", live::run().expect("live lease and transfer scenario"));
+        return;
+    }
     let mut report: BTreeMap<&str, String> = BTreeMap::new();
     report.insert("constants", constants());
     report.insert("raster", raster());
     report.insert("validation", validation());
+    report.insert(
+        "input",
+        input().expect("desktop input scenario").to_string(),
+    );
+    report.insert(
+        "playback",
+        playback().expect("timed playback scenario").to_string(),
+    );
     let body = report
         .iter()
         .map(|(key, value)| format!("  {key:?}: {value}"))
@@ -152,10 +167,16 @@ fn raster() -> String {
     };
 
     let _ = channel.eos();
-    let _ = session.close();
+    session.close().expect("goodbye");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !presenter.capture_pane(PANE, 0).layers.is_empty() && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let after = presenter.capture_pane(PANE, 0).layers.len();
 
     format!(
-        "{{\"retained\":{retained},\"layers\":{},\"skipped\":{},\"contentKind\":{kind:?},\"pixels\":[{}]}}",
+        "{{\"afterClose\":{after},\"retained\":{retained},\"layers\":{},\"skipped\":{},\"contentKind\":{kind:?},\"pixels\":[{}]}}",
         capture.layers.len(),
         capture.skipped.len(),
         pixels
@@ -180,4 +201,98 @@ fn validation() -> String {
         "oversizedRasterWidth": rejected(8193),
     })
     .to_string()
+}
+
+fn input() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use vivid_protocol::revision::{InputEpoch, SurfaceGeneration};
+    use vivid_sdk::{INPUT_CLASS_KEYBOARD, InputBinding, InputLaneEvent};
+
+    let session = Session::connect(ProducerConfig {
+        endpoint_control: Some(std::env::var("VIVID_CONFORMANCE_INPUT_ENDPOINT")?),
+        authentication: ProducerAuthentication::root_hex(&std::env::var(
+            "VIVID_CONFORMANCE_INPUT_SECRET",
+        )?)?,
+        ..ProducerConfig::desktop()
+    })?;
+    let lane = session.open_input_lane(1)?;
+    let enabled = lane.set_binding(&InputBinding {
+        producer_epoch: InputEpoch::new(1),
+        context_id: 1,
+        surface_id: 1,
+        surface_generation: SurfaceGeneration::new(1),
+        requested_classes: INPUT_CLASS_KEYBOARD,
+        reason: 0,
+        requested_watchdog_us: 2_000_000,
+    })?;
+    let Some(InputLaneEvent::Reset(reset)) = lane.wait_event(Duration::from_secs(2))? else {
+        return Err("expected input reset".into());
+    };
+    let disabled = lane.set_binding(&InputBinding {
+        producer_epoch: InputEpoch::new(2),
+        context_id: 0,
+        surface_id: 0,
+        surface_generation: SurfaceGeneration::ZERO,
+        requested_classes: 0,
+        reason: 1,
+        requested_watchdog_us: 0,
+    })?;
+    lane.close()?;
+    session.close()?;
+    let tuple = reset.binding;
+    Ok(serde_json::json!({
+        "enabled": enabled.state, "classes": enabled.effective_classes,
+        "reset": [tuple.producer_epoch.get(), tuple.grant_generation.get(), tuple.context_id,
+                  tuple.surface_id, tuple.surface_generation.get(), reset.reason],
+        "disabled": disabled.state, "disabledClasses": disabled.effective_classes,
+    }))
+}
+
+fn playback() -> std::io::Result<serde_json::Value> {
+    use vivid_protocol::media::AudioPacket;
+    use vivid_protocol::track::KindConfiguration;
+    use vivid_sdk::{SLOT_AUDIO, recover_channel};
+
+    let mut session = Session::connect(ProducerConfig::offline())?;
+    let surface = session.create_surface(
+        SurfaceBuilder::new(&session, 2, 2)?.build()?,
+        &RequestMetadata::default(),
+    )?;
+    let mut config = TrackBuilder::detached(
+        surface.context_id(),
+        surface.id(),
+        SLOT_AUDIO,
+        TrackMode::Timed,
+        LaneClass::Realtime,
+    )
+    .audio(48_000, 1)
+    .build(&session.info().resource_contract, session.allocate_id()?)?;
+    if let KindConfiguration::Audio(audio) = &mut config.kind {
+        audio.extradata = b"OpusHead\x01\x01\0\0\x80\xbb\0\0\0\0\0".to_vec();
+    }
+    let track = session.create_track(config, &RequestMetadata::default())?;
+    let channel = session.open_track_channel(&track)?;
+    channel.send_audio(AudioPacket {
+        epoch: 0,
+        packet_id: (1 << 53) + 1,
+        pts_us: -20_000,
+        dts_us: -20_000,
+        duration_us: 20_000,
+        trim_start_samples: 0,
+        trim_end_samples: 0,
+        data: &[0, 0],
+    })?;
+    let before = session.query_track(&track)?;
+    session.play(&track, 0, 20_000, 100_000)?;
+    session.pause(&track)?;
+    session.flush(&track, 1)?;
+    let stale = session.flush(&track, 1).is_err();
+    let _sender = recover_channel(&mut session, &track, &[0, 0])?;
+    let after = session.query_track(&track)?;
+    session.close()?;
+    Ok(serde_json::json!({
+        "mode": before.mode as u64, "firstId": before.last_media_id.to_string(),
+        "firstGeneration": before.channel_generation.get(), "staleEpochRejected": stale,
+        "epoch": after.media_epoch, "recoveredGeneration": after.channel_generation.get(),
+        "recoveredId": after.last_media_id.to_string()
+    }))
 }

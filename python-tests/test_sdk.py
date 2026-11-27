@@ -377,3 +377,55 @@ def test_submodule_constants_match_protocol_table() -> None:
         for name, value in vars(module).items():
             if name.isupper() and name in vivid._CONSTANTS:
                 assert value == vivid._constant_number(name)
+
+
+def test_close_interrupts_parked_waits_while_the_interpreter_runs() -> None:
+    from vivid_sdk import presenter
+
+    async def run() -> None:
+        session = vivid.connect(dry_run=True)
+        surface = vivid.create_surface(session, vivid.SurfaceConfig(2, 2))
+        track = vivid.create_track(session, surface, raster_config())
+        channel = vivid.open_track_channel(session, track)
+        host = presenter.start("tcp:127.0.0.1:0")
+        assert await aio.wait_event(session, timeout_us=5000) is None
+        assert [event async for event in aio.events(session, timeout_us=5000)] == []
+        assert [event async for event in aio.channel_events(channel, timeout_us=5000)] == []
+        loop = asyncio.get_running_loop()
+        channel_wait = loop.run_in_executor(None, lambda: vivid.channel_wait_event(channel, timeout_us=4_500_000))
+        media_wait = loop.run_in_executor(None, lambda: presenter.wait_for_media(host, 7, 4.5))
+        session_wait = asyncio.create_task(aio.wait_event(session, timeout_us=4_500_000))
+        start = loop.time()
+        for _ in range(5):
+            await asyncio.sleep(.015)
+            assert not channel_wait.done() and not session_wait.done() and not media_wait.done()
+        await asyncio.gather(aio.close(session), loop.run_in_executor(None, vivid.close_channel, channel),
+                             loop.run_in_executor(None, presenter.close, host))
+        assert await asyncio.gather(session_wait, channel_wait, media_wait) == [None, None, False]
+        assert loop.time() - start < 2.5
+        assert [event async for event in aio.events(session, timeout_us=5000)] == []
+        assert [event async for event in aio.channel_events(channel, timeout_us=5000)] == []
+        with pytest.raises(vivid.ClosedHandleError):
+            vivid.wait_event(session, timeout_us=5000)
+        with pytest.raises(vivid.ClosedHandleError):
+            vivid.channel_wait_event(channel, timeout_us=5000)
+
+    asyncio.run(run())
+
+
+def test_peer_shutdown_reports_one_terminal_event_after_an_idle_wait() -> None:
+    from vivid_sdk import presenter
+
+    host = presenter.start("tcp:127.0.0.1:0")
+    capability = presenter.issue_pane_capability(host, 8)
+    presenter.update_metrics(host, 8, columns=80, rows=24, cell_width=8, cell_height=16)
+    session = vivid.connect(endpoint_control=presenter.endpoint(host), root_secret=capability)
+    try:
+        assert vivid.wait_event(session, timeout_us=10000) is None
+        presenter.revoke_pane(host, 8)
+        event = vivid.wait_event(session, timeout_us=2_000_000)
+        assert event is not None and event["kind"] == "connection_closed"
+        assert vivid.wait_event(session, timeout_us=10000) is None
+    finally:
+        vivid.disconnect(session)
+        presenter.close(host)

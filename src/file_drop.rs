@@ -1,6 +1,7 @@
 //! Producer-side file-drop binding and receiver connection APIs.
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use vivid_protocol::cbor::Value;
@@ -202,6 +203,12 @@ impl std::fmt::Debug for IncomingFileTransfer {
 }
 
 impl IncomingFileTransfer {
+    /// A transport shutdown handle that interrupts a blocked read on this transfer only.
+    pub fn close_handle(&self) -> Arc<dyn Fn() -> io::Result<()> + Send + Sync> {
+        let writer = self.writer.clone();
+        Arc::new(move || writer.shutdown())
+    }
+
     pub const fn request(&self) -> IncomingFileTransferRequest {
         self.request
     }

@@ -768,6 +768,10 @@ impl From<PolychromeSprite> for Primitive {
 pub trait SurfaceLease: std::fmt::Debug + Send + Sync {
     /// Identifies the physical Metal device that completed producer writes.
     fn device_registry_id(&self) -> u64;
+    /// Whether a sample may be submitted now. A pending lease must never stall the draw queue.
+    fn ready_for_sampling(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Debug)]

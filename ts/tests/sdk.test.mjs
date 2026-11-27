@@ -221,3 +221,44 @@ test("audio packets preserve wide IDs and signed timestamps", async () => {
     await session.close();
   }
 });
+
+test("closing parked session, channel and presenter waits leaves the event loop responsive", { timeout: 8000 }, async () => {
+  const { presenter } = await import("../../dist/index.js");
+  const session = await connect({ offline: true });
+  const surface = await session.createSurface({logicalWidth:2, logicalHeight:2});
+  const track = await session.createTrack(surface, {kind:"raster", width:2, height:2});
+  const channel = await session.openTrackChannel(track);
+  const host = await presenter.Presenter.start({endpoint:"tcp:127.0.0.1:0"});
+  assert.equal(await session.waitEvent(5), null);
+  assert.equal(await channel.waitEvent(5), null);
+  for (const handle of [session,channel]) assert.equal((await handle.events({timeoutMs:5}).next()).done, true);
+  const waits = [session.waitEvent(4500), channel.waitEvent(4500), host.waitForMedia(7,4500)];
+  let beats = 0;
+  const timer = setInterval(() => { beats++; }, 5);
+  const start = performance.now();
+  try {
+    await new Promise(resolve => setTimeout(resolve, 80));
+    await Promise.all([channel.close(),session.close(),host.close()]);
+    assert.deepEqual(await Promise.all(waits), [null,null,false]);
+    assert.ok(beats >= 3);
+    assert.ok(performance.now() - start < 2500, "close must interrupt the original deadline");
+    await assert.rejects(session.waitEvent(5), ClosedHandleError);
+    await assert.rejects(channel.waitEvent(5), ClosedHandleError);
+    for (const handle of [session,channel]) assert.equal((await handle.events({timeoutMs:5}).next()).done, true);
+  } finally { clearInterval(timer); }
+});
+
+test("a quiet live session delivers a single terminal event on peer shutdown", {timeout:4000}, async () => {
+  const { presenter } = await import("../../dist/index.js");
+  const host = await presenter.Presenter.start({endpoint:"tcp:127.0.0.1:0"});
+  const capability = host.issuePaneCapability(8);
+  host.updateMetrics(8,80,24,8,16);
+  const session = await connect({endpointControl:host.endpoint(),rootSecret:capability});
+  assert.equal(await session.waitEvent(10),null);
+  const event = session.waitEvent(2000);
+  host.revokePane(8);
+  assert.equal((await event)?.kind,"connectionClosed");
+  assert.equal(await session.waitEvent(100),null);
+  session.disconnect();
+  await host.close();
+});

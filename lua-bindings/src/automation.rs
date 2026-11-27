@@ -119,11 +119,10 @@ mod unix {
     /// read from a directory another user can write to is a socket path chosen by that user. One
     /// that fails the check is declined, never repaired.
     fn runtime_dir(product: &str) -> Result<PathBuf> {
-        let base = match std::env::var_os("XDG_RUNTIME_DIR") {
-            Some(base) if !base.is_empty() => PathBuf::from(base),
+        let root = match std::env::var_os("XDG_RUNTIME_DIR") {
+            Some(base) => PathBuf::from(base).join(product),
             _ => PathBuf::from(format!("/tmp/{product}-{}", effective_uid())),
         };
-        let root = base.join(product);
         let meta = fs::symlink_metadata(&root).map_err(|_| {
             automation(
                 "endpoint_not_found",
@@ -374,7 +373,11 @@ mod unix {
             .filter(|value| !value.is_empty())
             .or_else(|| std::env::var("DISPLAY").ok())
             .unwrap_or_default();
-        let prefix = format!("Vivido-{}-", display.replace('/', "-"));
+        let prefix = if cfg!(target_os = "macos") {
+            String::from("Vivido-")
+        } else {
+            format!("Vivido-{}-", display.replace('/', "-"))
+        };
         let mut candidates: Vec<PathBuf> = fs::read_dir(root)
             .map_err(io_failure)?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))

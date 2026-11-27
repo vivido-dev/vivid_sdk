@@ -40,6 +40,7 @@ export interface NativeInputLane {
 }
 
 export interface NativeIncomingFileTransfer {
+  close: () => Promise<void>;
   readonly closed: boolean;
   readEvent: () => Promise<unknown>;
   setReadDeadline: (timeoutUs: number | undefined) => void;

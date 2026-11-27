@@ -106,9 +106,12 @@ the publication deadline, verifies a replacement with the same serial, then
 releases the producer. A prompt release yields the original pixels. With the
 full five-second deadline on Apple M4 a retired read can instead finish with
 Metal command-buffer error 2 (GPU timeout). Its destination must be discarded.
-The same consumer queue must subsequently read the replacement's exact pixels. The compositor currently hands frames
-to GPUI after the worker's checks. Early imports by the production GUI remain
-open. Physical device-loss acceptance across two renderers, cross-device
+The same consumer queue must subsequently read the replacement's exact pixels. Registered
+Terminal views can now prepare a pending import on the GUI thread. A private Metal queue
+waits on that lease's handoff event while the common draw queue remains available. Canceling
+the lease can release this wait without advancing the original producer event. Sampling the
+original mapping still requires successful producer retirement and the exact revision.
+Physical device-loss acceptance across two renderers, cross-device
 behavior and native Linux/Windows paths still need production acceptance.
 The compositor's optional Terminal adapter now supplies runtime/revision guards
 and bounded asynchronous export across resize, hide, close and replacement.

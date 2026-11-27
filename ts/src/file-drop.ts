@@ -50,11 +50,11 @@ export interface FileDropTuple {
   readonly contextId: number;
   readonly surfaceId: number;
   readonly surfaceGeneration: number;
-  readonly dropId: number;
+  readonly dropId: number | bigint;
 }
 
 export interface FileDropAccepted {
-  readonly dropId: number;
+  readonly dropId: number | bigint;
   readonly transferId: number;
   readonly transferGeneration: number;
   readonly openTimeoutUs: number;
@@ -68,7 +68,7 @@ export interface FileTransferAdvanced {
 }
 
 export interface FileDropStatus {
-  readonly dropId: number;
+  readonly dropId: number | bigint;
   readonly state: number;
   readonly transferId: number;
   readonly generation: number;
@@ -112,6 +112,11 @@ export class IncomingFileTransfer {
    */
   async readEvent(): Promise<TransferEvent> {
     return (await call(this.raw.readEvent())) as TransferEvent;
+  }
+
+  /** Interrupt a pending read and release this transfer connection. */
+  async close(): Promise<void> {
+    await call(this.raw.close());
   }
 
   /** Bound every later read; `null` restores unbounded reads. */
@@ -235,7 +240,7 @@ export async function advance(
   advance: {
     readonly contextId: number;
     readonly surfaceId: number;
-    readonly dropId: number;
+    readonly dropId: number | bigint;
     readonly transferId: number;
     readonly expectedGeneration: number;
     readonly newGeneration: number;
@@ -248,7 +253,7 @@ export async function advance(
 }
 
 /** What the presenter believes about a drop, for reconciling after a reconnect. */
-export async function query(session: Session, dropId: number): Promise<FileDropStatus> {
+export async function query(session: Session, dropId: number | bigint): Promise<FileDropStatus> {
   return (await call(session.raw.queryFileDrop(dropId))) as FileDropStatus;
 }
 
@@ -261,7 +266,7 @@ export async function openTransfer(
     readonly producerEpoch: number;
     readonly grantGeneration: number;
     readonly surfaceGeneration: number;
-    readonly dropId: number;
+    readonly dropId: number | bigint;
     readonly transferId: number;
     readonly transferGeneration: number;
     readonly declaredLength: number;

@@ -73,7 +73,7 @@ from . import take_event as _take_event
 from . import take_send_pressure as _take_send_pressure
 from . import update_node as _update_node
 from . import wait_event as _wait_event
-from . import MAX_TRACK_WAIT_TIMEOUT_US
+from . import ClosedHandleError, MAX_TRACK_WAIT_TIMEOUT_US
 from .presenter import PaneCapture, PaneMediaSummary, Presenter
 
 
@@ -368,14 +368,17 @@ async def wait_event(
 async def events(
     session: Session, *, timeout_us: int = MAX_TRACK_WAIT_TIMEOUT_US
 ) -> "AsyncIterator[Dict[str, Any]]":
-    """Iterate a session's events until it closes.
+    """Iterate until the bounded idle timeout or terminal closure.
 
     Each step parks a worker on a bounded wait, so the loop costs nothing while the session is
     quiet and the event loop stays free. The iterator ends when the session reports
     `connection_closed`, which is the last event it will ever produce.
     """
     while True:
-        event = await wait_event(session, timeout_us=timeout_us)
+        try:
+            event = await wait_event(session, timeout_us=timeout_us)
+        except ClosedHandleError:
+            return
         if event is None or event.get("kind") == "connection_closed":
             return
         yield event
@@ -384,9 +387,12 @@ async def events(
 async def channel_events(
     channel: TrackChannel, *, timeout_us: int = MAX_TRACK_WAIT_TIMEOUT_US
 ) -> "AsyncIterator[Dict[str, Any]]":
-    """Iterate a track channel's reverse events until the transport ends."""
+    """Iterate reverse events until the bounded idle timeout or terminal closure."""
     while True:
-        event = await _run(_channel_wait_event, channel, timeout_us=timeout_us)
+        try:
+            event = await _run(_channel_wait_event, channel, timeout_us=timeout_us)
+        except ClosedHandleError:
+            return
         if event is None:
             return
         yield event

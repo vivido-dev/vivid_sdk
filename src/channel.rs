@@ -1028,6 +1028,10 @@ impl TrackChannel {
             state.closed = true;
             self.flow.changed.notify_all();
         }
+        // Synchronize with the queue lock so an offline waiter cannot miss the close notification.
+        let queue = lock(&self.events.queue, "channel event queue")?;
+        self.events.ready.notify_all();
+        drop(queue);
         // The reverse-channel reader owns the other half of this independent connection. Closing
         // only local flow leaves both that reader and the presenter's connection handler blocked,
         // so repeated channel generations eventually exhaust the presenter's connection budget.

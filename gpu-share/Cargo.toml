@@ -12,6 +12,7 @@ test-util = []
 gui = ["dep:gpui"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 wgpu = { version = "30", default-features = false, features = [
   "std",
   "metal",
@@ -37,6 +38,7 @@ objc2-core-video = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [
   "std",
+  "block2",
   "MTLDevice",
   "MTLCommandQueue",
   "MTLCommandBuffer",

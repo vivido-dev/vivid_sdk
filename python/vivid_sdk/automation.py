@@ -139,7 +139,7 @@ def _runtime_dir(product: str) -> Path:
     check is declined, never repaired."""
 
     base = os.environ.get("XDG_RUNTIME_DIR")
-    root = (Path(base) if base else Path(f"/tmp/{product}-{os.geteuid()}")) / product
+    root = Path(base) / product if base is not None else Path(f"/tmp/{product}-{os.geteuid()}")
     try:
         meta = root.lstat()
     except OSError as err:
@@ -507,7 +507,7 @@ def _newest_windowed(root: Path) -> socket.socket:
     ordering the CLI uses — and stale sockets are skipped, not adopted."""
 
     display = os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY") or ""
-    prefix = f"Vivido-{display.replace('/', '-')}-"
+    prefix = "Vivido-" if os.uname().sysname == "Darwin" else f"Vivido-{display.replace('/', '-')}-"
     for path in sorted(root.glob(f"{prefix}*.sock"), reverse=True):
         try:
             return _connect_socket(path)

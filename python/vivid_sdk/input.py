@@ -97,15 +97,18 @@ class InputLaneEvent:
 def _event(raw: Dict[str, object]) -> InputLaneEvent:
     """One lane event, built field by field so the wire shape stays the only authority."""
     payload = raw.get("payload")
+    binding = raw.get("binding", raw)
+    if not isinstance(binding, dict):
+        raise TypeError("expected input binding tuple")
     return InputLaneEvent(
         kind=str(raw["kind"]),
         record_type=_opt_int(raw.get("record_type")),
-        surface_id=_opt_int(raw.get("surface_id")),
+        surface_id=_opt_int(binding.get("surface_id")),
         payload=_payload(payload),
-        producer_epoch=_opt_int(raw.get("producer_epoch")),
-        grant_generation=_opt_int(raw.get("grant_generation")),
-        context_id=_opt_int(raw.get("context_id")),
-        surface_generation=_opt_int(raw.get("surface_generation")),
+        producer_epoch=_opt_int(binding.get("producer_epoch")),
+        grant_generation=_opt_int(binding.get("grant_generation")),
+        context_id=_opt_int(binding.get("context_id")),
+        surface_generation=_opt_int(binding.get("surface_generation")),
         renewal_sequence=_opt_int(raw.get("renewal_sequence")),
         watchdog_timeout_us=_opt_int(raw.get("watchdog_timeout_us")),
         reason=_opt_int(raw.get("reason")),

@@ -291,6 +291,8 @@ export interface TrackStatus {
 
 /** One session event, flattened by `kind`. */
 export interface SessionEvent {
+  readonly declaredLength?: bigint;
+  readonly suggestedName?: string;
   readonly kind:
     | "targetChanged"
     | "anchorReady"
@@ -304,7 +306,7 @@ export interface SessionEvent {
     | "connectionClosed";
   readonly contextId?: number;
   readonly anchorId?: number;
-  readonly objectId?: number;
+  readonly objectId?: number | bigint;
   readonly recordType?: number;
   readonly diagnostic?: string;
   readonly payload?: Payload;
@@ -858,7 +860,13 @@ export class TrackChannel {
   ): AsyncGenerator<ChannelEvent> {
     const timeoutMs = options.timeoutMs ?? MAX_TRACK_WAIT_TIMEOUT_US / 1000;
     while (options.signal?.aborted !== true) {
-      const event = await this.waitEvent(timeoutMs);
+      let event: ChannelEvent | null;
+      try {
+        event = await this.waitEvent(timeoutMs);
+      } catch (error) {
+        if (error instanceof ClosedHandleError) return;
+        throw error;
+      }
       if (event === null) {
         return;
       }
