@@ -1,9 +1,42 @@
 # Experimental native GPU frames
 
-The optional `gpu-share` feature exposes `vivid_sdk::gpu_share` on macOS and
-Windows. Native FFI lives in the separate `vivid_gpu_share` constituent. The
-SDK crate keeps `forbid(unsafe_code)`. Both paths operate within a single host
-process.
+The optional `gpu-share` feature exposes `vivid_sdk::gpu_share` on macOS,
+Windows and Linux. Native FFI lives in the separate `vivid_gpu_share`
+constituent. The SDK crate keeps `forbid(unsafe_code)`. Transfers stay within
+one host process.
+
+## Linux Vulkan DMA-BUF storage and synchronization
+
+The `dmabuf` module takes the live Vulkan instance, physical device, logical
+device and enabled extension list from each renderer. Both devices must
+support Vulkan 1.1 queries, explicit DRM modifiers, DMA-BUF memory FDs and
+binary SYNC_FD semaphore import/export. The pool accepts single-plane linear
+BGRA8/RGBA8 UNORM images for GPU transfer. Each axis is bounded to 2048 and
+the actual dedicated allocation, including row padding, is limited to 16 MiB.
+
+Create a host `Budget` and a `Pool` for each terminal. Send a pool clone to
+each renderer. The producer allocates an image and ticket, records a full GPU
+write between the image’s access barriers, and signals its semaphore. Publishing
+the ticket exports that allocation’s acquire fence. Give the consumer the pending
+transfer and the expected frame key from the producer image.
+
+`Pool::try_import` returns `Ok(None)` while the producer is pending. The
+caller can draw another pane immediately. A ticket expires five seconds after
+allocation. Admission checks the owner generation, allocation identity, physical
+device and driver. The consumer waits on the imported semaphore at ALL_COMMANDS,
+records its own acquire barrier, copies the pixels into a local GUI texture,
+and releases ownership after the copy. Retain each native image until its queue
+use completes. The consumer can export its final signal with `Image::release`
+and poll `Completion::ready` on later passes. On replacement, distribute the new
+pool generation to both renderers. Outstanding images retain their original
+charges and older pool clones can no longer admit frames.
+
+With `gpu-sharing` enabled, Vivido’s Linux offscreen renderer requests the
+sharing extensions on capable Vulkan adapters. If that device cannot be opened,
+it requests its usual WGPU device and continues rendering. The registered Linux
+Terminal still uses readback. The Vivido copy submission, GPUI logical-device
+setup, consumer copy and scene retirement still need to use this constituent.
+The native fixture exercises two Vulkan logical devices without either UI framework.
 
 ## Windows DX12 to D3D11 embedding
 

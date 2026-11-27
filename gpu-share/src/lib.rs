@@ -1,5 +1,8 @@
 //! Bounded native GPU frame transfers for in-process application hosts.
 
+#[cfg(target_os = "linux")]
+pub mod dmabuf;
+
 #[cfg(target_os = "macos")]
 mod metal;
 #[cfg(target_os = "macos")]
