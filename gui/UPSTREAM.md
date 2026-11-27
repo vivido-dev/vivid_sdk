@@ -163,3 +163,10 @@ GPUI's Linux accessibility dependency uses two local AccessKit crates so native
 AT-SPI clients receive accurate disabled state and can invoke supported slider
 steps. The source revision, local changes and regression command are recorded
 in the [AccessKit bundle](../vendor/accesskit/README.md).
+
+
+Windows `PaintSurface` carries a native surface provider into the regular D3D11
+scene. The renderer samples through its polychrome shader with the scene's mask,
+opacity and draw order. A separate single-sprite buffer keeps interleaved atlas
+batches intact. The provider receives the actual GUI device and records a
+completion fence after the synchronous sampling callback.

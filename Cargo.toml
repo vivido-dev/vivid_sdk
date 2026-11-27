@@ -48,7 +48,7 @@ vector-video = ["vector-render", "video-decode", "dep:moxcms"]
 vector-audio = ["vector-render", "audio-decode", "audio-output"]
 # Native same-owner control sockets/pipes, independent of Vivid wire authority and GUI.
 local-control = ["dep:vivid_local_control"]
-# Experimental bounded Metal/IOSurface frame sharing; does not enable GUI.
+# Experimental bounded Metal or Direct3D frame sharing; does not enable GUI.
 gpu-share = ["dep:vivid_gpu_share"]
 gpu-share-testing = ["gpu-share", "vivid_gpu_share/test-util"]
 # Shared portable display-list compilation; independent of GPUI and a GPU device.

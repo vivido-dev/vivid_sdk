@@ -117,22 +117,9 @@ fn verify_pixels(
     Ok(())
 }
 
-#[test]
-#[ignore = "requires native Windows DX12 and D3D11.4 devices on one adapter"]
-fn held_owner_expires_while_peer_imports_and_replacement_survives_late_signal()
--> Result<(), Box<dyn std::error::Error>> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::DX12,
-        flags: Default::default(),
-        backend_options: Default::default(),
-        memory_budget_thresholds: Default::default(),
-        display: None,
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-    let (first, first_queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
-    let (peer, peer_queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+fn gui_device(adapter: &wgpu::Adapter) -> io::Result<ID3D11Device> {
     // SAFETY: owned adapter reference, well-formed descriptor, live output location.
-    let gui = unsafe {
+    unsafe {
         let adapter = adapter
             .as_hal::<wgpu::hal::api::Dx12>()
             .unwrap()
@@ -150,8 +137,25 @@ fn held_owner_expires_while_peer_imports_and_replacement_survives_late_signal()
             None,
             None,
         )?;
-        gui.unwrap()
-    };
+        Ok(gui.unwrap())
+    }
+}
+
+#[test]
+#[ignore = "requires native Windows DX12 and D3D11.4 devices on one adapter"]
+fn held_owner_expires_while_peer_imports_and_replacement_survives_late_signal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        flags: Default::default(),
+        backend_options: Default::default(),
+        memory_budget_thresholds: Default::default(),
+        display: None,
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (first, first_queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let (peer, peer_queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let gui = gui_device(&adapter)?;
     let budget = Dx12FrameBudget::new(3)?;
     let mut original = Dx12FramePool::new(1, budget.clone())?;
     let surviving = Dx12FramePool::new(2, budget.clone())?;
@@ -209,6 +213,149 @@ fn held_owner_expires_while_peer_imports_and_replacement_survives_late_signal()
     assert!(import(&original, &mut old, &gui).is_err());
     assert!(import(&replacement, &mut old, &gui).is_err());
     drop((old, fresh));
+    assert_eq!(budget.allocated(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires native Windows DX12 and D3D11.4 devices on one adapter"]
+fn gui_draw_retires_old_destination_and_falls_back_only_for_replaced_device()
+-> Result<(), Box<dyn std::error::Error>> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        flags: Default::default(),
+        backend_options: Default::default(),
+        memory_budget_thresholds: Default::default(),
+        display: None,
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let gui = gui_device(&adapter)?;
+    let peer_gui = gui_device(&adapter)?;
+    let budget = Dx12FrameBudget::new(8)?;
+    let surface = Dx12Surface::new(Dx12FramePool::new(4, budget.clone())?, [3, 3]);
+    let peer = Dx12Surface::new(Dx12FramePool::new(4, budget.clone())?, [3, 3]);
+    fn present(
+        surface: &Dx12Surface,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        gui: &ID3D11Device,
+        pixel: [u8; 4],
+    ) -> io::Result<()> {
+        let src = source(device, queue, 3, pixel);
+        let ticket = surface.pool().begin_copy(device, queue, &src)?;
+        let deadline = Instant::now() + GPU_TIMEOUT;
+        // SAFETY: wait only in this fixture for this ticket's native producer signal.
+        while unsafe { ticket.producer_fence.GetCompletedValue() } == 0 && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert!(surface.offer(ticket));
+        let mut sampled = false;
+        let deadline = Instant::now() + GPU_TIMEOUT;
+        while !sampled && Instant::now() < deadline {
+            // SAFETY: only this thread uses the test GUI context. GetResource returns
+            // an owned interface and the pixel oracle samples on that same context.
+            unsafe {
+                surface.draw(gui, &mut |view, extent| {
+                    assert_eq!(extent, [3, 3]);
+                    let source: ID3D11Texture2D = view.GetResource()?.cast()?;
+                    verify_pixels(gui, &source, 3, pixel)?;
+                    sampled = true;
+                    Ok(())
+                });
+            }
+            assert!(!surface.failed());
+            std::thread::yield_now();
+        }
+        assert!(sampled && surface.ready() && !surface.pending());
+        Ok(())
+    }
+    present(&surface, &device, &queue, &gui, [2, 4, 109, 255])?;
+    present(&peer, &device, &queue, &peer_gui, [67, 143, 22, 255])?;
+    device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(GPU_TIMEOUT),
+    })?;
+    let drain = Instant::now() + GPU_TIMEOUT;
+    while budget.allocated() != 2 && Instant::now() < drain {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        budget.allocated(),
+        2,
+        "only the two GUI destinations should remain"
+    );
+    // Queue a real read on this owner's private test context, ahead of GUI device
+    // replacement. The second GUI context must remain responsive while it is held.
+    // SAFETY: the producer's fresh shared fence is opened by a same-adapter GUI
+    // device. Gate releases the separate queue on all return/unwind paths.
+    let held = unsafe {
+        let native = device.as_hal::<wgpu::hal::api::Dx12>().unwrap();
+        let fence: ID3D12Fence = native
+            .raw_device()
+            .CreateFence(0, D3D12_FENCE_FLAG_SHARED)?;
+        let handle = OwnedHandle::from_raw_handle(
+            native
+                .raw_device()
+                .CreateSharedHandle(&fence, None, GENERIC_ALL.0, PCWSTR::null())?
+                .0,
+        );
+        let mut opened: Option<ID3D11Fence> = None;
+        gui.cast::<ID3D11Device5>()?
+            .OpenSharedFence(HANDLE(handle.as_raw_handle()), &mut opened)?;
+        gui.GetImmediateContext()?
+            .cast::<ID3D11DeviceContext4>()?
+            .Wait(&opened.unwrap(), 1)?;
+        Gate(fence)
+    };
+    let mut queued_copy = None;
+    // SAFETY: record a GPU copy now on the held context. CPU mapping happens only
+    // after explicit release, on this same thread.
+    unsafe {
+        surface.draw(&gui, &mut |view, _| {
+            let src: ID3D11Texture2D = view.GetResource()?.cast()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            src.GetDesc(&mut desc);
+            gui.CreateTexture2D(&desc, None, Some(&mut queued_copy))?;
+            gui.GetImmediateContext()?
+                .CopyResource(queued_copy.as_ref().unwrap(), &src);
+            Ok(())
+        });
+    }
+    assert!(queued_copy.is_some());
+    // SAFETY: both devices are owned by this thread. A retained scene cannot
+    // sample on a replacement device or after explicit owner revocation.
+    unsafe {
+        surface.draw(&peer_gui, &mut |_, _| {
+            panic!("sampled with stale GUI device")
+        });
+        assert!(surface.failed());
+        surface.retire();
+        surface.draw(&gui, &mut |_, _| panic!("sampled retired surface"));
+    }
+    present(&peer, &device, &queue, &peer_gui, [20, 10, 7, 255])?;
+    // The retired first owner's destination must remain charged through the held read.
+    device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(GPU_TIMEOUT),
+    })?;
+    let drain = Instant::now() + GPU_TIMEOUT;
+    while budget.allocated() > 2 && Instant::now() < drain {
+        std::thread::yield_now();
+    }
+    assert_eq!(budget.allocated(), 2);
+    drop(held);
+    verify_pixels(&gui, queued_copy.as_ref().unwrap(), 3, [2, 4, 109, 255])?;
+    peer.retire();
+    device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(GPU_TIMEOUT),
+    })?;
+    let deadline = Instant::now() + GPU_TIMEOUT;
+    while budget.allocated() > 0 && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
     assert_eq!(budget.allocated(), 0);
     Ok(())
 }

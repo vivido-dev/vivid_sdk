@@ -92,6 +92,7 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    surfaces: Option<PipelineState<PolychromeSprite>>,
 }
 
 struct DirectXGlobalElements {
@@ -818,8 +819,89 @@ impl DirectXRenderer {
     }
 
     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
-            return Ok(());
+        let devices = self.devices.as_ref().context("devices missing")?;
+        // Keep the atlas sprite instance buffer intact across interleaved image batches.
+        // Build this single-instance pipeline lazily on the first native surface draw.
+        let pipeline = &mut self.pipelines.surfaces;
+        for surface in surfaces {
+            let mut sample =
+                |view: &ID3D11ShaderResourceView, [width, height]: [u32; 2]| -> Result<()> {
+                    anyhow::ensure!(
+                        width > 0
+                            && height > 0
+                            && width <= i32::MAX as u32
+                            && height <= i32::MAX as u32,
+                        "invalid native surface dimensions"
+                    );
+                    if pipeline.is_none() {
+                        *pipeline = Some(PipelineState::new(
+                            &devices.device,
+                            "native_surface",
+                            ShaderModule::PolychromeSprite,
+                            1,
+                            create_blend_state(&devices.device)?,
+                        )?);
+                    }
+                    let pipeline = pipeline
+                        .as_mut()
+                        .context("native surface pipeline missing")?;
+                    let sprite = PolychromeSprite {
+                        order: surface.order,
+                        premultiplied_alpha: true.into(),
+                        grayscale: false.into(),
+                        bounds: surface.bounds,
+                        content_mask: surface.content_mask,
+                        opacity: surface.opacity,
+                        corner_radii: Default::default(),
+                        tile: AtlasTile {
+                            texture_id: AtlasTextureId {
+                                index: 0,
+                                kind: AtlasTextureKind::Polychrome,
+                            },
+                            tile_id: TileId(0),
+                            padding: 0,
+                            bounds: Bounds::new(
+                                Default::default(),
+                                size(DevicePixels::from(width), DevicePixels::from(height)),
+                            ),
+                        },
+                    };
+                    pipeline.update_buffer(
+                        &devices.device,
+                        &devices.device_context,
+                        slice::from_ref(&sprite),
+                    )?;
+                    let result = pipeline.draw_range_with_texture(
+                        &devices.device_context,
+                        &[Some(view.clone())],
+                        self.globals
+                            .batch_params_buffer
+                            .as_ref()
+                            .context("batch params missing")?,
+                        slice::from_ref(&self.globals.sampler),
+                        0,
+                        1,
+                    );
+                    // SAFETY: release the SRV bindings before a later copy into the same GUI texture.
+                    unsafe {
+                        devices
+                            .device_context
+                            .VSSetShaderResources(0, Some(&[None]));
+                        devices
+                            .device_context
+                            .PSSetShaderResources(0, Some(&[None]));
+                    }
+                    result
+                };
+            // SAFETY: the renderer owns this window's immediate context; sample records its
+            // draw synchronously on that context so the surface can fence final sampling.
+            unsafe {
+                surface
+                    .windows_surface
+                    .draw(&devices.device, &mut |view, extent| {
+                        sample(view, extent).map_err(std::io::Error::other)
+                    });
+            }
         }
         Ok(())
     }
@@ -1011,6 +1093,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surfaces: None,
         })
     }
 }

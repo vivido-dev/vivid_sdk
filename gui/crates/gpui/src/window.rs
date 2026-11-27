@@ -5540,6 +5540,26 @@ impl Window {
         Ok(())
     }
 
+    /// Paints a native D3D11 surface at the current clip, opacity and z-index.
+    #[cfg(windows)]
+    pub fn paint_windows_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        surface: Arc<dyn crate::WindowsSurface>,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        let opacity = self.element_opacity();
+        self.next_frame.scene.insert_primitive(crate::PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            windows_surface: surface,
+            opacity,
+        });
+    }
+
     /// Paint a surface into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.

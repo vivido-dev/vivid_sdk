@@ -774,12 +774,34 @@ pub trait SurfaceLease: std::fmt::Debug + Send + Sync {
     }
 }
 
+/// A native Windows scene surface retaining its resources through submitted draws.
+#[cfg(windows)]
+pub trait WindowsSurface: std::fmt::Debug + Send + Sync {
+    /// Samples the current image if ready, on the window's rendering thread.
+    ///
+    /// # Safety
+    /// The caller must own immediate-context access for `device` throughout the call.
+    /// The callback must enqueue its sample on that same context before it returns.
+    unsafe fn draw(
+        &self,
+        device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        sample: &mut dyn FnMut(
+            &windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
+            [u32; 2],
+        ) -> std::io::Result<()>,
+    );
+}
+
 #[derive(Clone, Debug)]
 #[allow(missing_docs)]
 pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    #[cfg(windows)]
+    pub windows_surface: std::sync::Arc<dyn WindowsSurface>,
+    #[cfg(windows)]
+    pub opacity: f32,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]

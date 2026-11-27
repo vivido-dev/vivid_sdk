@@ -23,17 +23,21 @@ seconds its ticket expires. A successful copy yields `Ok(true)` and the GUI
 can sample the destination on the same context. Unsupported formats, devices
 or adapters, stale tickets, and driver errors return an error so the embedder
 can choose readback. The source allocation stays charged during both producer
-work and the submitted consumer copy. GUI destinations use the host's own
-texture budget. The packaged compositor Terminal view still uses readback
-on Windows.
+work and the submitted consumer copy. The optional `Dx12Surface` scene adapter
+shares the producer budget with its single reusable GUI destination. It accepts one pending ticket and two outstanding
+draws, retains the destination charge through the last draw fence, and revokes
+retained scenes on close or replacement. The packaged Windows Terminal selects
+this adapter when built with `gpu-sharing` and configured with
+`frame_transfer = "gpu"`. Export/import failures switch only that pane to readback.
 
 Run the constituent check on a Windows graphics host with
 `cargo test --locked --manifest-path gpu-share/Cargo.toml held_owner_expires -- --ignored`
 from the SDK directory. It holds one real producer queue, samples an independent
 peer, forces the held ticket's deadline, verifies a replacement of a different
 size, then releases the old queue and checks retirement. Its staging readback
-is a pixel oracle. The Windows code and test cross-compile for MSVC; native
-driver execution and end-to-end Windows GPUI display qualification remain open.
+is a pixel oracle. The additional native `gui_draw_retires` test checks the GUI sampling callback,
+device replacement fallback and a surviving peer. Native driver execution and
+end-to-end Windows GPUI display qualification remain open.
 
 ## macOS Metal and IOSurface
 

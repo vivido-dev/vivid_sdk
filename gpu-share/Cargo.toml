@@ -59,6 +59,8 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
   "MTLPixelFormat",
   "MTLTypes",
 ] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 gpui = { path = "../gui/crates/gpui", optional = true, default-features = false }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dev-dependencies]

@@ -56,6 +56,7 @@ impl Drop for Permit {
 }
 
 struct Reading {
+    until: u64,
     fence: ID3D11Fence,
     device: ID3D11Device,
     _permit: Arc<Permit>,
@@ -65,7 +66,8 @@ impl Reading {
     fn in_flight(&self) -> bool {
         // SAFETY: these are owned, live COM objects; both methods only query the device.
         unsafe {
-            self.fence.GetCompletedValue() == 0 && self.device.GetDeviceRemovedReason().is_ok()
+            self.fence.GetCompletedValue() < self.until
+                && self.device.GetDeviceRemovedReason().is_ok()
         }
     }
 }
@@ -98,6 +100,14 @@ impl Dx12FrameBudget {
             .expect("GPU retirement mutex")
             .retain(Reading::in_flight);
         self.total.load(Ordering::Acquire)
+    }
+}
+
+impl std::fmt::Debug for Dx12FrameBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dx12FrameBudget")
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
     }
 }
 
@@ -143,6 +153,30 @@ impl Dx12FramePool {
             generation: Arc::new(()),
             budget,
         })
+    }
+
+    fn reserve(&self) -> io::Result<Arc<Permit>> {
+        self.budget.allocated();
+        reserve(&self.local, self.limit)?;
+        if let Err(error) = reserve(&self.budget.total, self.budget.limit) {
+            self.local.fetch_sub(1, Ordering::AcqRel);
+            return Err(error);
+        }
+        Ok(Arc::new(Permit {
+            local: self.local.clone(),
+            total: self.budget.total.clone(),
+        }))
+    }
+
+    /// Builds the replacement generation while keeping outstanding allocations charged
+    /// to the same producer and host.
+    pub fn next_generation(&self) -> Self {
+        Self {
+            limit: self.limit,
+            local: self.local.clone(),
+            generation: Arc::new(()),
+            budget: self.budget.clone(),
+        }
     }
 
     /// Revokes tickets from before resize, renderer replacement, or owner retirement.
@@ -208,16 +242,7 @@ impl Dx12FramePool {
         device
             .poll(wgpu::PollType::Poll)
             .map_err(io::Error::other)?;
-        self.budget.allocated();
-        reserve(&self.local, self.limit)?;
-        if let Err(error) = reserve(&self.budget.total, self.budget.limit) {
-            self.local.fetch_sub(1, Ordering::AcqRel);
-            return Err(error);
-        }
-        let charge = Arc::new(Permit {
-            local: self.local.clone(),
-            total: self.budget.total.clone(),
-        });
+        let charge = self.reserve()?;
         let native_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: size.width.into(),
@@ -423,6 +448,7 @@ impl Dx12FramePool {
                 .lock()
                 .expect("GPU retirement mutex")
                 .push(Reading {
+                    until: 1,
                     fence: done.clone(),
                     device: device.clone(),
                     _permit: ticket.charge.clone(),
@@ -438,3 +464,6 @@ impl Dx12FramePool {
 
 #[cfg(test)]
 mod tests;
+
+mod surface;
+pub use surface::Dx12Surface;
