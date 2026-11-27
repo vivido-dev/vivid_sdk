@@ -121,6 +121,7 @@ pub struct WaylandWindowState {
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
+    physical_key: Option<(u16, Modifiers)>,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
     fullscreen: bool,
@@ -623,6 +624,7 @@ impl WaylandWindowState {
             bounds: options.bounds,
             scale: 1.0,
             input_handler: None,
+            physical_key: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
@@ -1581,6 +1583,12 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    pub fn handle_key(&self, input: PlatformInput, physical: Option<(u16, Modifiers)>) {
+        let previous = std::mem::replace(&mut self.state.borrow_mut().physical_key, physical);
+        self.handle_input(input);
+        self.state.borrow_mut().physical_key = previous;
+    }
+
     pub fn handle_input(&self, input: PlatformInput) {
         if self.is_blocked() {
             return;
@@ -1836,6 +1844,10 @@ impl PlatformWindow for WaylandWindow {
             .borrow()
             .mouse_location
             .unwrap_or_default()
+    }
+
+    fn physical_character_key(&self) -> Option<(u16, Modifiers)> {
+        self.borrow().physical_key
     }
 
     fn modifiers(&self) -> Modifiers {

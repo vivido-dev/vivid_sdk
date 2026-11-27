@@ -639,6 +639,14 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| common.text_system.clone())
     }
 
+    fn key_repeat_timing(&self) -> Option<(Duration, Duration)> {
+        #[cfg(feature = "wayland")]
+        if let DisplayConnection::Wayland(connection) = &*self.connection.borrow() {
+            return Some(connection.key_repeat_timing());
+        }
+        None
+    }
+
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         self.connection.borrow().keyboard_layout()
     }

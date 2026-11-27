@@ -771,11 +771,8 @@ impl WaylandClientStatePtr {
             let layout_idx = keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
             let keymap = keymap_state.get_keymap();
             let layout_name = keymap.layout_get_name(layout_idx);
-            let changed = layout_name != state.keyboard_layout.name();
-            if changed {
-                state.keyboard_layout = LinuxKeyboardLayout::new(layout_name.to_string().into());
-            }
-            changed
+            let characters = super::character_keys::sample(&keymap, layout_idx);
+            state.keyboard_layout.replace(layout_name, characters)
         } else {
             let changed = &UNKNOWN_KEYBOARD_LAYOUT_NAME != state.keyboard_layout.name();
             if changed {
@@ -1249,6 +1246,15 @@ impl WaylandConnection {
 }
 
 impl WaylandConnection {
+    pub(crate) fn key_repeat_timing(&self) -> (Duration, Duration) {
+        let state = self.0.borrow();
+        let rate = state.repeat.characters_per_second;
+        (
+            state.repeat.delay,
+            Duration::from_secs(1).checked_div(rate).unwrap_or_default(),
+        )
+    }
+
     pub(crate) fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(self.0.borrow().keyboard_layout.clone())
     }
@@ -2123,8 +2129,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.repeat.characters_per_second = rate as u32;
-                state.repeat.delay = Duration::from_millis(delay as u64);
+                state.repeat.characters_per_second = u32::try_from(rate).unwrap_or(0);
+                state.repeat.delay = Duration::from_millis(u64::try_from(delay).unwrap_or(0));
             }
             wl_keyboard::Event::Keymap {
                 format: WEnum::Value(format),
@@ -2245,6 +2251,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 let keymap_state = state.keymap_state.as_ref().unwrap();
                 let keycode = Keycode::from(key + MIN_KEYCODE);
                 let keysym = keymap_state.key_get_one_sym(keycode);
+                let physical =
+                    super::character_keys::physical(keymap_state, keycode, state.modifiers);
 
                 match key_state {
                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
@@ -2337,7 +2345,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             .unwrap();
 
                         drop(state);
-                        focused_window.handle_input(input);
+                        focused_window.handle_key(input, physical);
                     }
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
                         let input = PlatformInput::KeyUp(KeyUpEvent {
@@ -2349,7 +2357,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         }
 
                         drop(state);
-                        focused_window.handle_input(input);
+                        focused_window.handle_key(input, physical);
                     }
                     _ => {}
                 }

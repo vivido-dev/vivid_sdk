@@ -1,3 +1,4 @@
+mod character_keys;
 mod client;
 mod clipboard;
 mod cursor;
