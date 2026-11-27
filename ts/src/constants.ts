@@ -43,6 +43,7 @@ export const PROFILE_AUDIO_INPUT: string = textOf("PROFILE_AUDIO_INPUT");
 export const PROFILE_DESKTOP_INPUT: string = textOf("PROFILE_DESKTOP_INPUT");
 export const PROFILE_FILE_DROP: string = textOf("PROFILE_FILE_DROP");
 export const PROFILE_FILE_DROP_PATH: string = textOf("PROFILE_FILE_DROP_PATH");
+export const PROFILE_FILE_DROP_WITHDRAW: string = textOf("PROFILE_FILE_DROP_WITHDRAW");
 export const PROFILE_OBSERVABILITY: string = textOf("PROFILE_OBSERVABILITY");
 export const PROFILE_WEB_CARRIER: string = textOf("PROFILE_WEB_CARRIER");
 export const PROFILE_TERMINAL_OVERLAY: string = textOf("PROFILE_TERMINAL_OVERLAY");

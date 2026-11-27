@@ -23,6 +23,18 @@ local function pixels_surface(session)
   })
 end
 
+test("file-drop withdrawal preserves exact owner identity and requires its profile", function()
+  local scope = { producer_epoch="9007199254740993", context_id=1, surface_id=0, surface_generation=0 }
+  local legacy = dry_session({optional_profiles={vivid.PROFILE_FILE_DROP}})
+  t.raises("vivid", "was not negotiated", legacy.withdraw_file_drop_binding, legacy, scope)
+  legacy:close()
+  local session = dry_session({optional_profiles={vivid.PROFILE_FILE_DROP,vivid.PROFILE_FILE_DROP_WITHDRAW}})
+  session:withdraw_file_drop_binding(scope)
+  scope.context_id = 0
+  t.ok(not pcall(session.withdraw_file_drop_binding, session, scope))
+  session:close()
+end)
+
 test("session profiles and a redacted tostring", function()
   local secret = string.rep("11", 32)
   local session = dry_session({ root_secret = secret })

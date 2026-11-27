@@ -33,6 +33,26 @@ def test_session_profiles_and_redacted_repr() -> None:
     assert session.closed
 
 
+def test_file_drop_withdrawal_requires_its_profile_and_complete_identity() -> None:
+    from vivid_sdk import file_drop
+
+    profiles = [vivid.PROFILE_FILE_DROP]
+    legacy = vivid.connect(dry_run=True, optional_profiles=profiles)
+    try:
+        with pytest.raises(vivid.VividError, match="was not negotiated"):
+            file_drop.withdraw_binding(legacy, producer_epoch=(1 << 53) + 1, context_id=1, surface_id=0, surface_generation=0)
+    finally:
+        vivid.close(legacy)
+    profiles.append(vivid.PROFILE_FILE_DROP_WITHDRAW)
+    session = vivid.connect(dry_run=True, optional_profiles=profiles)
+    try:
+        file_drop.withdraw_binding(session, producer_epoch=(1 << 53) + 1, context_id=1, surface_id=0, surface_generation=0)
+        with pytest.raises((ValueError, OSError)):
+            file_drop.withdraw_binding(session, producer_epoch=2, context_id=0, surface_id=0, surface_generation=0)
+    finally:
+        vivid.close(session)
+
+
 def test_surface_track_channel_and_ordered_eos() -> None:
     session = vivid.connect(dry_run=True)
     try:

@@ -3149,6 +3149,40 @@ impl Session {
         .await
     }
 
+    /// Withdraws future file offers and waits for the matching disabled grant.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub async fn withdraw_file_drop_binding(
+        &self,
+        producer_epoch: Either<BigInt, f64>,
+        context_id: Either<BigInt, f64>,
+        surface_id: Either<BigInt, f64>,
+        surface_generation: Either<BigInt, f64>,
+    ) -> Result<()> {
+        let binding = vivid_sdk::disabled_file_drop_binding(
+            vivid_protocol::revision::FileDropEpoch::new(wide_u64(
+                &producer_epoch,
+                "producerEpoch",
+            )?),
+            wide_u64(&context_id, "contextId")?,
+            wide_u64(&surface_id, "surfaceId")?,
+            vivid_protocol::revision::SurfaceGeneration::new(wide_u64(
+                &surface_generation,
+                "surfaceGeneration",
+            )?),
+        );
+        let inner = Arc::clone(&self.inner);
+        blocking(move || {
+            let guard = locked(&inner, "session")?;
+            guard
+                .as_ref()
+                .ok_or_else(closed_session)?
+                .withdraw_file_drop_binding(&binding, &RequestMetadata::default())
+                .map(|_| ())
+                .map_err(io_error)
+        })
+        .await
+    }
+
     #[napi(ts_return_type = "Promise<FileDropAcceptedPayload>")]
     pub async fn accept_file_drop(
         &self,

@@ -7,9 +7,9 @@ use std::time::Duration;
 use vivid_protocol::cbor::Value;
 use vivid_protocol::file_drop::{
     self, AcceptFileDrop, AdvanceFileTransfer, CancelFileDrop, FileDropAccepted, FileDropBinding,
-    FileDropBindingState, FileDropDestination, FileDropGrant, FileDropStatus, FileFinish,
-    FileResult, FileTransferAbort, FileTransferAccepted, FileTransferFlow, FileTransferOpen,
-    MaximumFileData, QueryFileDrop,
+    FileDropBindingOperation, FileDropBindingState, FileDropDestination, FileDropGrant,
+    FileDropStatus, FileFinish, FileResult, FileTransferAbort, FileTransferAccepted,
+    FileTransferFlow, FileTransferOpen, MaximumFileData, QueryFileDrop,
 };
 use vivid_protocol::messages;
 use vivid_protocol::messages as records;
@@ -20,6 +20,28 @@ use vivid_protocol::wire::{Connection, ConnectionKind, ConnectionReader, Connect
 
 use crate::*;
 
+/// Builds the zero-limit payload used for explicit disable or prospective withdrawal.
+pub fn disabled_file_drop_binding(
+    producer_epoch: FileDropEpoch,
+    context_id: u64,
+    surface_id: u64,
+    surface_generation: SurfaceGeneration,
+) -> FileDropBinding {
+    FileDropBinding {
+        producer_epoch,
+        context_id,
+        surface_id,
+        surface_generation,
+        destination: None,
+        maximum_file_bytes: 0,
+        maximum_pending_offers: 0,
+        maximum_active_transfers: 0,
+        maximum_record_body: 0,
+        acceptance_timeout_us: 0,
+        idle_timeout_us: 0,
+    }
+}
+
 /// Producer-side lifecycle guard for one file-drop binding.
 ///
 /// It advances the producer epoch on every enable/disable transition and rejects grants that do
@@ -28,7 +50,7 @@ use crate::*;
 #[derive(Debug, Default)]
 pub struct FileDropBindingGuard {
     epoch: FileDropEpoch,
-    requested: Option<FileDropBinding>,
+    requested: Option<(FileDropBinding, FileDropBindingOperation)>,
     grant: Option<FileDropGrant>,
 }
 
@@ -84,7 +106,7 @@ impl FileDropBindingGuard {
         };
         binding.validate(surface_id)?;
         self.epoch = epoch;
-        self.requested = Some(binding.clone());
+        self.requested = Some((binding.clone(), FileDropBindingOperation::Set));
         self.grant = None;
         Ok(binding)
     }
@@ -96,27 +118,38 @@ impl FileDropBindingGuard {
     /// Returns an error if the binding is absent or already disabled, or its epoch is
     /// exhausted.
     pub fn disable(&mut self) -> io::Result<FileDropBinding> {
-        let current = self
+        self.remove(FileDropBindingOperation::Set)
+    }
+
+    /// Builds a prospective withdrawal while retaining the identity for later explicit revocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing or disabled binding or an exhausted producer epoch.
+    pub fn withdraw(&mut self) -> io::Result<FileDropBinding> {
+        self.remove(FileDropBindingOperation::Withdraw)
+    }
+
+    fn remove(&mut self, operation: FileDropBindingOperation) -> io::Result<FileDropBinding> {
+        let (current, previous) = self
             .requested
             .as_ref()
-            .filter(|binding| !binding.disabled())
-            .ok_or_else(|| invalid_data("file-drop binding is not enabled"))?;
+            .ok_or_else(|| invalid_data("file-drop binding is absent"))?;
+        if current.disabled()
+            && !(*previous == FileDropBindingOperation::Withdraw
+                && operation == FileDropBindingOperation::Set)
+        {
+            return Err(invalid_data("file-drop binding is already disabled"));
+        }
         let epoch = self.epoch.advance()?;
-        let binding = FileDropBinding {
-            producer_epoch: epoch,
-            context_id: current.context_id,
-            surface_id: current.surface_id,
-            surface_generation: current.surface_generation,
-            destination: None,
-            maximum_file_bytes: 0,
-            maximum_pending_offers: 0,
-            maximum_active_transfers: 0,
-            maximum_record_body: 0,
-            acceptance_timeout_us: 0,
-            idle_timeout_us: 0,
-        };
+        let binding = disabled_file_drop_binding(
+            epoch,
+            current.context_id,
+            current.surface_id,
+            current.surface_generation,
+        );
         self.epoch = epoch;
-        self.requested = Some(binding.clone());
+        self.requested = Some((binding.clone(), operation));
         self.grant = None;
         Ok(binding)
     }
@@ -128,41 +161,11 @@ impl FileDropBindingGuard {
     /// Returns an error for an unsolicited reply, mismatched owner or epoch, or a grant
     /// inconsistent with the requested destination or limits.
     pub fn handle_bound(&mut self, grant: FileDropGrant) -> io::Result<()> {
-        let requested = self
+        let (requested, _) = self
             .requested
             .as_ref()
             .ok_or_else(|| invalid_data("FILE_DROP_BOUND arrived without a binding request"))?;
-        if grant.producer_epoch != requested.producer_epoch
-            || grant.context_id != requested.context_id
-            || grant.surface_id != requested.surface_id
-            || grant.surface_generation != requested.surface_generation
-        {
-            return Err(invalid_data(
-                "FILE_DROP_BOUND returned a different complete binding identity",
-            ));
-        }
-        if requested.disabled() {
-            if grant.state != FileDropBindingState::Disabled
-                || grant.grant_generation != FileDropGrantGeneration::ZERO
-            {
-                return Err(invalid_data(
-                    "disabled file-drop binding returned a live grant",
-                ));
-            }
-        } else if grant.state == FileDropBindingState::Enabled
-            && (grant.grant_generation == FileDropGrantGeneration::ZERO
-                || grant.destination != requested.destination
-                || grant.maximum_file_bytes > requested.maximum_file_bytes
-                || grant.maximum_pending_offers > requested.maximum_pending_offers
-                || grant.maximum_active_transfers > requested.maximum_active_transfers
-                || grant.maximum_record_body > requested.maximum_record_body
-                || grant.acceptance_timeout_us > requested.acceptance_timeout_us
-                || grant.idle_timeout_us > requested.idle_timeout_us)
-        {
-            return Err(invalid_data(
-                "FILE_DROP_BOUND did not narrow requested limits",
-            ));
-        }
+        validate_binding_grant(requested, &grant)?;
         self.grant = (grant.state == FileDropBindingState::Enabled).then_some(grant);
         Ok(())
     }
@@ -418,6 +421,7 @@ pub struct FileDropReceiver {
     trace_dir: Option<std::path::PathBuf>,
     enabled: bool,
     paths: bool,
+    withdraw: bool,
     control_deadline: Option<Duration>,
 }
 
@@ -449,6 +453,7 @@ impl Session {
             trace_dir: self.trace_dir.clone(),
             enabled: self.supports(FILE_DROP),
             paths: self.supports(FILE_DROP_PATH),
+            withdraw: self.supports(FILE_DROP_WITHDRAW),
         }
     }
     /// See [`FileDropReceiver::set_file_drop_binding`].
@@ -464,6 +469,20 @@ impl Session {
     ) -> io::Result<FileDropGrant> {
         self.file_receiver(None)
             .set_file_drop_binding(binding, metadata)
+    }
+
+    /// Withdraws a destination from future file drops while accepted copies continue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unavailable profile, invalid binding, or unsuccessful control exchange.
+    pub fn withdraw_file_drop_binding(
+        &self,
+        binding: &FileDropBinding,
+        metadata: &RequestMetadata,
+    ) -> io::Result<FileDropGrant> {
+        self.file_receiver(None)
+            .withdraw_file_drop_binding(binding, metadata)
     }
 
     /// See [`FileDropReceiver::accept_file_drop`].
@@ -572,7 +591,9 @@ impl FileDropReceiver {
         let mut envelope = messages::Envelope::correlated(id, payload)?;
         metadata.apply(&mut envelope)?;
         let expected = match kind {
-            records::SET_FILE_DROP_BINDING => records::FILE_DROP_BOUND,
+            records::SET_FILE_DROP_BINDING | records::WITHDRAW_FILE_DROP_BINDING => {
+                records::FILE_DROP_BOUND
+            }
             records::ACCEPT_FILE_DROP => records::FILE_DROP_ACCEPTED,
             records::CANCEL_FILE_DROP => records::OK,
             records::ADVANCE_FILE_TRANSFER => records::FILE_TRANSFER_ADVANCED,
@@ -607,19 +628,45 @@ impl FileDropReceiver {
         binding: &FileDropBinding,
         metadata: &RequestMetadata,
     ) -> io::Result<FileDropGrant> {
+        self.update_binding(records::SET_FILE_DROP_BINDING, binding, metadata)
+    }
+
+    /// Withdraws a destination while preserving transfers it has already accepted.
+    ///
+    /// Supply a disabled binding at a fresh epoch, or retry the same withdrawal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing negotiation, an invalid binding, or an unsuccessful control exchange.
+    pub fn withdraw_file_drop_binding(
+        &self,
+        binding: &FileDropBinding,
+        metadata: &RequestMetadata,
+    ) -> io::Result<FileDropGrant> {
+        if !self.withdraw {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "file-drop-withdraw-v1 was not negotiated",
+            ));
+        }
+        file_drop::FileDropBindingOperation::Withdraw.validate(binding, binding.surface_id)?;
+        self.update_binding(records::WITHDRAW_FILE_DROP_BINDING, binding, metadata)
+    }
+
+    fn update_binding(
+        &self,
+        kind: u16,
+        binding: &FileDropBinding,
+        metadata: &RequestMetadata,
+    ) -> io::Result<FileDropGrant> {
         self.require_file_drop_profile()?;
-        let reply = self.request(
-            records::SET_FILE_DROP_BINDING,
-            binding.surface_id,
-            binding.payload()?,
-            metadata,
-        )?;
+        let reply = self.request(kind, binding.surface_id, binding.payload()?, metadata)?;
         if let Some(record) = reply {
             expect_record(&record, records::FILE_DROP_BOUND, binding.surface_id)?;
-            return Ok(FileDropGrant::decode(
-                binding.surface_id,
-                &Value::Map(decoded_payload(&record)?),
-            )?);
+            let grant =
+                FileDropGrant::decode(binding.surface_id, &Value::Map(decoded_payload(&record)?))?;
+            validate_binding_grant(binding, &grant)?;
+            return Ok(grant);
         }
         Ok(offline_grant(binding))
     }
@@ -974,6 +1021,41 @@ impl FileDropReceiver {
             ))
         }
     }
+}
+
+fn validate_binding_grant(requested: &FileDropBinding, grant: &FileDropGrant) -> io::Result<()> {
+    if grant.producer_epoch != requested.producer_epoch
+        || grant.context_id != requested.context_id
+        || grant.surface_id != requested.surface_id
+        || grant.surface_generation != requested.surface_generation
+    {
+        return Err(invalid_data(
+            "FILE_DROP_BOUND returned a different complete binding identity",
+        ));
+    }
+    if requested.disabled() {
+        if grant.state != FileDropBindingState::Disabled
+            || grant.grant_generation != FileDropGrantGeneration::ZERO
+        {
+            return Err(invalid_data(
+                "disabled file-drop binding returned a live grant",
+            ));
+        }
+    } else if grant.state == FileDropBindingState::Enabled
+        && (grant.grant_generation == FileDropGrantGeneration::ZERO
+            || grant.destination != requested.destination
+            || grant.maximum_file_bytes > requested.maximum_file_bytes
+            || grant.maximum_pending_offers > requested.maximum_pending_offers
+            || grant.maximum_active_transfers > requested.maximum_active_transfers
+            || grant.maximum_record_body > requested.maximum_record_body
+            || grant.acceptance_timeout_us > requested.acceptance_timeout_us
+            || grant.idle_timeout_us > requested.idle_timeout_us)
+    {
+        return Err(invalid_data(
+            "FILE_DROP_BOUND did not narrow requested limits",
+        ));
+    }
+    Ok(())
 }
 
 fn offline_grant(binding: &FileDropBinding) -> FileDropGrant {

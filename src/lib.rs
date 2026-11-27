@@ -134,7 +134,7 @@ pub use controller::{
 pub use desktop::DesktopSession;
 pub use file_drop::{
     FileDropBindingGuard, FileDropReceiver, IncomingFileTransfer, IncomingFileTransferEvent,
-    IncomingFileTransferRequest,
+    IncomingFileTransferRequest, disabled_file_drop_binding,
 };
 pub use guard::{ActiveGrant, DesktopPreconditions, InputBindingGuard, InputQueue};
 pub use input::{
@@ -190,10 +190,10 @@ pub use vivid_protocol::media::RasterDeltaOperation;
 pub use vivid_protocol::messages::ErrorDetail;
 pub use vivid_protocol::registry::{
     AUDIO_GAIN, CANVAS_CONTENT, CANVAS_SURFACE, CORE_CONTROL, DESKTOP_CONTENT, DESKTOP_INPUT,
-    DESKTOP_SURFACE, FILE_DROP, FILE_DROP_PATH, GENERIC_CONTENT, LIVE_MEDIA, OBSERVABILITY,
-    OVERLAY_A11Y, OVERLAY_CLIPBOARD, OVERLAY_EDITOR, OVERLAY_ENV, OVERLAY_INPUT, OVERLAY_PAINT,
-    OVERLAY_POINTER, OVERLAY_TEXT, OVERLAY_TEXT_LAYOUT, OVERLAY_TYPOGRAPHY, TERMINAL_CONTENT,
-    TERMINAL_OVERLAY, TERMINAL_SURFACE, TIMED_MEDIA, VECTOR_SCENE,
+    DESKTOP_SURFACE, FILE_DROP, FILE_DROP_PATH, FILE_DROP_WITHDRAW, GENERIC_CONTENT, LIVE_MEDIA,
+    OBSERVABILITY, OVERLAY_A11Y, OVERLAY_CLIPBOARD, OVERLAY_EDITOR, OVERLAY_ENV, OVERLAY_INPUT,
+    OVERLAY_PAINT, OVERLAY_POINTER, OVERLAY_TEXT, OVERLAY_TEXT_LAYOUT, OVERLAY_TYPOGRAPHY,
+    TERMINAL_CONTENT, TERMINAL_OVERLAY, TERMINAL_SURFACE, TIMED_MEDIA, VECTOR_SCENE,
 };
 pub use vivid_protocol::revision::FileTransferGeneration;
 pub use vivid_protocol::scene::{Fit, SceneNode};

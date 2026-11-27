@@ -47,7 +47,7 @@ export function validateLiveReport(report) {
   assert.deepEqual(report, {
     lease: {id:"9007199254740993", sameSession:true, generations:[0,1], staleRejected:true},
     // One 4 KiB FILE_DATA body contains a 16-byte prefix. The next record has no credit.
-    fileDrop: {binding:1, transfer:17, offset:0, received:4080, state:5, committedOffset:0}
+    fileDrop: {afterWithdraw:2, binding:1, transfer:17, offset:0, received:4080, state:5, committedOffset:0}
   });
 }
 

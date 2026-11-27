@@ -1636,6 +1636,7 @@ fn supported_control_record(kind: u16) -> bool {
             | REVOKE_SESSION_LEASE
             | SESSION_LEASE_CHANGED
             | SET_FILE_DROP_BINDING
+            | WITHDRAW_FILE_DROP_BINDING
             | FILE_DROP_BOUND
             | FILE_DROP_OFFER
             | ACCEPT_FILE_DROP

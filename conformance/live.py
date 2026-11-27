@@ -12,7 +12,7 @@ from vivid_sdk import file_drop, lease
 
 def run():
     profiles = sorted([sdk.PROFILE_CORE, sdk.PROFILE_LIVE_MEDIA, sdk.PROFILE_TERMINAL_SURFACE])
-    root = sdk.connect(required_profiles=sorted([*profiles, sdk.PROFILE_FILE_DROP]))
+    root = sdk.connect(required_profiles=sorted([*profiles, sdk.PROFILE_FILE_DROP, sdk.PROFILE_FILE_DROP_WITHDRAW]))
     context = sdk.session_info(root).root_context_id
     grant = lease.create_session_lease(
         root, context_id=context, lease_id=(1 << 53) + 1, permitted_profiles=profiles,
@@ -59,6 +59,8 @@ def run():
     drop = offer["binding"]
     accepted = file_drop.accept(root, drop=drop, transfer_id=17, transfer_generation=1,
         maximum_record_body=4096, initial_maximum_body_bytes=4096, initial_maximum_records=1)
+    file_drop.withdraw_binding(root, producer_epoch=2, context_id=context, surface_id=0, surface_generation=0)
+    after_withdraw = file_drop.query(root, drop["drop_id"]).state
     transfer = file_drop.open_transfer(root, **drop, transfer_id=17, transfer_generation=1,
         declared_length=offer["declared_length"], maximum_record_body=4096, maximum_body_bytes=4096, maximum_records=1)
     file_drop.set_read_deadline(transfer, 4_000_000)
@@ -90,7 +92,7 @@ def run():
     sdk.close(root)
     return {"lease": {"id": str(grant.lease_id), "sameSession": before.session_id == after.session_id,
                       "generations": [before.resume_generation, after.resume_generation], "staleRejected": stale},
-            "fileDrop": {"received": len(first.bytes), "offset": first.offset, "binding": binding.state, "transfer": accepted.transfer_id, "state": status.state,
+            "fileDrop": {"afterWithdraw": after_withdraw, "received": len(first.bytes), "offset": first.offset, "binding": binding.state, "transfer": accepted.transfer_id, "state": status.state,
                          "committedOffset": status.committed_offset}}
 
 

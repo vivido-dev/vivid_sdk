@@ -6,9 +6,12 @@ use crate::presenter::SocketListener;
 use crate::{
     IncomingFileTransferEvent, IncomingFileTransferRequest, RequestMetadata, Session, SessionEvent,
 };
-use vivid_protocol::revision::FileDropEpoch;
 
 fn connect(p: &VirtualVivid, pane: u64) -> Session {
+    connect_with_withdraw(p, pane, false)
+}
+
+fn connect_with_withdraw(p: &VirtualVivid, pane: u64, withdraw: bool) -> Session {
     p.update_metrics(pane, 80, 24, (8, 16));
     let secret = p.issue_pane_capability(pane).unwrap();
     let mut config = super::super::tests::producer(p.endpoint(), &secret);
@@ -16,27 +19,38 @@ fn connect(p: &VirtualVivid, pane: u64) -> Session {
         registry::FILE_DROP.to_owned(),
         registry::FILE_DROP_PATH.to_owned(),
     ]);
+    if withdraw {
+        config
+            .optional_profiles
+            .push(registry::FILE_DROP_WITHDRAW.to_owned());
+    }
     config.optional_profiles.sort();
     Session::connect(config).unwrap()
 }
 
 fn bind(s: &Session) -> wire::FileDropBinding {
-    let request = wire::FileDropBinding {
-        producer_epoch: FileDropEpoch::new(1),
-        context_id: s.info().root_context_id,
-        surface_id: 0,
-        surface_generation: SurfaceGeneration::ZERO,
-        destination: Some(wire::FileDropDestination::ShellCwd),
-        maximum_file_bytes: MAX_BYTES + 1,
-        maximum_pending_offers: 4,
-        maximum_active_transfers: 2,
-        maximum_record_body: 1024,
-        acceptance_timeout_us: 2_000_000,
-        idle_timeout_us: 3_000_000,
-    };
+    bind_with_guard(s, &mut crate::FileDropBindingGuard::new())
+}
+
+fn bind_with_guard(s: &Session, guard: &mut crate::FileDropBindingGuard) -> wire::FileDropBinding {
+    let request = guard
+        .enable(
+            s.info().root_context_id,
+            0,
+            SurfaceGeneration::ZERO,
+            wire::FileDropDestination::ShellCwd,
+            MAX_BYTES + 1,
+            4,
+            2,
+            1024,
+            2_000_000,
+            3_000_000,
+        )
+        .unwrap();
     let grant = s
         .set_file_drop_binding(&request, &RequestMetadata::default())
         .unwrap();
+    guard.handle_bound(grant).unwrap();
     assert_eq!(grant.maximum_file_bytes, MAX_BYTES);
     assert_eq!(grant.maximum_pending_offers, 1);
     assert_eq!(grant.maximum_active_transfers, 1);
@@ -54,16 +68,20 @@ fn bind(s: &Session) -> wire::FileDropBinding {
     request
 }
 
-fn accepted(s: &Session) -> IncomingFileTransferRequest {
-    let offer = loop {
+fn receive_offer(s: &Session) -> wire::FileDropOffer {
+    loop {
         if let SessionEvent::FileDropOffered(offer) = s
             .wait_event(Duration::from_secs(2))
             .unwrap()
             .expect("producer received offer")
         {
-            break offer;
+            return offer;
         }
-    };
+    }
+}
+
+fn accepted(s: &Session) -> IncomingFileTransferRequest {
+    let offer = receive_offer(s);
     let accepted = wire::AcceptFileDrop {
         binding: offer.binding,
         transfer_id: 9,
@@ -373,6 +391,149 @@ fn accepted_grant_survives_destination_rotation_and_abandoned_offer_expires() {
     let deadline = Instant::now() + Duration::from_secs(2);
     while p.file_drop_result(&active).unwrap().is_none() {
         assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn withdrawing_stops_new_offers_and_explicit_revocation_leaves_the_other_owner_intact() {
+    let p = VirtualVivid::start_configured_eventless(
+        SocketListener::bind("tcp:127.0.0.1:0").unwrap(),
+        PresenterConfig::terminal(MediaConfig::default()),
+    )
+    .unwrap();
+    p.enable_file_drop_relay(true);
+    let a = connect_with_withdraw(&p, 41, true);
+    let b = connect(&p, 42);
+    assert!(a.supports(registry::FILE_DROP_WITHDRAW));
+    assert!(!b.supports(registry::FILE_DROP_WITHDRAW));
+    let mut guard = crate::FileDropBindingGuard::new();
+    bind_with_guard(&a, &mut guard);
+    let peer_route = bind(&b);
+    let targets = p.file_drop_bindings();
+    assert_eq!(targets[0].context, targets[1].context);
+    let meta = RequestMetadata::default();
+    let active = p.offer_file_drop(&targets[0], "a.bin", vec![3]).unwrap();
+    let neighbor = p.offer_file_drop(&targets[1], "b.bin", vec![7]).unwrap();
+    let ar = accepted(&a);
+    let br = accepted(&b);
+    assert_eq!(ar.transfer_id, br.transfer_id);
+    let mut lane = a.open_incoming_file_transfer(ar).unwrap();
+    let mut peer_lane = b.open_incoming_file_transfer(br).unwrap();
+    let route = bind_with_guard(&a, &mut guard);
+    let second_grant = p.file_drop_bindings().remove(0);
+    let pending = p
+        .offer_file_drop(&second_grant, "pending.bin", vec![1])
+        .unwrap();
+    let late = receive_offer(&a);
+    assert_eq!(late.binding.drop_id, pending.id);
+    let disabled = guard.withdraw().unwrap();
+    let refused = wire::FileDropBinding {
+        context_id: peer_route.context_id,
+        ..disabled.clone()
+    };
+    assert_eq!(
+        b.withdraw_file_drop_binding(&refused, &meta)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+    let error = b
+        .request(
+            messages::WITHDRAW_FILE_DROP_BINDING,
+            refused.surface_id,
+            refused.payload().unwrap(),
+            &meta,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<crate::PresenterError>()
+            .unwrap()
+            .code,
+        messages::ERROR_UNSUPPORTED_PROFILE
+    );
+    let withdrawn = a.withdraw_file_drop_binding(&disabled, &meta).unwrap();
+    assert_eq!(withdrawn.state, wire::FileDropBindingState::Disabled);
+    assert_eq!(
+        a.file_drop_receiver()
+            .withdraw_file_drop_binding(&disabled, &meta)
+            .unwrap(),
+        withdrawn
+    );
+    assert!(a.set_file_drop_binding(&disabled, &meta).is_err());
+    assert!(a.set_file_drop_binding(&route, &meta).is_err());
+    assert_eq!(p.file_drop_bindings(), vec![targets[1].clone()]);
+    assert!(
+        p.offer_file_drop(&second_grant, "again.bin", vec![0])
+            .is_err()
+    );
+    let cancelled = Some((FileResultCode::Cancelled, String::new()));
+    assert_eq!(p.file_drop_result(&pending).unwrap(), cancelled);
+    assert!(
+        a.accept_file_drop(
+            wire::AcceptFileDrop {
+                binding: late.binding,
+                transfer_id: 19,
+                transfer_generation: FileTransferGeneration::ONE,
+                maximum_record_body: 1024,
+                initial_maximum_records: 0,
+                initial_maximum_body_bytes: 0,
+            },
+            &meta
+        )
+        .is_err()
+    );
+    assert_eq!(p.file_drop_result(&active).unwrap(), None);
+    lane.grant(1024, 1).unwrap();
+    assert_eq!(
+        lane.read_event().unwrap(),
+        IncomingFileTransferEvent::Data {
+            offset: 0,
+            bytes: vec![3]
+        }
+    );
+    guard.handle_bound(withdrawn).unwrap();
+    assert!(guard.withdraw().is_err());
+    let revoke = guard.disable().unwrap();
+    let revoked = a.set_file_drop_binding(&revoke, &meta).unwrap();
+    guard.handle_bound(revoked).unwrap();
+    assert!(guard.disable().is_err());
+    assert_eq!(p.file_drop_result(&active).unwrap(), cancelled);
+    assert_eq!(p.file_drop_result(&neighbor).unwrap(), None);
+    peer_lane.grant(1024, 1).unwrap();
+    assert_eq!(
+        peer_lane.read_event().unwrap(),
+        IncomingFileTransferEvent::Data {
+            offset: 0,
+            bytes: vec![7]
+        }
+    );
+    assert!(matches!(
+        peer_lane.read_event().unwrap(),
+        IncomingFileTransferEvent::Finished(_)
+    ));
+    peer_lane
+        .send_result(&wire::FileResult {
+            transfer_id: br.transfer_id,
+            transfer_generation: br.transfer_generation,
+            result: FileResultCode::Committed,
+            committed_length: 1,
+            final_name: "b.bin".into(),
+            committed_path: None,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(result) = p.file_drop_result(&neighbor).unwrap() {
+            assert_eq!(result, (FileResultCode::Committed, "b.bin".into()));
+            break;
+        }
+        assert!(Instant::now() < deadline, "peer did not commit");
         std::thread::yield_now();
     }
 }

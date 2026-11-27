@@ -2388,6 +2388,29 @@ fn set_file_drop_binding(
     Ok(file_drop_grant_to_pydict(py, grant))
 }
 
+/// Withdraws future file offers and waits for the matching disabled grant.
+#[pyfunction]
+fn withdraw_file_drop_binding(
+    py: Python<'_>,
+    session: PyRef<'_, PySession>,
+    producer_epoch: u64,
+    context_id: u64,
+    surface_id: u64,
+    surface_generation: u64,
+) -> PyResult<()> {
+    let binding = vivid_sdk::disabled_file_drop_binding(
+        vivid_protocol::revision::FileDropEpoch::new(producer_epoch),
+        context_id,
+        surface_id,
+        vivid_protocol::revision::SurfaceGeneration::new(surface_generation),
+    );
+    let guard = lock(&session.inner, "session")?;
+    let session = guard.as_ref().ok_or_else(closed_session)?;
+    py.detach(|| session.withdraw_file_drop_binding(&binding, &RequestMetadata::default()))
+        .map(|_| ())
+        .map_err(io_error)
+}
+
 #[pyfunction]
 fn accept_file_drop(
     py: Python<'_>,
@@ -4147,6 +4170,7 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(lane_take_event, module)?)?;
     module.add_function(wrap_pyfunction!(lane_wait_event, module)?)?;
     module.add_function(wrap_pyfunction!(set_file_drop_binding, module)?)?;
+    module.add_function(wrap_pyfunction!(withdraw_file_drop_binding, module)?)?;
     module.add_function(wrap_pyfunction!(accept_file_drop, module)?)?;
     module.add_function(wrap_pyfunction!(cancel_file_drop, module)?)?;
     module.add_function(wrap_pyfunction!(advance_file_transfer, module)?)?;

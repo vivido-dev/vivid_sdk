@@ -1536,11 +1536,12 @@ impl VirtualVivid {
                     "presenter connection capacity overflows usize",
                 )
             })?;
-        if config
-            .supported_profiles
-            .iter()
-            .any(|p| matches!(p.as_str(), registry::FILE_DROP | registry::FILE_DROP_PATH))
-        {
+        if config.supported_profiles.iter().any(|p| {
+            matches!(
+                p.as_str(),
+                registry::FILE_DROP | registry::FILE_DROP_PATH | registry::FILE_DROP_WITHDRAW
+            )
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "terminating file drops require a live relay",
@@ -5639,6 +5640,7 @@ fn dispatch_control_for_connection(
     }
     let reply = match record.record_type {
         messages::SET_FILE_DROP_BINDING
+        | messages::WITHDRAW_FILE_DROP_BINDING
         | messages::ACCEPT_FILE_DROP
         | messages::CANCEL_FILE_DROP
         | messages::QUERY_FILE_DROP

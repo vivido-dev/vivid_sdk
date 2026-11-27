@@ -44,10 +44,10 @@ test("common wrong reset, stale epoch, recovery ID and retained surface fail", (
 
 test("common wrong lease generation, cancellation, credit and stream offset fail", () => {
   const live = {lease:{id:"9007199254740993",sameSession:true,generations:[0,1],staleRejected:true},
-    fileDrop:{binding:1,transfer:17,offset:0,received:4080,state:5,committedOffset:0}};
+    fileDrop:{afterWithdraw:2,binding:1,transfer:17,offset:0,received:4080,state:5,committedOffset:0}};
   compareReports(reports(live, live), validateLiveReport);
   for (const change of [x => { x.lease.generations[1] = 0; }, x => { x.lease.staleRejected = false; },
-    x => { x.fileDrop.state = 4; }, x => { x.fileDrop.received = 8192; }, x => { x.fileDrop.committedOffset = 4080; }]) {
+    x => { x.fileDrop.afterWithdraw = 5; }, x => { x.fileDrop.state = 4; }, x => { x.fileDrop.received = 8192; }, x => { x.fileDrop.committedOffset = 4080; }]) {
     const wrong = structuredClone(live); change(wrong);
     assert.throws(() => compareReports(reports(wrong, wrong), validateLiveReport));
   }

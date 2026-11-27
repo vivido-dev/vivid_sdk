@@ -31,6 +31,7 @@ __all__ = [
     "send_transfer_result",
     "set_binding",
     "set_read_deadline",
+    "withdraw_binding",
 ]
 
 #: A destination the host is willing to commit into.
@@ -148,6 +149,20 @@ def set_binding(
         },
     )
     return FileDropGrant(**raw)
+
+
+def withdraw_binding(
+    session: Session,
+    *,
+    producer_epoch: int,
+    context_id: int,
+    surface_id: int,
+    surface_generation: int,
+) -> None:
+    """Withdraw future offers and wait for acknowledgement. Accepted transfers retain their grants."""
+    _native.withdraw_file_drop_binding(
+        session, producer_epoch, context_id, surface_id, surface_generation
+    )
 
 
 def _drop_tuple(

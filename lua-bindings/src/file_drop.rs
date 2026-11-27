@@ -145,6 +145,29 @@ pub fn add_session_methods<M: LuaUserDataMethods<LuaSession>>(methods: &mut M) {
         table.set("reason", grant.reason)?;
         Ok(table)
     });
+    methods.add_method("withdraw_file_drop_binding", |_, this, config: LuaValue| {
+        let config = arg::<LuaTable>(config, "file-drop binding identity")?;
+        check_keys(
+            &config,
+            &[
+                "producer_epoch",
+                "context_id",
+                "surface_id",
+                "surface_generation",
+            ],
+            "file-drop binding identity",
+        )?;
+        let binding = vivid_sdk::disabled_file_drop_binding(
+            FileDropEpoch::new(need(&config, "producer_epoch")?),
+            need(&config, "context_id")?,
+            need(&config, "surface_id")?,
+            SurfaceGeneration::new(need(&config, "surface_generation")?),
+        );
+        this.get()?
+            .withdraw_file_drop_binding(&binding, &RequestMetadata::default())
+            .map(|_| ())
+            .lua()
+    });
     methods.add_method("accept_file_drop", |lua, this, config: LuaValue| {
         let config = arg::<LuaTable>(config, "acceptance")?;
         check_keys(

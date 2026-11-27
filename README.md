@@ -239,6 +239,17 @@ owner-qualified `DesktopInputTarget`; selection alone never grants input. See
 [desktop presenter input](docs/DESKTOP-INPUT.md) for admission, revocation,
 generation, reconnect, and producer injection requirements.
 
+Producers that negotiate `file-drop-v1` and `file-drop-withdraw-v1` can stop
+future offers while previously accepted transfers continue. Rust exposes
+`Session::withdraw_file_drop_binding` and the bounded `FileDropReceiver`
+equivalent. A `FileDropBindingGuard` builds the prospective request with
+`withdraw()` and can still build a later explicit revocation with `disable()`.
+TypeScript exposes `fileDrop.withdrawBinding`, Python exposes
+`file_drop.withdraw_binding`, and Lua exposes `session:withdraw_file_drop_binding`.
+Supply a fresh epoch and the original context, surface and surface generation.
+The call completes when the presenter acknowledges the exact disabled binding.
+An ordinary disable at a later epoch revokes earlier accepted transfers.
+
 A terminating gateway enables inner file-drop negotiation with
 `VirtualVivid::enable_file_drop_relay(true)` once its attached foreground can
 complete the outer copy. The gateway selects the visible destination from

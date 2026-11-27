@@ -7,9 +7,9 @@ use vivid_protocol::file_drop::{
 };
 use vivid_protocol::revision::{FileTransferGeneration, SurfaceGeneration};
 use vivid_sdk::{
-    CORE_CONTROL, CleanupPolicy, FILE_DROP, FileDropBindingGuard, LIVE_MEDIA, LaneClass,
-    LeaseConnection, ProducerConfig, RequestMetadata, SLOT_RASTER, Session, SessionEvent,
-    SessionLeaseBuilder, SurfaceBuilder, TERMINAL_SURFACE, TrackBuilder, TrackMode,
+    CORE_CONTROL, CleanupPolicy, FILE_DROP, FILE_DROP_WITHDRAW, FileDropBindingGuard, LIVE_MEDIA,
+    LaneClass, LeaseConnection, ProducerConfig, RequestMetadata, SLOT_RASTER, Session,
+    SessionEvent, SessionLeaseBuilder, SurfaceBuilder, TERMINAL_SURFACE, TrackBuilder, TrackMode,
 };
 
 pub(super) fn run() -> io::Result<serde_json::Value> {
@@ -20,7 +20,7 @@ pub(super) fn run() -> io::Result<serde_json::Value> {
     ];
     profiles.sort();
     let mut required = profiles.clone();
-    required.push(FILE_DROP.to_owned());
+    required.extend([FILE_DROP.to_owned(), FILE_DROP_WITHDRAW.to_owned()]);
     required.sort();
     let mut root = Session::connect(ProducerConfig {
         required_profiles: required,
@@ -119,6 +119,21 @@ pub(super) fn run() -> io::Result<serde_json::Value> {
         &meta,
     )?;
     let tuple = offer.binding;
+    root.withdraw_file_drop_binding(
+        &vivid_sdk::disabled_file_drop_binding(
+            tuple.producer_epoch.advance()?,
+            context,
+            0,
+            SurfaceGeneration::ZERO,
+        ),
+        &meta,
+    )?;
+    let after_withdraw = root.query_file_drop(
+        QueryFileDrop {
+            drop_id: tuple.drop_id,
+        },
+        &meta,
+    )?;
     let mut transfer =
         root.open_incoming_file_transfer(vivid_sdk::IncomingFileTransferRequest {
             producer_epoch: tuple.producer_epoch,
@@ -162,7 +177,7 @@ pub(super) fn run() -> io::Result<serde_json::Value> {
     Ok(serde_json::json!({
         "lease":{"id":grant.lease_id.to_string(),"sameSession":before.session_id==after.session_id,
           "generations":[before.resume_generation,after.resume_generation],"staleRejected":stale},
-        "fileDrop":{"received":bytes.len(),"offset":offset,"binding":binding.state as u64,"transfer":accepted.transfer_id,"state":status.state as u64,
+        "fileDrop":{"afterWithdraw":after_withdraw.state as u64,"received":bytes.len(),"offset":offset,"binding":binding.state as u64,"transfer":accepted.transfer_id,"state":status.state as u64,
           "committedOffset":status.committed_offset}
     }))
 }

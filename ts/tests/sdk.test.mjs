@@ -29,6 +29,21 @@ test("constants come from the SDK table", () => {
   assert.ok(constantTable().length > 90);
 });
 
+test("file-drop withdrawal validates its profile and exact owner identity", async () => {
+  const { fileDrop, PROFILE_FILE_DROP, PROFILE_FILE_DROP_WITHDRAW } = await import("../../dist/index.js");
+  const scope = { producerEpoch: 9007199254740993n, contextId: 1n, surfaceId: 0n, surfaceGeneration: 0n };
+  const legacy = await connect({ dryRun: true, optionalProfiles: [PROFILE_FILE_DROP] });
+  const session = await connect({ dryRun: true, optionalProfiles: [PROFILE_FILE_DROP, PROFILE_FILE_DROP_WITHDRAW] });
+  try {
+    await assert.rejects(fileDrop.withdrawBinding(legacy, scope), /was not negotiated/);
+    await fileDrop.withdrawBinding(session, scope);
+    await assert.rejects(fileDrop.withdrawBinding(session, { ...scope, contextId: 0n }));
+  } finally {
+    await session.close();
+    await legacy.close();
+  }
+});
+
 test("every table name is reachable from the package", async () => {
   const published = await import("../../dist/index.js");
   // The table is the SDK's; a name it carries that this package does not re-export is a

@@ -201,6 +201,21 @@ export async function setBinding(
   )) as FileDropGrant;
 }
 
+/** Withdraw future offers and wait for acknowledgement. Accepted transfers keep their original grants. */
+export async function withdrawBinding(
+  session: Session,
+  binding: {
+    readonly producerEpoch: number | bigint;
+    readonly contextId: number | bigint;
+    readonly surfaceId: number | bigint;
+    readonly surfaceGeneration: number | bigint;
+  },
+): Promise<void> {
+  await call(session.raw.withdrawFileDropBinding(
+    binding.producerEpoch, binding.contextId, binding.surfaceId, binding.surfaceGeneration,
+  ));
+}
+
 /** Accept an offer, naming the transfer this receiver is about to read. */
 export async function accept(
   session: Session,

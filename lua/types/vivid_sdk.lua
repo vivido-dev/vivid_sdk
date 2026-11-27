@@ -33,6 +33,7 @@
 ---@field PROFILE_DESKTOP_INPUT string
 ---@field PROFILE_FILE_DROP string
 ---@field PROFILE_FILE_DROP_PATH string
+---@field PROFILE_FILE_DROP_WITHDRAW string
 ---@field PROFILE_OBSERVABILITY string
 ---@field PROFILE_WEB_CARRIER string
 ---@field PROFILE_TERMINAL_OVERLAY string
@@ -791,6 +792,10 @@ function Session:open_input_lane(lane_generation) end
 ---@param binding vivid_sdk.FileDropBinding
 ---@return vivid_sdk.FileDropGrant
 function Session:set_file_drop_binding(binding) end
+
+---Withdraw future offers and wait for acknowledgement. Accepted transfers retain their grants.
+---@param binding {producer_epoch: vivid_sdk.WireInteger, context_id: vivid_sdk.WireInteger, surface_id: vivid_sdk.WireInteger, surface_generation: vivid_sdk.WireInteger}
+function Session:withdraw_file_drop_binding(binding) end
 
 ---@class vivid_sdk.FileDropAcceptance
 ---@field drop vivid_sdk.FileDropTuple The complete identity the offer carried.

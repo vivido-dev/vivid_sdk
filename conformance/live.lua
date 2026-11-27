@@ -2,7 +2,7 @@ local sdk = require("vivid_sdk")
 local lease_id="9007199254740993"
 local profiles={sdk.PROFILE_CORE,sdk.PROFILE_LIVE_MEDIA,sdk.PROFILE_TERMINAL_SURFACE}
 table.sort(profiles)
-local required={sdk.PROFILE_CORE,sdk.PROFILE_LIVE_MEDIA,sdk.PROFILE_TERMINAL_SURFACE,sdk.PROFILE_FILE_DROP}
+local required={sdk.PROFILE_CORE,sdk.PROFILE_LIVE_MEDIA,sdk.PROFILE_TERMINAL_SURFACE,sdk.PROFILE_FILE_DROP,sdk.PROFILE_FILE_DROP_WITHDRAW}
 table.sort(required)
 local root=sdk.connect({required_profiles=required})
 local context=root:info().root_context_id
@@ -48,6 +48,8 @@ until (offer and offer.kind=="file_drop_offered") or os.time()>=deadline
 assert(offer and offer.kind=="file_drop_offered","file offer timed out")
 local accepted=root:accept_file_drop({drop=offer.binding,transfer_id=17,transfer_generation=1,
   maximum_record_body=4096,initial_maximum_body_bytes=4096,initial_maximum_records=1})
+root:withdraw_file_drop_binding({producer_epoch=2,context_id=context,surface_id=0,surface_generation=0})
+local after_withdraw=root:query_file_drop(offer.binding.drop_id).state
 local request = {transfer_id=17,transfer_generation=1,declared_length=offer.declared_length,
   maximum_record_body=4096,maximum_body_bytes=4096,maximum_records=1}
 for key,value in pairs(offer.binding) do request[key]=value end
@@ -60,6 +62,6 @@ root:cancel_file_drop(offer.binding,1)
 local status=root:query_file_drop(offer.binding.drop_id)
 root:close()
 print(string.format([[{"lease":{"id":"%s","sameSession":%s,"generations":[%d,%d],"staleRejected":%s},]]
-  .. [["fileDrop":{"received":%d,"offset":%d,"binding":%d,"transfer":%d,"state":%d,"committedOffset":%d}}]],
+  .. [["fileDrop":{"afterWithdraw":%d,"received":%d,"offset":%d,"binding":%d,"transfer":%d,"state":%d,"committedOffset":%d}}]],
   tostring(grant.lease_id), tostring(before.session_id==after.session_id), before.resume_generation, after.resume_generation,
-  tostring(stale),#first.bytes,first.offset,binding.state,accepted.transfer_id,status.state,status.committed_offset))
+  tostring(stale),after_withdraw,#first.bytes,first.offset,binding.state,accepted.transfer_id,status.state,status.committed_offset))

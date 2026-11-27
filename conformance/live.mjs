@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 
 const profiles = [sdk.PROFILE_CORE, sdk.PROFILE_LIVE_MEDIA, sdk.PROFILE_TERMINAL_SURFACE].sort();
-const root = await sdk.connect({ optionalProfiles: [], requiredProfiles: [...profiles, sdk.PROFILE_FILE_DROP].sort() });
+const root = await sdk.connect({ optionalProfiles: [], requiredProfiles: [...profiles, sdk.PROFILE_FILE_DROP, sdk.PROFILE_FILE_DROP_WITHDRAW].sort() });
 const contextId = Number(root.info().rootContextId);
 const grant = await sdk.lease.createSessionLease(root, { contextId, leaseId: (1n << 53n) + 1n,
   permittedProfiles: profiles, cleanupPolicy: sdk.CLEANUP_SUSPEND_ON_UNCLEAN_LOSS, disconnectGraceUs: 12000000n });
@@ -47,6 +47,8 @@ const drop = { producerEpoch: binding.producerEpoch, grantGeneration: binding.gr
   surfaceId: 0, surfaceGeneration: 0, dropId: offer.objectId };
 const accepted = await sdk.fileDrop.accept(root, { drop, transferId: 17, transferGeneration: 1,
   maximumRecordBody: 4096, initialMaximumBodyBytes: 4096, initialMaximumRecords: 1 });
+await sdk.fileDrop.withdrawBinding(root, {producerEpoch: 2n, contextId, surfaceId: 0, surfaceGeneration: 0});
+const afterWithdraw = (await sdk.fileDrop.query(root, drop.dropId)).state;
 const transfer = await sdk.fileDrop.openTransfer(root, { ...drop, transferId: 17, transferGeneration: 1,
   declaredLength: Number(offer.declaredLength), maximumRecordBody: 4096, maximumBodyBytes: 4096, maximumRecords: 1 });
 transfer.setReadDeadline(4000000);
@@ -72,5 +74,5 @@ await root.close();
 console.log(JSON.stringify({
   lease: { id: grant.leaseId.toString(), sameSession: before.sessionId === after.sessionId,
     generations: [Number(before.resumeGeneration), Number(after.resumeGeneration)], staleRejected },
-  fileDrop: { received: first.bytes.length, offset: first.offset, binding: binding.state, transfer: accepted.transferId, state: status.state, committedOffset: status.committedOffset }
+  fileDrop: { afterWithdraw, received: first.bytes.length, offset: first.offset, binding: binding.state, transfer: accepted.transferId, state: status.state, committedOffset: status.committedOffset }
 }));

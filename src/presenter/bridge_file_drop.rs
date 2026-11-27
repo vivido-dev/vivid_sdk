@@ -50,7 +50,14 @@ pub(super) struct Drops {
     enabled: bool,
     next_grant: u64,
     next_offer: u64,
-    bindings: HashMap<SurfaceKey, (wire::FileDropBinding, FileDropGrant)>,
+    bindings: HashMap<
+        SurfaceKey,
+        (
+            wire::FileDropBinding,
+            FileDropGrant,
+            wire::FileDropBindingOperation,
+        ),
+    >,
     offers: HashMap<(u64, u64), Offer>,
 }
 
@@ -129,16 +136,16 @@ impl VirtualVivid {
                 }
                 state.maintenance_started = true;
             }
-            state
-                .config
-                .supported_profiles
-                .push(registry::FILE_DROP.to_owned());
+            state.config.supported_profiles.extend([
+                registry::FILE_DROP.to_owned(),
+                registry::FILE_DROP_WITHDRAW.to_owned(),
+            ]);
             state.config.supported_profiles.sort();
         } else {
             state
                 .config
                 .supported_profiles
-                .retain(|p| p != registry::FILE_DROP);
+                .retain(|p| p != registry::FILE_DROP && p != registry::FILE_DROP_WITHDRAW);
             for key in state
                 .file_drops
                 .bindings
@@ -160,7 +167,7 @@ impl VirtualVivid {
             .file_drops
             .bindings
             .iter()
-            .filter_map(|(&key, (_, grant))| descriptor(&state, key, *grant))
+            .filter_map(|(&key, (_, grant, _))| descriptor(&state, key, *grant))
             .collect::<Vec<_>>();
         bindings.sort_by_key(|b| (b.pane, b.producer, b.context, b.surface));
         bindings
@@ -402,7 +409,11 @@ fn set_binding(
     state: &mut State,
     owner: u64,
     request: wire::FileDropBinding,
+    operation: wire::FileDropBindingOperation,
 ) -> Result<FileDropGrant, ControlError> {
+    operation
+        .validate(&request, request.surface_id)
+        .map_err(malformed)?;
     require_root_context(state, owner, request.context_id)?;
     let key = SurfaceKey {
         session: owner,
@@ -419,12 +430,12 @@ fn set_binding(
             "file-drop surface is absent or stale",
         ));
     }
-    if let Some((previous, result)) = state.file_drops.bindings.get(&key) {
+    if let Some((previous, result, previous_operation)) = state.file_drops.bindings.get(&key) {
         if request.producer_epoch < previous.producer_epoch {
             return Err(ControlError::state("stale file-drop producer epoch"));
         }
         if request.producer_epoch == previous.producer_epoch {
-            return (previous == &request)
+            return (previous == &request && *previous_operation == operation)
                 .then_some(*result)
                 .ok_or_else(|| ControlError::bad("file-drop epoch reused with different fields"));
         }
@@ -442,15 +453,19 @@ fn set_binding(
     let pane = state.sessions[&owner].pane;
     let occupied = !disabled
         && key.surface == 0
-        && state.file_drops.bindings.iter().any(|(other, (_, grant))| {
-            *other != key
-                && other.surface == 0
-                && grant.state == wire::FileDropBindingState::Enabled
-                && state
-                    .sessions
-                    .get(&other.session)
-                    .is_some_and(|s| s.pane == pane)
-        });
+        && state
+            .file_drops
+            .bindings
+            .iter()
+            .any(|(other, (_, grant, _))| {
+                *other != key
+                    && other.surface == 0
+                    && grant.state == wire::FileDropBindingState::Enabled
+                    && state
+                        .sessions
+                        .get(&other.session)
+                        .is_some_and(|s| s.pane == pane)
+            });
     let generation = if disabled {
         0
     } else {
@@ -486,7 +501,9 @@ fn set_binding(
             .min(wire::DEFAULT_FILE_TRANSFER_IDLE_US),
         reason: u64::from(occupied),
     };
-    if grant.state == wire::FileDropBindingState::Enabled {
+    if grant.state == wire::FileDropBindingState::Enabled
+        || operation == wire::FileDropBindingOperation::Withdraw
+    {
         // A focus change can replace the current destination. An accepted transfer continues
         // against its original complete tuple; only pending offers lose their authority.
         let pending: Vec<_> = state
@@ -508,7 +525,10 @@ fn set_binding(
         retire_surface(state, key);
     }
     state.file_drops.next_grant = state.file_drops.next_grant.max(generation);
-    state.file_drops.bindings.insert(key, (request, grant));
+    state
+        .file_drops
+        .bindings
+        .insert(key, (request, grant, operation));
     advance_projection(state);
     Ok(grant)
 }
@@ -531,12 +551,28 @@ pub(super) fn control(
     expire(state);
     let id = record.object_id;
     match record.record_type {
-        messages::SET_FILE_DROP_BINDING if state.file_drops.enabled => {
+        messages::SET_FILE_DROP_BINDING | messages::WITHDRAW_FILE_DROP_BINDING
+            if state.file_drops.enabled =>
+        {
+            let operation = if record.record_type == messages::WITHDRAW_FILE_DROP_BINDING {
+                if !state.sessions[&owner]
+                    .accepted_profiles
+                    .contains(registry::FILE_DROP_WITHDRAW)
+                {
+                    return Err(ControlError {
+                        code: messages::ERROR_UNSUPPORTED_PROFILE,
+                        message: "file-drop-withdraw-v1 was not negotiated",
+                    });
+                }
+                wire::FileDropBindingOperation::Withdraw
+            } else {
+                wire::FileDropBindingOperation::Set
+            };
             let request = wire::FileDropBinding::decode(id, value).map_err(malformed)?;
             Ok((
                 messages::FILE_DROP_BOUND,
                 id,
-                set_binding(state, owner, request)?.payload(),
+                set_binding(state, owner, request, operation)?.payload(),
             ))
         }
         messages::ACCEPT_FILE_DROP => {
