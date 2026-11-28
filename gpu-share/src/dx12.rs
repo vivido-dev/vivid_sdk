@@ -254,7 +254,9 @@ impl Dx12FramePool {
                 Count: 1,
                 Quality: 0,
             },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            // D3D11 OpenSharedResource1 requires this shared texture to support a render target.
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+                | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..Default::default()
         };
         let heap = D3D12_HEAP_PROPERTIES {
@@ -267,14 +269,18 @@ impl Dx12FramePool {
         // unnamed, non-inheritable NT handles. OwnedHandle closes each exactly once.
         let (resource, texture, producer_fence, fence, adapter) = unsafe {
             let mut resource: Option<ID3D12Resource> = None;
-            native.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_SHARED,
-                &native_desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut resource,
-            )?;
+            native
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_SHARED,
+                    &native_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut resource,
+                )
+                .map_err(|error| {
+                    io::Error::other(format!("create shared DX12 texture: {error}"))
+                })?;
             let resource = resource.ok_or_else(|| io::Error::other("missing DX12 resource"))?;
             let producer_fence: ID3D12Fence = native.CreateFence(0, D3D12_FENCE_FLAG_SHARED)?;
             let texture = OwnedHandle::from_raw_handle(
@@ -400,7 +406,9 @@ impl Dx12FramePool {
             }
             let device5 = device.cast::<ID3D11Device5>()?;
             let mut producer: Option<ID3D11Fence> = None;
-            device5.OpenSharedFence(HANDLE(ticket.fence.as_raw_handle()), &mut producer)?;
+            device5
+                .OpenSharedFence(HANDLE(ticket.fence.as_raw_handle()), &mut producer)
+                .map_err(|error| io::Error::other(format!("open shared DX12 fence: {error}")))?;
             if producer
                 .ok_or_else(|| io::Error::other("missing imported fence"))?
                 .GetCompletedValue()
@@ -408,8 +416,9 @@ impl Dx12FramePool {
             {
                 return Err(io::Error::other("imported producer fence unavailable"));
             }
-            let source: ID3D11Texture2D =
-                device5.OpenSharedResource1(HANDLE(ticket.texture.as_raw_handle()))?;
+            let source: ID3D11Texture2D = device5
+                .OpenSharedResource1(HANDLE(ticket.texture.as_raw_handle()))
+                .map_err(|error| io::Error::other(format!("open shared DX12 texture: {error}")))?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             source.GetDesc(&mut desc);
             if desc.Width != ticket.width

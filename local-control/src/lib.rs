@@ -315,11 +315,13 @@ mod platform {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
-        ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT,
-        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_TIMEOUT,
+        ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+        ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -474,23 +476,37 @@ mod platform {
         /// Returns an I/O error if the endpoint is unavailable or the connection cannot be established.
         pub fn connect(endpoint: &Path) -> io::Result<Self> {
             let endpoint = wide_path(endpoint)?;
-            // SAFETY: The endpoint is a live NUL-terminated UTF-16 buffer, borrowed only for this bounded wait.
-            if unsafe { WaitNamedPipeW(endpoint.as_ptr(), 3_000) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: The endpoint is NUL-terminated; null optional pointers select defaults and the returned handle is checked.
-            let handle = unsafe {
-                CreateFileW(
-                    endpoint.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    0,
-                    ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
-                    ptr::null_mut(),
-                )
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let handle = loop {
+                // SAFETY: The endpoint is NUL-terminated and the returned handle is checked.
+                let raw = unsafe {
+                    CreateFileW(
+                        endpoint.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED,
+                        ptr::null_mut(),
+                    )
+                };
+                match OwnedHandle::new(raw) {
+                    Ok(handle) => break handle,
+                    Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {}
+                    Err(error) => return Err(error),
+                }
+                // WaitNamedPipe does not reserve an instance. A competing client can take
+                // it first, so retry CreateFile with the same overall deadline.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let millis = u32::try_from(remaining.as_millis()).unwrap_or(3_000).max(1);
+                // SAFETY: The endpoint buffer stays live through the synchronous wait.
+                if unsafe { WaitNamedPipeW(endpoint.as_ptr(), millis) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
             };
-            let handle = OwnedHandle::new(handle)?;
             require_pipe_server_owner(handle.raw())?;
             Ok(Self::from_handle(handle, false))
         }
@@ -1023,6 +1039,42 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn concurrent_clients_connect_to_the_same_owner() {
+            let endpoint = Path::new(r"\\.\pipe").join(format!(
+                "vivid-local-control-concurrent-{}",
+                std::process::id()
+            ));
+            let listener = LocalListener::bind(&endpoint).unwrap();
+            const CLIENTS: u8 = 12;
+            let timeout = Duration::from_secs(3);
+            let barrier = std::sync::Barrier::new(usize::from(CLIENTS) + 1);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..CLIENTS {
+                        let mut stream = listener.accept_timeout(timeout).unwrap();
+                        stream.set_read_timeout(Some(timeout)).unwrap();
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        stream.write_all(&byte).unwrap();
+                    }
+                });
+                for value in 0..CLIENTS {
+                    let (endpoint, barrier) = (&endpoint, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let mut stream = LocalStream::connect(endpoint).unwrap();
+                        stream.set_read_timeout(Some(timeout)).unwrap();
+                        stream.write_all(&[value]).unwrap();
+                        let mut reply = [0];
+                        stream.read_exact(&mut reply).unwrap();
+                        assert_eq!(reply, [value]);
+                    });
+                }
+            });
+        }
 
         #[test]
         fn timed_out_write_retires_pending_io_before_releasing_its_buffer() {

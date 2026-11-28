@@ -200,7 +200,9 @@ impl Dx12Surface {
             return;
         }
         // SAFETY: the caller owns the immediate context for the entire callback.
-        if unsafe { self.draw_locked(&mut state, device, sample) }.is_err() {
+        if let Err(_error) = unsafe { self.draw_locked(&mut state, device, sample) } {
+            #[cfg(feature = "test-util")]
+            eprintln!("Windows shared-frame draw failed: {_error}");
             state.failed = true;
             state.pending = None;
             state.dest = None;
