@@ -208,9 +208,10 @@ images, typed Canvas builders, and asynchronous event iteration. Overlay revisio
 use `bigint`. See the [overlay API and validation guide](OVERLAYS.md#python-and-typescript).
 These APIs target direct Vivido connections; terminating SDK presenters reject the profiles.
 
-This is a source-build preview: npm platform prebuild packages and optional dependencies are not
-wired for distribution yet. Run `npm ci` and `npm run build:debug` in this checkout. The sibling
-`vivid_protocol` branch is a build prerequisite.
+The preview wrapper declares exact-version optional addons for macOS, Linux and Windows
+on arm64 and x64. The Linux package also specifies glibc or musl. Local release candidates
+can be installed from a matching pair of tarballs. To build from source, run `npm ci` and
+`npm run build:debug` in this checkout with the matching sibling `vivid_protocol` revision.
 
 Lease IDs, session metadata, resource contracts, control payload keys and unsigned scalar values
 use `bigint`. Lease options also accept safe integer numbers. Use `bigint` for timed-media packet
@@ -227,6 +228,6 @@ transport failures within its original deadline. Authentication bytes stay in th
 
 ## Qualifying native packages
 
-Run `npm run build` on the target machine, then `npm run test:packed`. This packs the wrapper and the platform addon into separate tarballs, installs them in a fresh offline directory with install scripts disabled, and checks exact pixels over a loopback connection. The test also checks the diagnostic when the optional addon is missing.
+Run `npm run build` on the target machine, then `npm run test:packed`. One clean project installs the wrapper and target addon from local tarballs offline. Another requests just the wrapper by name from a loopback registry serving those tarballs. The latter checks that npm selected the native package as an optional dependency. Both exercise a producer and presenter with exact pixels and install scripts disabled. A wrapper-only negative control checks the missing-addon diagnostic.
 
 To retain the tarballs, run `npm pack --pack-destination DIR` and `npm run pack:native -- DIR` with an existing output directory. Both package versions must match. On Linux the addon name also identifies the C library (`gnu` or `musl`). Public registry availability is independent of local packaging.

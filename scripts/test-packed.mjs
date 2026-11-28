@@ -5,6 +5,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkRegistryInstall } from "./test-packed-registry.mjs";
 import { nativeTarget } from "../dist/native-target.js";
 
 assert.deepEqual(nativeTarget("linux", "x64", () => ({ header: { glibcVersionRuntime: "2.39" } })),
@@ -51,6 +52,8 @@ try {
     (error) => error.stderr?.toString().includes("unsupported Vivid native addon target"));
   npm([...install, join(dir, wrapper.filename), join(dir, nativeName)], consumer);
   execFileSync(process.execPath, ["smoke.mjs"], { cwd: consumer, stdio: "inherit" });
+  const addon = { name: `${wrapper.name}-${nativeTarget().suffix}`, filename: nativeName };
+  await checkRegistryInstall(dir, consumer, wrapper, addon, npmCli);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
