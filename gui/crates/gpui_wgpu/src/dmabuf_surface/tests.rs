@@ -9,6 +9,16 @@ fn publish(
     queue: &wgpu::Queue,
     color: [f32; 4],
 ) -> (FrameKey, Pending) {
+    produce(pool, device, queue, color, false)
+}
+
+fn produce(
+    pool: &Pool,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    color: [f32; 4],
+    cancelled: bool,
+) -> (FrameKey, Pending) {
     // SAFETY: the fixture uses the WGPU logical device with its actual enabled names.
     let native = unsafe { device.as_hal::<Vulkan>() }.unwrap();
     let sharing = unsafe {
@@ -57,8 +67,14 @@ fn publish(
         })
         .unwrap();
     // SAFETY: the GPU completed the full write, release barrier and signal.
-    let pending = unsafe { ticket.publish(&mut image) }.unwrap();
-    (image.key().clone(), pending)
+    let key = image.key().clone();
+    let pending = if cancelled {
+        // SAFETY: the write is complete and cancellation never publishes its signal.
+        unsafe { ticket.publish_after_completion(image, drop) }
+    } else {
+        unsafe { ticket.publish(&mut image) }.unwrap()
+    };
+    (key, pending)
 }
 
 fn scene(left: &Arc<DmabufSurface>, right: &Arc<DmabufSurface>) -> Scene {
@@ -129,6 +145,17 @@ fn two_surface_scene_imports_clips_and_retires_on_the_shared_gui_queue() {
     assert_ne!(first.get_pixel(0, 3), first.get_pixel(3, 3));
     assert_ne!(first.get_pixel(8, 3), first.get_pixel(11, 3));
     settle(|| !left.pending() && !right.pending() && budget.allocated() == 2);
+    let (key, cancelled) = produce(left.pool(), &producer, &queue, [0., 0., 0., 1.], true);
+    assert!(left.offer(key, cancelled));
+    let unchanged = renderer.render_scene_to_image(&retained, viewport).unwrap();
+    assert_eq!(unchanged.get_pixel(3, 3), first.get_pixel(3, 3));
+    assert!(!left.failed() && !left.pending());
+    let (key, next) = publish(left.pool(), &producer, &queue, [1., 0., 1., 1.]);
+    assert!(left.offer(key, next));
+    let updated = renderer.render_scene_to_image(&retained, viewport).unwrap();
+    assert_eq!(updated.get_pixel(3, 3).0, [255, 0, 255, 255]);
+    assert_eq!(updated.get_pixel(11, 3), first.get_pixel(11, 3));
+    settle(|| !left.pending() && budget.allocated() == 2);
     let new_pool = left.pool().replace().unwrap();
     left.retire();
     // A fresh logical device opened without sharing extensions must fail only

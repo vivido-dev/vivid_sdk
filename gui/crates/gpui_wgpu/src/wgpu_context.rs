@@ -82,9 +82,8 @@ impl DeviceErrorState {
             let errors = Arc::clone(&errors);
             move |reason, message| {
                 log::error!("wgpu device lost: reason={reason:?}, message={message}");
-                if reason != wgpu::DeviceLostReason::Destroyed {
-                    errors.lost.store(true, Ordering::Relaxed);
-                }
+                // Explicit destruction also invalidates every observer of this device.
+                errors.lost.store(true, Ordering::Relaxed);
             }
         });
         device.on_uncaptured_error(Arc::new({

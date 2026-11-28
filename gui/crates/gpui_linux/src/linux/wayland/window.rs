@@ -1940,6 +1940,23 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().background_appearance
     }
 
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    fn destroy_gui_device_for_test(&self) -> anyhow::Result<()> {
+        let client = self.borrow().client.get_client();
+        let state = client.borrow();
+        let context = state.gpu_context.borrow();
+        let gpu = context
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no GUI device"))?;
+        gpu.device.destroy();
+        let _ = gpu.device.poll(gpui_wgpu::wgpu::PollType::Poll);
+        anyhow::ensure!(
+            gpu.device_lost(),
+            "logical destruction did not notify the GUI renderer"
+        );
+        Ok(())
+    }
+
     fn is_subpixel_rendering_supported(&self) -> bool {
         let client = self.borrow().client.get_client();
         let state = client.borrow();

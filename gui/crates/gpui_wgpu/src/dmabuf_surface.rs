@@ -26,6 +26,7 @@ struct State {
     pending: Option<(FrameKey, Pending, Instant)>,
     copy: Option<Copy>,
     failed: bool,
+    device_changed: bool,
 }
 
 /// One Linux Terminal owner and geometry generation with a reusable GUI texture.
@@ -56,6 +57,7 @@ impl DmabufSurface {
                 pending: None,
                 copy: None,
                 failed: false,
+                device_changed: false,
             }),
         }
     }
@@ -104,6 +106,10 @@ impl DmabufSurface {
     pub fn ready(&self) -> bool {
         self.live.load(Ordering::Acquire) && self.state.lock().dest.is_some()
     }
+    /// Whether a replacement GUI device requires a fresh surface generation.
+    pub fn device_changed(&self) -> bool {
+        self.state.try_lock().is_some_and(|s| s.device_changed)
+    }
     /// Whether this owner needs to switch to readback.
     pub fn failed(&self) -> bool {
         let Some(mut s) = self.state.try_lock() else {
@@ -140,7 +146,12 @@ impl DmabufSurface {
             .as_ref()
             .is_some_and(|dest| &dest.device != device || &dest.queue != queue)
         {
-            return Err(io::Error::other("GUI device replaced"));
+            self.live.store(false, Ordering::Release);
+            s.device_changed = true;
+            s.copy = None;
+            s.pending = None;
+            s.dest = None;
+            return Ok(());
         }
         let Some((key, transfer, offered)) = s.pending.as_mut() else {
             return Ok(());
@@ -178,8 +189,16 @@ impl DmabufSurface {
         } else {
             None
         };
-        let Some(image) = self.pool.try_import(&sharing, key, transfer)? else {
-            return Ok(());
+        let image = match self.pool.try_import(&sharing, key, transfer) {
+            Ok(Some(image)) => image,
+            Ok(None) => return Ok(()),
+            // A cancelled producer never published this frame. Its replacement
+            // can still use the owner's pool, and the last good texture is valid.
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                s.pending = None;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         };
         // SAFETY: the wgpu device owns this exact Vulkan logical device and its instance.
         let image = unsafe { image.retain_device(device.clone()) };

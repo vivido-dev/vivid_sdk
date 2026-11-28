@@ -259,6 +259,9 @@ pub struct WgpuRenderer {
     is_bgr: bool,
     failed_frame_count: u32,
     device_errors: Arc<DeviceErrorState>,
+    // Retained across failed recovery attempts, when the shared context is empty.
+    #[cfg(not(target_family = "wasm"))]
+    recover_with_software: bool,
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
@@ -556,6 +559,8 @@ impl WgpuRenderer {
             is_bgr: false,
             failed_frame_count: 0,
             device_errors: Arc::clone(context.errors()),
+            #[cfg(not(target_family = "wasm"))]
+            recover_with_software: context.adapter.get_info().device_type == wgpu::DeviceType::Cpu,
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
@@ -2374,20 +2379,16 @@ impl WgpuRenderer {
             self.state = RendererState::Released;
             *gpu_context.borrow_mut() = None;
 
-            // Wait briefly for the GPU driver to stabilize, then try to
-            // recreate the context without software renderers. If this fails
-            // the caller should request another frame and retry — the real GPU
-            // may need more time to come back (e.g. after suspend/resume).
-            std::thread::sleep(std::time::Duration::from_millis(350));
-
+            // The platform paces retries between frames. Hardware windows wait for
+            // hardware; a window already running on software may use it again.
             let instance = WgpuContext::instance(Some(Box::new(window.clone())));
             let surface = create_surface(&instance, window_handle.as_raw())?;
-            let new_context = WgpuContext::new_rejecting_software(
-                instance,
-                &surface,
-                &config,
-                self.compositor_gpu,
-            )?;
+            let create = if self.recover_with_software {
+                WgpuContext::new
+            } else {
+                WgpuContext::new_rejecting_software
+            };
+            let new_context = create(instance, &surface, &config, self.compositor_gpu)?;
             *gpu_context.borrow_mut() = Some(new_context);
             surface
         } else {

@@ -3134,6 +3134,17 @@ impl Window {
         self.platform_window.insets()
     }
 
+    /// Destroys the native Wayland renderer device for recovery qualification.
+    ///
+    /// # Errors
+    /// Returns an error when the window has no live native Wayland renderer.
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    pub fn destroy_gui_device_for_test(&mut self) -> anyhow::Result<()> {
+        self.platform_window.destroy_gui_device_for_test()?;
+        self.refresh();
+        Ok(())
+    }
+
     /// Reads the most recently drawn scene into an RGBA image.
     ///
     /// Available with `offscreen` or test support. Call [`Self::draw`] first;

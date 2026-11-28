@@ -1544,6 +1544,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         None
     }
 
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    fn destroy_gui_device_for_test(&self) -> Result<()> {
+        anyhow::bail!("GPU device destruction requires a native Wayland window")
+    }
+
     /// Renders the given scene to a texture and returns the pixel data as an RGBA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.

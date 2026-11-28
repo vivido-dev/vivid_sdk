@@ -51,8 +51,10 @@ Queue completion or device teardown retires the image. The producer never
 reuses this allocation, so there is no outgoing fence recipient. Consumers
 that hand storage back for reuse must submit the release signal, export it with
 `Image::release` and wait for `Completion::ready` before returning the storage.
-Resize, visibility changes and close retire the surface. An export or import
-failure switches that pane to readback while its terminal process keeps running.
+Resize, visibility changes and close retire the surface. When Wayland replaces the
+GUI's logical device, the host gives each pane a fresh pool generation and keeps
+its terminal process. A producer that withdraws an unpublished offer drops that
+frame. An incompatible or expired import selects readback for the affected pane.
 [Linux qualification](../../docs/plans/2026-11-26-vivid-stack/r02-linux-sharing.md)
 
 ## Windows DX12 to D3D11 embedding
