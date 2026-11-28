@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
     fmt,
-    os::unix::io::{AsFd, OwnedFd},
+    os::unix::io::OwnedFd,
     sync::{Arc, Mutex},
 };
 
@@ -118,6 +118,7 @@ where
 {
     fn update_focus<F: WaylandFocus>(
         &mut self,
+        epoch: u64,
         focus: Option<(F, Point<f64, Logical>)>,
         location: Point<f64, Logical>,
         serial: Serial,
@@ -179,6 +180,7 @@ where
                             WlDataOffer::interface(),
                             device.version(),
                             Arc::new(DndDataOffer {
+                                epoch,
                                 offer_data: offer_data.clone(),
                                 source: source.clone(),
                             }),
@@ -296,7 +298,13 @@ where
         // While the grab is active, no client has pointer focus
         handle.motion(data, None, event);
 
-        self.update_focus(focus, event.location, event.serial, event.time);
+        self.update_focus(
+            data.drag_focus_epoch(),
+            focus,
+            event.location,
+            event.serial,
+            event.time,
+        );
     }
 
     fn relative_motion(
@@ -440,7 +448,7 @@ where
 
     fn motion(
         &mut self,
-        _data: &mut D,
+        data: &mut D,
         _handle: &mut crate::input::touch::TouchInnerHandle<'_, D>,
         focus: Option<(<D as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
         event: &crate::input::touch::MotionEvent,
@@ -450,7 +458,13 @@ where
             return;
         }
 
-        self.update_focus(focus, event.location, SERIAL_COUNTER.next_serial(), event.time);
+        self.update_focus(
+            data.drag_focus_epoch(),
+            focus,
+            event.location,
+            SERIAL_COUNTER.next_serial(),
+            event.time,
+        );
     }
 
     fn frame(
@@ -509,8 +523,27 @@ struct OfferData {
 
 #[derive(Debug)]
 struct DndDataOffer {
+    epoch: u64,
     offer_data: Arc<Mutex<OfferData>>,
     source: WlDataSource,
+}
+
+/// The offer and original focus scope authorizing an in-progress native transfer.
+#[derive(Debug)]
+pub struct ClientDragOffer {
+    /// Destination offer receiving the transfer.
+    pub resource: WlDataOffer,
+    /// Host focus epoch captured when the offer was issued.
+    pub focus_epoch: u64,
+    state: Arc<Mutex<OfferData>>,
+}
+
+impl ClientDragOffer {
+    /// Reports cancellation or a drag leaving this destination before a successful drop.
+    pub fn cancelled(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.active && !state.finished
+    }
 }
 
 impl<D> ObjectData<D> for DndDataOffer
@@ -543,14 +576,14 @@ where
     }
 }
 
-fn handle_dnd<D>(handler: &mut D, offer: &WlDataOffer, request: wl_data_offer::Request, data: &DndDataOffer)
+fn handle_dnd<D>(handler: &mut D, offer: &WlDataOffer, request: wl_data_offer::Request, grant: &DndDataOffer)
 where
     D: DataDeviceHandler,
     D: 'static,
 {
     use self::wl_data_offer::Request;
-    let source = &data.source;
-    let mut data = data.offer_data.lock().unwrap();
+    let source = &grant.source;
+    let mut data = grant.offer_data.lock().unwrap();
     match request {
         Request::Accept { mime_type, .. } => {
             if let Some(mtype) = mime_type {
@@ -570,11 +603,18 @@ where
                 && source.alive()
                 && data.active;
             if valid {
-                source.send(mime_type, fd.as_fd());
+                drop(data);
+                let offer = ClientDragOffer {
+                    resource: offer.clone(),
+                    focus_epoch: grant.epoch,
+                    state: grant.offer_data.clone(),
+                };
+                handler.send_drag_data(source, offer, mime_type, fd);
             }
         }
         Request::Destroy => {
             if source.version() >= 3 && data.dropped && !data.finished {
+                data.active = false;
                 source.cancelled();
             }
         }

@@ -1581,9 +1581,26 @@
                          .user_data()
 --- a/src/wayland/selection/data_device/dnd_grab.rs
 +++ b/src/wayland/selection/data_device/dnd_grab.rs
-@@ -174,18 +174,20 @@
+@@ -1,7 +1,7 @@
+ use std::{
+     cell::RefCell,
+     fmt,
+-    os::unix::io::{AsFd, OwnedFd},
++    os::unix::io::OwnedFd,
+     sync::{Arc, Mutex},
+ };
+
+@@ -118,6 +118,7 @@
+ {
+     fn update_focus<F: WaylandFocus>(
+         &mut self,
++        epoch: u64,
+         focus: Option<(F, Point<f64, Logical>)>,
+         location: Point<f64, Logical>,
+         serial: Serial,
+@@ -174,18 +175,21 @@
                          let handle = self.dh.backend_handle();
- 
+
                          // create a data offer
 -                        let offer = handle
 -                            .create_object::<D>(
@@ -1602,6 +1619,7 @@
 +                            WlDataOffer::interface(),
 +                            device.version(),
 +                            Arc::new(DndDataOffer {
++                                epoch,
 +                                offer_data: offer_data.clone(),
 +                                source: source.clone(),
 +                            }),
@@ -1611,11 +1629,134 @@
 +                        let Ok(offer) = WlDataOffer::from_id(&self.dh, offer) else {
 +                            continue;
 +                        };
- 
+
                          // advertize the offer to the client
                          device.data_offer(&offer);
+@@ -294,7 +298,13 @@
+         // While the grab is active, no client has pointer focus
+         handle.motion(data, None, event);
+
+-        self.update_focus(focus, event.location, event.serial, event.time);
++        self.update_focus(
++            data.drag_focus_epoch(),
++            focus,
++            event.location,
++            event.serial,
++            event.time,
++        );
+     }
+
+     fn relative_motion(
+@@ -438,7 +448,7 @@
+
+     fn motion(
+         &mut self,
+-        _data: &mut D,
++        data: &mut D,
+         _handle: &mut crate::input::touch::TouchInnerHandle<'_, D>,
+         focus: Option<(<D as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
+         event: &crate::input::touch::MotionEvent,
+@@ -448,7 +458,13 @@
+             return;
+         }
+
+-        self.update_focus(focus, event.location, SERIAL_COUNTER.next_serial(), event.time);
++        self.update_focus(
++            data.drag_focus_epoch(),
++            focus,
++            event.location,
++            SERIAL_COUNTER.next_serial(),
++            event.time,
++        );
+     }
+
+     fn frame(
+@@ -507,8 +523,27 @@
+
+ #[derive(Debug)]
+ struct DndDataOffer {
++    epoch: u64,
+     offer_data: Arc<Mutex<OfferData>>,
+     source: WlDataSource,
++}
++
++/// The offer and original focus scope authorizing an in-progress native transfer.
++#[derive(Debug)]
++pub struct ClientDragOffer {
++    /// Destination offer receiving the transfer.
++    pub resource: WlDataOffer,
++    /// Host focus epoch captured when the offer was issued.
++    pub focus_epoch: u64,
++    state: Arc<Mutex<OfferData>>,
++}
++
++impl ClientDragOffer {
++    /// Reports cancellation or a drag leaving this destination before a successful drop.
++    pub fn cancelled(&self) -> bool {
++        let state = self.state.lock().unwrap();
++        !state.active && !state.finished
++    }
+ }
+
+ impl<D> ObjectData<D> for DndDataOffer
+@@ -541,14 +576,14 @@
+     }
+ }
+
+-fn handle_dnd<D>(handler: &mut D, offer: &WlDataOffer, request: wl_data_offer::Request, data: &DndDataOffer)
++fn handle_dnd<D>(handler: &mut D, offer: &WlDataOffer, request: wl_data_offer::Request, grant: &DndDataOffer)
+ where
+     D: DataDeviceHandler,
+     D: 'static,
+ {
+     use self::wl_data_offer::Request;
+-    let source = &data.source;
+-    let mut data = data.offer_data.lock().unwrap();
++    let source = &grant.source;
++    let mut data = grant.offer_data.lock().unwrap();
+     match request {
+         Request::Accept { mime_type, .. } => {
+             if let Some(mtype) = mime_type {
+@@ -568,11 +603,18 @@
+                 && source.alive()
+                 && data.active;
+             if valid {
+-                source.send(mime_type, fd.as_fd());
++                drop(data);
++                let offer = ClientDragOffer {
++                    resource: offer.clone(),
++                    focus_epoch: grant.epoch,
++                    state: grant.offer_data.clone(),
++                };
++                handler.send_drag_data(source, offer, mime_type, fd);
+             }
+         }
+         Request::Destroy => {
+             if source.version() >= 3 && data.dropped && !data.finished {
++                data.active = false;
+                 source.cancelled();
+             }
+         }
 --- a/src/wayland/selection/data_device/mod.rs
 +++ b/src/wayland/selection/data_device/mod.rs
+@@ -70,7 +70,7 @@
+
+ use std::{
+     cell::{Ref, RefCell},
+-    os::unix::io::OwnedFd,
++    os::unix::io::{AsFd, OwnedFd},
+ };
+
+ use tracing::instrument;
+@@ -100,7 +100,7 @@
+ mod source;
+
+ pub use device::{DataDeviceUserData, DND_ICON_ROLE};
+-pub use dnd_grab::DnDGrab;
++pub use dnd_grab::{ClientDragOffer, DnDGrab};
+ pub use server_dnd_grab::ServerDnDGrab;
+ pub use source::{with_source_metadata, DataSourceUserData, SourceMetadata};
+
 @@ -114,6 +114,22 @@
  pub trait DataDeviceHandler: Sized + SelectionHandler + ClientDndGrabHandler + ServerDndGrabHandler {
      /// [DataDeviceState] getter
@@ -1636,10 +1777,35 @@
 +    ) -> bool {
 +        self.allow_drag(client, seat, serial)
 +    }
- 
+
      /// Action chooser for DnD negociation
      fn action_choice(&mut self, available: DndAction, preferred: DndAction) -> DndAction {
-@@ -488,7 +504,14 @@
+@@ -133,6 +149,24 @@
+     ///   during the drag'n'drop.
+     /// * `seat` - The seat on which the DnD operation was started
+     fn started(&mut self, source: Option<WlDataSource>, icon: Option<WlSurface>, seat: Seat<Self>) {}
++
++    /// Identifies the host focus scope in which a new native offer originates.
++    fn drag_focus_epoch(&self) -> u64 {
++        0
++    }
++
++    /// Delivers an authorized receive request from a native drag offer.
++    ///
++    /// Compositors can mediate the stream or refuse it by dropping the descriptor.
++    fn send_drag_data(
++        &mut self,
++        source: &WlDataSource,
++        offer: ClientDragOffer,
++        mime_type: String,
++        fd: OwnedFd,
++    ) {
++        source.send(mime_type, fd.as_fd());
++    }
+
+     /// The drag'n'drop action was finished by the user releasing the buttons
+     ///
+@@ -488,7 +522,14 @@
                                  .user_data()
                                  .get::<RefCell<SeatData<D::SelectionUserData>>>()
                                  .unwrap();

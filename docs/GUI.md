@@ -903,7 +903,16 @@ The SDK re-originates completed content through the platform service; it does no
 forward another owner's native offers. The same application can drag between
 surfaces on its private display. The source needs the exact serial and origin
 of a delivered pointer press on the presented application. Native data-device
-peers negotiate their own MIME types and exchange the payload directly.
+peers negotiate their own MIME types. For each admitted receive request the
+host relays bytes from a source socket to the receiver's pipe or socket. Each
+display allows four issued drag writers independently of its selection jobs.
+Each relay stages at most 16 KiB and stops after one second without progress.
+A completed drop can drain while another drag starts in the same focus scope.
+Focus loss or cancellation retires the affected jobs. A writer queued to or
+held by the source stays charged until hangup or disconnection, and a closed
+writer stays charged while its receiver drains the last bytes. `resource_usage()`
+reports outstanding jobs, issued endpoints, host I/O descriptors, staged bytes
+and capacity refusals.
 The host presents the SHM drag icon with the cursor's 256-pixel and hotspot
 bounds. Losing the active pane cancels the grab and its pending offer.
 Cross-pane and OS drag-and-drop are unavailable. Data-control globals are absent.

@@ -46,9 +46,12 @@ pub(super) struct ClipboardFixture {
     stale: Option<wl_data_offer::WlDataOffer>,
     serial: u32,
     held: Vec<OwnedFd>,
+    drag: drag::FixtureDrag,
 }
 #[path = "gui_wayland_bitmap.rs"]
 mod bitmap;
+#[path = "gui_wayland_drag_streams.rs"]
+mod drag;
 #[path = "gui_wayland_selection_endpoints.rs"]
 mod endpoints;
 struct Platform {
@@ -685,6 +688,19 @@ impl Fixture {
             code
         };
         match code {
+            109 | 111 if self.clipboard.device.is_some() => {
+                self.clipboard.drag.armed = true;
+                self.clipboard.drag.blocked = code == 111;
+                self.root_color = Some([109, 0, 0, 255]);
+                self.draw(qh);
+            }
+            110 if self.clipboard.drag.offer.is_some() => self.check_drag_streams(connection, qh),
+            112 if self.clipboard.drag.blocked => self.check_backpressure(connection, qh),
+            113 if self.clipboard.drag.blocked => {
+                self.clipboard.drag.second_grab = true;
+                self.root_color = Some([113, 0, 0, 255]);
+                self.draw(qh);
+            }
             105 if self.clipboard.device.is_some() => {
                 let root = self.root.as_ref().unwrap().id().protocol_id();
                 let device = self.clipboard.device.as_ref().unwrap().id().protocol_id();
@@ -895,6 +911,15 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for Fixture {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let wl_data_device::Event::Enter {
+            serial,
+            id: Some(ref offer),
+            ..
+        } = event
+            && state.clipboard.drag.armed
+        {
+            state.clipboard.drag.request(offer, serial);
+        }
         if let wl_data_device::Event::Selection { id } = event {
             state.clipboard.offer = id;
             if std::env::var_os("VIVID_CLIPBOARD_CHECK_TRACE").is_some() {
@@ -984,7 +1009,9 @@ impl Dispatch<wl_data_source::WlDataSource, u32> for Fixture {
     ) {
         match event {
             wl_data_source::Event::Send { fd, .. } => {
-                if *code == 104 {
+                if *code == 109 {
+                    state.hold_drag_writer(fd, qh);
+                } else if *code == 104 {
                     state.hold_test_writer(fd, qh);
                 } else if (231..=232).contains(code) || *code == 235 {
                     let mut writer = File::from(fd);

@@ -32,6 +32,16 @@ pub struct ResourceUsage {
     pub selection_buffered_bytes: usize,
     /// Cumulative native selection requests declined at a job or issued-endpoint limit.
     pub selection_refusals: u64,
+    /// Native drag transfers currently relaying bytes on this display.
+    pub drag_jobs: usize,
+    /// Drag writers still active, queued for delivery, or held by their source client.
+    pub drag_source_endpoints: usize,
+    /// Source endpoints and receiver-supplied output descriptors retained by the host.
+    pub drag_io_descriptors: usize,
+    /// Drag bytes read from sources and awaiting delivery to receivers.
+    pub drag_buffered_bytes: usize,
+    /// Cumulative drag receive requests refused at the issued-endpoint limit.
+    pub drag_refusals: u64,
     /// Bytes Linux reports queued for receipt on these server-side sockets.
     pub kernel_receive_bytes: u64,
     /// Incoming SCM_RIGHTS descriptors queued on these sockets, when procfs reports all of them.

@@ -1161,8 +1161,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Fixture {
             }
             wl_pointer::Event::Button {
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                serial,
                 ..
             } => {
+                if state.begin_test_drag(serial, qh) {
+                    return;
+                }
                 state.root_color = Some([
                     100 + state.pointer.0,
                     state.pointer.1 as u8,

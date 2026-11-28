@@ -1,6 +1,7 @@
 //! Bounded, nonblocking native selection transfers with scoped platform authority.
 
 // Rust guideline compliant 2026-10-07
+mod drag;
 use super::*;
 use crate::gui_host::clipboard as platform;
 use smithay::{
@@ -12,7 +13,9 @@ use smithay::{
     utils::Serial,
     wayland::selection::{
         SelectionSource, SelectionTarget,
-        data_device::{DataDeviceState, set_data_device_focus, set_data_device_selection},
+        data_device::{
+            ClientDragOffer, DataDeviceState, set_data_device_focus, set_data_device_selection,
+        },
         primary_selection::{PrimarySelectionState, set_primary_focus, set_primary_selection},
     },
 };
@@ -124,6 +127,11 @@ struct IssuedWriter {
     owner: Client,
     reader: Arc<UnixStream>,
 }
+fn disconnected(client: &Client) -> bool {
+    client
+        .get_data::<state::ClientState>()
+        .is_some_and(|state| state.closed.load(std::sync::atomic::Ordering::Acquire))
+}
 impl IssuedWriter {
     fn pending(&self) -> bool {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -131,11 +139,7 @@ impl IssuedWriter {
         if Arc::strong_count(&self.reader) > 1 {
             return true;
         }
-        if self
-            .owner
-            .get_data::<state::ClientState>()
-            .is_some_and(|client| client.closed.load(std::sync::atomic::Ordering::Acquire))
-        {
+        if disconnected(&self.owner) {
             return false;
         }
         let mut fds = [PollFd::new(self.reader.as_ref(), PollFlags::empty())];
@@ -176,6 +180,7 @@ pub(super) struct Clipboard {
     // cover the period before the native owner receives or closes its writer.
     issued: Vec<IssuedWriter>,
     refused: u64,
+    drags: drag::Drags,
     files_available: bool,
     image_available: bool,
 }
@@ -197,11 +202,13 @@ impl Clipboard {
             jobs: Vec::new(),
             issued: Vec::new(),
             refused: 0,
+            drags: Default::default(),
             files_available,
             image_available,
         }
     }
     pub(super) fn account(&self, usage: &mut ResourceUsage) {
+        self.drags.account(usage);
         usage.selection_jobs = self.jobs.len();
         usage.selection_source_endpoints = self.issued.len();
         usage.selection_io_descriptors = self.issued.len();
@@ -265,6 +272,7 @@ impl Clipboard {
         }
     }
     fn revoke(&mut self) {
+        self.drags.revoke();
         self.focus.take();
         for buffer in &mut self.buffers {
             buffer.scope.take();
@@ -437,6 +445,7 @@ impl Clipboard {
         });
     }
     pub(super) fn poll(&mut self, seat: &Seat<state::State>) {
+        self.drags.poll();
         let files_available = self.base.file_list_available();
         let image_available = self.base.image_available();
         if self.files_available != files_available || self.image_available != image_available {
@@ -596,6 +605,9 @@ fn nonblocking_writer(fd: OwnedFd) -> io::Result<File> {
         return Err(invalid("selection output must be a pipe or socket"));
     }
     let flags = fcntl_getfl(&fd)?;
+    if !matches!(flags & OFlags::ACCMODE, OFlags::WRONLY | OFlags::RDWR) {
+        return Err(invalid("selection output must be writable"));
+    }
     fcntl_setfl(&fd, flags | OFlags::NONBLOCK)?;
     Ok(File::from(fd))
 }
@@ -711,6 +723,25 @@ impl smithay::wayland::selection::data_device::ClientDndGrabHandler for state::S
         self.dirty = true;
         if self.cursor.drag_icon(icon).is_err() {
             self.error = Some("Wayland cursor revision exhausted");
+        }
+    }
+    fn drag_focus_epoch(&self) -> u64 {
+        self.clipboard
+            .as_ref()
+            .map_or(0, |clipboard| clipboard.epoch)
+    }
+    fn send_drag_data(
+        &mut self,
+        source: &WlDataSource,
+        offer: ClientDragOffer,
+        mime: String,
+        fd: OwnedFd,
+    ) {
+        if let Some(clipboard) = &mut self.clipboard
+            && clipboard.focus.is_some()
+            && clipboard.epoch == offer.focus_epoch
+        {
+            clipboard.drags.receive(source, offer, mime, fd);
         }
     }
     fn dropped(&mut self, _: Option<WlSurface>, _: bool, _: Seat<Self>) {

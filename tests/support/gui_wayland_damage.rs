@@ -135,7 +135,7 @@ pub(super) fn fixture_key(state: &mut Fixture, code: u32, qh: &QueueHandle<Fixtu
     };
     let mut pixels = state.damage.pixels.clone();
     if code == 148 {
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel[3] = 0;
         }
     }

@@ -102,6 +102,18 @@ impl Fixture {
     }
 }
 
+pub(super) fn local_ids(host: &mut WaylandHost, target: Target) -> [u8; 4] {
+    key(host, target, 105);
+    loop {
+        let frame = next(host);
+        let ids = pixel(&frame, 0, 0);
+        present(host, &frame);
+        if ids[0] == 105 {
+            return ids;
+        }
+    }
+}
+
 #[test]
 fn pending_source_writers_stay_charged_across_replacement_and_leave_the_peer_free() {
     let gate = tempfile::tempdir().unwrap();
@@ -119,22 +131,11 @@ fn pending_source_writers_stay_charged_across_replacement_and_leave_the_peer_fre
     let (mut peer, peer_platform, mut peer_service, _peer, other) = start();
     assert_eq!(first.id, other.id);
     assert_ne!(first.target, other.target);
-    let ids = |host: &mut WaylandHost, target: Target| {
-        key(host, target, 105);
-        loop {
-            let frame = next(host);
-            let ids = pixel(&frame, 0, 0);
-            present(host, &frame);
-            if ids[0] == 105 {
-                return ids;
-            }
-        }
-    };
-    let local_ids = ids(&mut host, first.target);
-    assert_eq!(local_ids, ids(&mut peer, other.target));
+    let ids = local_ids(&mut host, first.target);
+    assert_eq!(ids, local_ids(&mut peer, other.target));
     eprintln!(
         "reused native surface and data-device IDs: {:?}",
-        &local_ids[1..3]
+        &ids[1..3]
     );
     key(&mut host, first.target, 104);
     let deadline = Instant::now() + Duration::from_secs(5);

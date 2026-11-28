@@ -78,6 +78,9 @@ extracted GUI crates requires a release arrangement.
   starting a drag. The SDK validates actual delivered serials, bounds source MIME
   lists before retention, and checks the origin against the presented surface
   receiving the pointer press before the generic handler installs a grab. No privileged data-control protocols are advertised by the SDK.
+- Deliver authorized client drag receives to a compositor callback. Its default
+  forwards the supplied descriptor. The SDK uses it to bound, account for and
+  revoke native drag streams on each display.
 - Expose `SelectionSource::request_data` for the exact live provider and offered
   MIME type. The SDK can read a native source asynchronously and re-originate
   bounded text through its platform service without replacing it prematurely.

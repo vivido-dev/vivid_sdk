@@ -70,7 +70,7 @@
 
 use std::{
     cell::{Ref, RefCell},
-    os::unix::io::OwnedFd,
+    os::unix::io::{AsFd, OwnedFd},
 };
 
 use tracing::instrument;
@@ -100,7 +100,7 @@ mod server_dnd_grab;
 mod source;
 
 pub use device::{DataDeviceUserData, DND_ICON_ROLE};
-pub use dnd_grab::DnDGrab;
+pub use dnd_grab::{ClientDragOffer, DnDGrab};
 pub use server_dnd_grab::ServerDnDGrab;
 pub use source::{with_source_metadata, DataSourceUserData, SourceMetadata};
 
@@ -149,6 +149,24 @@ pub trait ClientDndGrabHandler: SeatHandler + Sized {
     ///   during the drag'n'drop.
     /// * `seat` - The seat on which the DnD operation was started
     fn started(&mut self, source: Option<WlDataSource>, icon: Option<WlSurface>, seat: Seat<Self>) {}
+
+    /// Identifies the host focus scope in which a new native offer originates.
+    fn drag_focus_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Delivers an authorized receive request from a native drag offer.
+    ///
+    /// Compositors can mediate the stream or refuse it by dropping the descriptor.
+    fn send_drag_data(
+        &mut self,
+        source: &WlDataSource,
+        offer: ClientDragOffer,
+        mime_type: String,
+        fd: OwnedFd,
+    ) {
+        source.send(mime_type, fd.as_fd());
+    }
 
     /// The drag'n'drop action was finished by the user releasing the buttons
     ///

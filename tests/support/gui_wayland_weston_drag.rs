@@ -111,7 +111,7 @@ fn exercise_weston(cancel: bool) {
     );
     let drag = pump(
         &mut host,
-        |f| matches!(&f.cursor, CursorImage::Surface(icon) if icon.rgba.chunks_exact(4).any(|rgba| rgba[3] != 0)),
+        |f| matches!(&f.cursor, CursorImage::Surface(icon) if icon.rgba.as_chunks::<4>().0.iter().any(|rgba| rgba[3] != 0)),
     );
     let _ = wait_protocol(&mut host, &trace, "wl_data_device.start_drag(");
     input(&mut host, drag.target, Input::Motion { x: x + 80., y });
