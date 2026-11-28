@@ -14,7 +14,7 @@ doctest = false
 
 [features]
 default = []
-linux-dmabuf = ["dep:vivid_gpu_share"]
+linux-dmabuf = ["dep:vivid_gpu_share", "gpui/linux-dmabuf"]
 bench-support = ["gpui/bench-support", "dep:image"]
 font-kit = ["dep:font-kit"]
 test-support = ["gpui/test-support", "dep:image"]

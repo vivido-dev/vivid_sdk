@@ -1,4 +1,8 @@
 mod cosmic_text_system;
+#[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+mod dmabuf_surface;
+#[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+pub use dmabuf_surface::DmabufSurface;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;

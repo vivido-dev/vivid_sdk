@@ -2,6 +2,8 @@
 //! `current_platform` constructor so consumers don't need `#[cfg]` gating.
 
 pub use gpui::Platform;
+#[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+pub use gpui_linux::DmabufSurface;
 
 #[cfg(target_family = "wasm")]
 pub use gpui_web::WebBackendPreference;

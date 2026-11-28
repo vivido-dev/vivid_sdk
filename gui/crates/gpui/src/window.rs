@@ -5540,6 +5540,26 @@ impl Window {
         Ok(())
     }
 
+    /// Paints an imported Linux texture at the current clip, opacity and z-index.
+    #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+    pub fn paint_linux_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        surface: Arc<dyn crate::LinuxSurface>,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        let opacity = self.element_opacity();
+        self.next_frame.scene.insert_primitive(crate::PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            linux_surface: surface,
+            opacity,
+        });
+    }
+
     /// Paints a native D3D11 surface at the current clip, opacity and z-index.
     #[cfg(windows)]
     pub fn paint_windows_surface(

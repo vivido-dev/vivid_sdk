@@ -11,7 +11,7 @@ use wgpu::TextureFormat;
 
 /// Opens the GUI queue with the external image and binary fence extensions.
 #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
-fn open_dmabuf_device(
+pub(crate) fn open_dmabuf_device(
     adapter: &wgpu::Adapter,
     descriptor: &wgpu::DeviceDescriptor<'_>,
 ) -> Option<(wgpu::Device, wgpu::Queue)> {

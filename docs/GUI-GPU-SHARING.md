@@ -31,12 +31,23 @@ and poll `Completion::ready` on later passes. On replacement, distribute the new
 pool generation to both renderers. Outstanding images retain their original
 charges and older pool clones can no longer admit frames.
 
-With `gpu-sharing` enabled, Vivido’s Linux offscreen renderer requests the
-sharing extensions on capable Vulkan adapters. If that device cannot be opened,
-it requests its usual WGPU device and continues rendering. The registered Linux
-Terminal still uses readback. The Vivido copy submission, GPUI logical-device
-setup, consumer copy and scene retirement still need to use this constituent.
-The native fixture exercises two Vulkan logical devices without either UI framework.
+Vivido’s offscreen producer and the GPUI renderer request sharing extensions
+when opening compatible Linux Vulkan devices. The registered Terminal selects
+this path with the compositor’s `gpu-sharing` feature and the per-pane option
+`frame_transfer = "gpu"`. Readback is the default.
+
+`Display::begin_linux_shared_frame` queues a copy of the complete RGBA8 terminal
+render target and returns its frame key and pending transfer. Vivido keeps the
+source immutable until the copy is submitted. The source and exported image
+each hold a pool allocation permit. A device worker submits the copy and drives
+completion so that a pending driver fence can expire without blocking the PTY.
+The GUI stores one offer
+per surface generation. When the acquire fence is ready, the renderer copies
+the image into a GUI-owned RGBA texture and samples it on its own queue. The
+destination and in-flight copies share the pane and host allocation limits.
+Resize, visibility changes and close retire the surface. An export or import
+failure switches that pane to readback while its terminal process keeps running.
+[Linux qualification](../../docs/plans/2026-11-26-vivid-stack/r02-linux-sharing.md)
 
 ## Windows DX12 to D3D11 embedding
 

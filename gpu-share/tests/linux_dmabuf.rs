@@ -11,6 +11,26 @@ use vivid_gpu_share::dmabuf::{
     Budget, Completion, Device, Image, Pending, Pool, required_extensions,
 };
 
+// Native tests share /proc/self/fd. Serialize them so the descriptor baseline
+// covers only this fixture's logical devices.
+static NATIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn transfer_descriptors() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let target = std::fs::read_link(entry.path()).unwrap_or_default();
+            let info = std::fs::read_to_string(
+                std::path::Path::new("/proc/self/fdinfo").join(entry.file_name()),
+            )
+            .unwrap_or_default();
+            target.to_string_lossy().contains("sync_file")
+                || info.lines().any(|line| line.starts_with("exp_name:"))
+        })
+        .count()
+}
+
 struct Instance {
     instance: ash::Instance,
     _loader: Entry,
@@ -135,11 +155,20 @@ impl<'a> Logical<'a> {
         signal: vk::Semaphore,
         record: impl FnOnce(vk::CommandBuffer),
     ) {
+        drop(self.enqueue(wait, signal, record));
+    }
+
+    fn enqueue(
+        &self,
+        wait: Option<vk::Semaphore>,
+        signal: vk::Semaphore,
+        record: impl FnOnce(vk::CommandBuffer),
+    ) -> Submission<'_> {
         let allocate = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.commands)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
-        // SAFETY: this synchronous fixture is the sole user of the queue and command pool.
+        // SAFETY: this fixture is the sole submitter to the queue and command pool.
         unsafe {
             let cmd = self.raw.allocate_command_buffers(&allocate).unwrap()[0];
             self.raw
@@ -161,12 +190,45 @@ impl<'a> Logical<'a> {
             self.raw
                 .queue_submit(queue, &[submit], vk::Fence::null())
                 .unwrap();
-            // Only the qualification fixture waits synchronously.
-            self.raw.queue_wait_idle(queue).unwrap();
-            self.raw.free_command_buffers(self.commands, &[cmd]);
+            Submission {
+                raw: &self.raw,
+                queue,
+                pool: self.commands,
+                cmd,
+            }
         }
     }
 }
+
+/// Declared after all referenced resources. Unwinding retires the GPU submission
+/// before those resources can be destroyed.
+struct Submission<'a> {
+    raw: &'a ash::Device,
+    queue: vk::Queue,
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+}
+
+impl Drop for Submission<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this fixture exclusively owns the queue and command pool. A delayed
+        // queue has its own independent host watchdog that releases its event on failure.
+        unsafe {
+            match self.raw.queue_wait_idle(self.queue) {
+                Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    self.raw.free_command_buffers(self.pool, &[self.cmd]);
+                }
+                Err(error) => {
+                    // Retiring the image after an unknown queue state could destroy a live
+                    // resource. End this qualification process if the driver cannot retire it.
+                    eprintln!("Vulkan qualification queue retirement failed: {error}");
+                    std::process::abort();
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Logical<'_> {
     fn drop(&mut self) {
         // SAFETY: submit retires each use, and all child objects have been released.
@@ -180,6 +242,7 @@ impl Drop for Logical<'_> {
 #[test]
 #[ignore = "requires a native Vulkan 1.1 adapter"]
 fn logical_device_without_enabled_extensions_refuses_sharing() {
+    let _guard = NATIVE.lock().unwrap_or_else(|error| error.into_inner());
     let instance = Instance::new();
     let (physical, family) = instance.adapter(false);
     let device = Logical::new(&instance, physical, family, &[]);
@@ -258,27 +321,31 @@ impl Drop for Readback<'_> {
 }
 
 impl Logical<'_> {
+    fn clear(&self, cmd: vk::CommandBuffer, image: &Image<'_>, color: [f32; 4]) {
+        // SAFETY: recording on the owning queue outside a render pass, writing the entire color subresource.
+        unsafe {
+            image.begin_access(cmd, self.family);
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1);
+            self.raw.cmd_clear_color_image(
+                cmd,
+                image.raw(),
+                vk::ImageLayout::GENERAL,
+                &vk::ClearColorValue { float32: color },
+                &[range],
+            );
+            image.end_access(cmd, self.family);
+        }
+    }
+
     fn publish(&self, owner: &Pool, color: [f32; 4]) -> (Image<'_>, Pending) {
         let (mut image, ticket) = owner
             .allocate(&self.sharing().unwrap(), 2, 2, vk::Format::B8G8R8A8_UNORM)
             .unwrap();
         self.submit(None, image.signal_semaphore(), |cmd| {
-            // SAFETY: recording on the owning queue outside a render pass, writing the entire color subresource.
-            unsafe {
-                image.begin_access(cmd, self.family);
-                let range = vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .level_count(1)
-                    .layer_count(1);
-                self.raw.cmd_clear_color_image(
-                    cmd,
-                    image.raw(),
-                    vk::ImageLayout::GENERAL,
-                    &vk::ClearColorValue { float32: color },
-                    &[range],
-                );
-                image.end_access(cmd, self.family);
-            }
+            self.clear(cmd, &image, color);
         });
         // SAFETY: the exact allocation's full write and release signal have completed.
         let pending = unsafe { ticket.publish(&mut image) }.unwrap();
@@ -350,6 +417,7 @@ impl Readback<'_> {
 #[test]
 #[ignore = "requires linear DMA-BUF export/import and binary SYNC_FD on a native Vulkan GPU"]
 fn two_logical_devices_transfer_exact_pixels_and_retire_release() {
+    let _guard = NATIVE.lock().unwrap_or_else(|error| error.into_inner());
     let instance = Instance::new();
     let (physical, family) = instance.adapter(true);
     let producer = Logical::new(
@@ -415,4 +483,148 @@ fn two_logical_devices_transfer_exact_pixels_and_retire_release() {
         drop(release);
         assert_eq!(budget.allocated(), 0);
     }
+}
+
+struct HostEvent<'a> {
+    raw: &'a ash::Device,
+    event: vk::Event,
+}
+
+impl<'a> HostEvent<'a> {
+    fn new(raw: &'a ash::Device) -> Self {
+        // SAFETY: the logical device remains live through the event and all uses.
+        let event = unsafe { raw.create_event(&vk::EventCreateInfo::default(), None) }.unwrap();
+        Self { raw, event }
+    }
+
+    fn signal(&self) {
+        // SAFETY: the watchdog is the only host writer; Vulkan allows concurrent device waits.
+        unsafe { self.raw.set_event(self.event) }.unwrap();
+    }
+}
+
+impl Drop for HostEvent<'_> {
+    fn drop(&mut self) {
+        // SAFETY: all commands referencing the event retired and the watchdog has joined.
+        unsafe { self.raw.destroy_event(self.event, None) };
+    }
+}
+
+#[test]
+#[ignore = "requires linear DMA-BUF export/import and pending binary SYNC_FD on a native Vulkan GPU"]
+fn unsignaled_producer_expires_while_another_device_delivers_pixels() {
+    let _guard = NATIVE.lock().unwrap_or_else(|error| error.into_inner());
+    let instance = Instance::new();
+    let (physical, family) = instance.adapter(true);
+    let extensions = required_extensions(vk::API_VERSION_1_1).unwrap();
+    let slow = Logical::new(&instance, physical, family, extensions);
+    let healthy = Logical::new(&instance, physical, family, extensions);
+    let consumer = Logical::new(&instance, physical, family, extensions);
+    let destination = consumer.sharing().unwrap();
+    let readback = Readback::new(&consumer);
+    let budget = Budget::new(2).unwrap();
+    let owner = Pool::new(1, budget.clone()).unwrap();
+    let peer = Pool::new(1, budget.clone()).unwrap();
+    // Warm each queue and any driver caches before measuring native transfer descriptors.
+    for producer in [&slow, &healthy] {
+        let (image, mut pending) = producer.publish(&owner, [0., 0., 0., 1.]);
+        assert!(readback.copy(&owner, &image, &mut pending).ready().unwrap());
+    }
+    let baseline = transfer_descriptors();
+    let gate = HostEvent::new(&slow.raw);
+
+    std::thread::scope(|scope| {
+        let (release, receiver) = std::sync::mpsc::channel();
+        let gate = &gate;
+        let watchdog = scope.spawn(move || {
+            let requested = receiver.recv_timeout(Duration::from_secs(15)).is_ok();
+            gate.signal();
+            requested
+        });
+        let (image, ticket) = owner
+            .allocate(&slow.sharing().unwrap(), 2, 2, vk::Format::B8G8R8A8_UNORM)
+            .unwrap();
+        let submitted = slow.enqueue(None, image.signal_semaphore(), |cmd| {
+            // SAFETY: this event starts reset. The scoped host thread will signal it.
+            // No memory changes hands through the event; the transfer only needs execution order.
+            unsafe {
+                slow.raw.cmd_wait_events(
+                    cmd,
+                    &[gate.event],
+                    vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::TRANSFER,
+                    &[],
+                    &[],
+                    &[],
+                );
+            }
+            slow.clear(cmd, &image, [0., 0., 1., 1.]);
+        });
+        assert!(
+            transfer_descriptors() > baseline,
+            "no exported DMA-BUF descriptor observed"
+        );
+        let key = image.key().clone();
+        let (retire, retired) = std::sync::mpsc::channel();
+        // SAFETY: the worker owns the submission guard and retires the actual queue before
+        // executing the callback, even if the test unwinds after publication.
+        let mut pending = unsafe {
+            ticket.publish_after_completion(image, |complete| {
+                scope.spawn(move || {
+                    drop(submitted);
+                    complete();
+                    let _ = retire.send(());
+                });
+            })
+        };
+        assert!(peer.try_import(&destination, &key, &mut pending).is_err());
+        assert!(
+            owner
+                .try_import(&destination, &key, &mut pending)
+                .unwrap()
+                .is_none(),
+            "the producer acquire fence must still be unsignaled"
+        );
+
+        let (green, mut ready) = healthy.publish(&peer, [0., 1., 0., 1.]);
+        let complete = readback.copy(&peer, &green, &mut ready);
+        assert!(complete.ready().unwrap());
+        assert_eq!(readback.pixels().as_slice(), [0, 255, 0, 255].repeat(4));
+        drop((green, complete));
+        assert_eq!(budget.allocated(), 1);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            match owner.try_import(&destination, &key, &mut pending) {
+                Ok(None) => {
+                    assert!(Instant::now() < deadline, "pending producer did not expire");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => break,
+                other => panic!("unexpected stalled producer state: {other:?}"),
+            }
+        }
+        release.send(()).unwrap();
+        assert!(
+            watchdog.join().unwrap(),
+            "producer required the watchdog to make progress"
+        );
+        retired.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(owner.try_import(&destination, &key, &mut pending).is_err());
+        assert_eq!(readback.pixels().as_slice(), [0, 255, 0, 255].repeat(4));
+        let replacement = owner.replace().unwrap();
+        drop(key);
+        assert_eq!(budget.allocated(), 0);
+        let (red, mut pending) = slow.publish(&replacement, [1., 0., 0., 1.]);
+        let complete = readback.copy(&replacement, &red, &mut pending);
+        assert!(complete.ready().unwrap());
+        assert_eq!(readback.pixels().as_slice(), [0, 0, 255, 255].repeat(4));
+        drop((red, complete));
+        assert_eq!(budget.allocated(), 0);
+    });
+    assert_eq!(
+        transfer_descriptors(),
+        baseline,
+        "transfer descriptor survived cleanup"
+    );
+    eprintln!("DMA-BUF/sync-file descriptors returned to warmed baseline {baseline}");
 }

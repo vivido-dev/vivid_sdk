@@ -2170,6 +2170,7 @@ dependencies = [
  "uuid",
  "waker-fn",
  "web-time",
+ "wgpu 30.0.0",
  "windows 0.62.2",
  "zed-scap",
 ]

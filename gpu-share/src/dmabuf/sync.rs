@@ -1,7 +1,7 @@
 //! One-shot Vulkan binary semaphores and nonblocking Linux sync-file admission.
 
 use super::*;
-use std::time::Instant;
+use std::{sync::mpsc, time::Instant};
 
 const SYNC_FD: vk::ExternalSemaphoreHandleTypeFlags = vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD;
 
@@ -119,24 +119,25 @@ impl SyncFile {
 impl Image<'_> {
     /// Returns the binary semaphore to signal after this image's final queue access.
     pub fn signal_semaphore(&self) -> vk::Semaphore {
-        self.semaphores.signal
+        self.native.semaphores.signal
     }
 
     /// Returns the imported acquire semaphore for the consumer's first queue submission.
     pub fn wait_semaphore(&self) -> Option<vk::Semaphore> {
-        (self.semaphores.wait != vk::Semaphore::null()).then_some(self.semaphores.wait)
+        (self.native.semaphores.wait != vk::Semaphore::null())
+            .then_some(self.native.semaphores.wait)
     }
 
     unsafe fn export_signal(&mut self) -> io::Result<SyncFile> {
-        if self.semaphores.exported {
+        if self.native.semaphores.exported {
             return Err(invalid("DMA-BUF semaphore already exported"));
         }
         let info = vk::SemaphoreGetFdInfoKHR::default()
-            .semaphore(self.semaphores.signal)
+            .semaphore(self.native.semaphores.signal)
             .handle_type(SYNC_FD);
         // SAFETY: the caller has enqueued the matching binary signal with no pending waits.
-        let fd = unsafe { self.semaphores.api.get_semaphore_fd(&info) }.map_err(vk_error)?;
-        self.semaphores.exported = true;
+        let fd = unsafe { self.native.semaphores.api.get_semaphore_fd(&info) }.map_err(vk_error)?;
+        self.native.semaphores.exported = true;
         let owned = if fd == -1 {
             None
         } else {
@@ -148,19 +149,20 @@ impl Image<'_> {
 
     fn import_wait(&mut self, acquire: SyncFile) -> io::Result<()> {
         // SAFETY: the image owns its logical device borrow and has no prior wait semaphore.
-        self.semaphores.wait = unsafe {
-            self.device
+        self.native.semaphores.wait = unsafe {
+            self.native
+                .device
                 .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
         }
         .map_err(vk_error)?;
         let info = vk::ImportSemaphoreFdInfoKHR::default()
-            .semaphore(self.semaphores.wait)
+            .semaphore(self.native.semaphores.wait)
             .handle_type(SYNC_FD)
             .flags(vk::SemaphoreImportFlags::TEMPORARY)
             .fd(acquire.0.as_ref().map_or(-1, AsRawFd::as_raw_fd));
         // SAFETY: the private FD is a readable binary semaphore export, or -1 for
         // a signaled payload. Vulkan consumes a real FD only on successful import.
-        unsafe { self.semaphores.api.import_semaphore_fd(&info) }.map_err(vk_error)?;
+        unsafe { self.native.semaphores.api.import_semaphore_fd(&info) }.map_err(vk_error)?;
         if let Some(fd) = acquire.0 {
             let _ = fd.into_raw_fd();
         }
@@ -184,7 +186,7 @@ impl Image<'_> {
         let file = unsafe { self.export_signal() }?;
         Ok(Completion {
             file,
-            _key: self.key.clone(),
+            _key: self.native.key.clone(),
         })
     }
 }
@@ -210,7 +212,30 @@ impl Completion {
 }
 
 /// A submitted producer transfer awaiting admission on the consumer.
-pub struct Pending(Option<(Ticket, SyncFile)>);
+pub struct Pending(Option<(Ticket, Acquire)>);
+
+enum Acquire {
+    File(SyncFile),
+    Deferred(mpsc::Receiver<io::Result<SyncFile>>),
+}
+
+impl Acquire {
+    fn ready(&mut self) -> io::Result<bool> {
+        match self {
+            Self::File(file) => file.ready(),
+            Self::Deferred(receiver) => match receiver.try_recv() {
+                Ok(result) => {
+                    let file = result?;
+                    let ready = file.ready()?;
+                    *self = Self::File(file);
+                    Ok(ready)
+                }
+                Err(mpsc::TryRecvError::Empty) => Ok(false),
+                Err(mpsc::TryRecvError::Disconnected) => Err(io::ErrorKind::BrokenPipe.into()),
+            },
+        }
+    }
+}
 impl fmt::Debug for Pending {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pending").finish_non_exhaustive()
@@ -228,22 +253,74 @@ impl Ticket {
     /// enqueue the producer image's signal after these commands. The signal must be
     /// pending or complete with no pending wait. Retain the image through completion.
     pub unsafe fn publish(self, producer: &mut Image<'_>) -> io::Result<Pending> {
-        if !Arc::ptr_eq(&self.key.0, &producer.key.0) || producer.wait_semaphore().is_some() {
+        // SAFETY: caller establishes the matching producer signal's queue state.
+        let file = unsafe { self.key.export_acquire(self.deadline, producer) }?;
+        Ok(Pending(Some((self, Acquire::File(file)))))
+    }
+
+    /// Returns an immediately pollable ticket and defers driver fence export to GPU completion.
+    /// Some Vulkan drivers block the exporting thread until a pending signal completes.
+    /// The original deadline and allocation charge apply throughout.
+    ///
+    /// # Safety
+    /// The scheduler must retain the callback through the image's full write, external
+    /// release and signal submission. Invoke it once when the signal has completed, with
+    /// no pending wait. If submission fails, drop the callback only when the native image
+    /// can be destroyed safely. Before submission, cancellation can drop it immediately.
+    pub unsafe fn publish_after_completion<'a>(
+        self,
+        mut producer: Image<'a>,
+        schedule: impl FnOnce(Box<dyn FnOnce() + Send + 'a>),
+    ) -> Pending {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let key = self.key.clone();
+        let deadline = self.deadline;
+        schedule(Box::new(move || {
+            // SAFETY: the scheduler only invokes this after the submitted signal completes.
+            let result = unsafe { key.export_acquire(deadline, &mut producer) };
+            let _ = sender.send(result);
+        }));
+        Pending(Some((self, Acquire::Deferred(receiver))))
+    }
+}
+
+impl FrameKey {
+    unsafe fn export_acquire(
+        &self,
+        deadline: Instant,
+        producer: &mut Image<'_>,
+    ) -> io::Result<SyncFile> {
+        if !Arc::ptr_eq(&self.0, &producer.key().0) || producer.wait_semaphore().is_some() {
             return Err(invalid("wrong producer allocation for DMA-BUF acquire"));
         }
-        if !self.key.0.generation.load(Ordering::Acquire) {
+        if !self.0.generation.load(Ordering::Acquire) {
             return Err(invalid("DMA-BUF generation revoked"));
         }
-        if Instant::now() >= self.deadline {
+        if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
         // SAFETY: caller establishes the matching producer signal's queue state.
-        let file = unsafe { producer.export_signal() }?;
-        Ok(Pending(Some((self, file))))
+        unsafe { producer.export_signal() }
     }
 }
 
 impl Pending {
+    /// Checks the owner, allocation and full copy geometry before admitting a frame.
+    pub fn matches_image(
+        &self,
+        pool: &Pool,
+        key: &FrameKey,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+    ) -> bool {
+        self.0.as_ref().is_some_and(|(ticket, _)| {
+            let shape = ticket.shape;
+            pool.accepts(key, &ticket.key).is_ok()
+                && (shape.width, shape.height, shape.format) == (width, height, format)
+        })
+    }
+
     fn take_ready(
         &mut self,
         pool: &Pool,
@@ -252,7 +329,7 @@ impl Pending {
     ) -> io::Result<Option<(Ticket, SyncFile)>> {
         let (ticket, file) = self
             .0
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| invalid("DMA-BUF transfer already consumed"))?;
         pool.accepts(expected, &ticket.key)?;
         let ready = if now >= ticket.deadline {
@@ -261,7 +338,10 @@ impl Pending {
             file.ready()
         };
         match ready {
-            Ok(true) => Ok(self.0.take()),
+            Ok(true) => match self.0.take() {
+                Some((ticket, Acquire::File(file))) => Ok(Some((ticket, file))),
+                _ => unreachable!("a ready acquire holds its sync file"),
+            },
             Ok(false) => Ok(None),
             Err(error) => {
                 self.0.take();
@@ -332,7 +412,7 @@ impl Image<'_> {
             });
         // SAFETY: caller establishes the command buffer and external ownership state.
         unsafe {
-            self.device.cmd_pipeline_barrier(
+            self.native.device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::PipelineStageFlags::TRANSFER,
@@ -362,7 +442,7 @@ impl Image<'_> {
             });
         // SAFETY: caller establishes the command buffer and current image ownership.
         unsafe {
-            self.device.cmd_pipeline_barrier(
+            self.native.device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::ALL_COMMANDS,
@@ -376,7 +456,7 @@ impl Image<'_> {
 
     fn barrier(&self) -> vk::ImageMemoryBarrier<'static> {
         vk::ImageMemoryBarrier::default()
-            .image(self.image)
+            .image(self.raw())
             .new_layout(vk::ImageLayout::GENERAL)
             .subresource_range(
                 vk::ImageSubresourceRange::default()
@@ -410,7 +490,7 @@ mod tests {
                 .plane(vk::SubresourceLayout::default().row_pitch(8).size(16), 16)
                 .unwrap(),
         };
-        (key, Pending(Some((ticket, acquire))))
+        (key, Pending(Some((ticket, Acquire::File(acquire)))))
     }
 
     #[test]
@@ -424,6 +504,13 @@ mod tests {
         let (stale, mut delayed) = pending(&owner, deadline, SyncFile(Some(reader.into())));
         let (other, mut same_size) = pending(&owner, deadline, SyncFile(None));
         let (healthy, mut ready) = pending(&peer, deadline, SyncFile(None));
+        let format = vk::Format::R8G8B8A8_UNORM;
+        assert!(delayed.matches_image(&owner, &stale, 2, 2, format));
+        assert!(!delayed.matches_image(&peer, &stale, 2, 2, format));
+        assert!(!delayed.matches_image(&owner, &other, 2, 2, format));
+        assert!(!delayed.matches_image(&owner, &stale, 3, 2, format));
+        assert!(!delayed.matches_image(&owner, &stale, 2, 3, format));
+        assert!(!delayed.matches_image(&owner, &stale, 2, 2, vk::Format::B8G8R8A8_UNORM));
         assert!(delayed.take_ready(&owner, &stale, now).unwrap().is_none());
         assert!(same_size.take_ready(&owner, &stale, now).is_err());
         assert!(ready.take_ready(&owner, &healthy, now).is_err());

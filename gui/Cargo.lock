@@ -2346,6 +2346,7 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "web-time",
+ "wgpu 30.0.0",
  "windows 0.62.2",
  "zed-scap",
 ]

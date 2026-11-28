@@ -18,6 +18,7 @@ autobenches = false
 workspace = true
 
 [features]
+linux-dmabuf = ["dep:wgpu"]
 default = ["font-kit", "wayland", "x11", "windows-manifest"]
 test-support = [
     "bench_metrics?/test-support",
@@ -173,6 +174,10 @@ windows = { workspace = true, features = [
     "Win32_System_WindowsProgramming",
 ] }
 
+
+[target.'cfg(target_os = "linux")'.dependencies.wgpu]
+workspace = true
+optional = true
 
 [dev-dependencies]
 backtrace.workspace = true

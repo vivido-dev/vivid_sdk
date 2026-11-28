@@ -5,7 +5,9 @@
 //! The renderer submitting native commands owns queue-family handoff, explicit
 //! synchronization and retention through GPU completion.
 
-use ash::{ext, khr, vk};
+/// Vulkan handles and formats used by the native sharing API.
+pub use ash::vk;
+use ash::{ext, khr};
 use std::{
     ffi::CStr,
     fmt, io,
@@ -266,13 +268,17 @@ impl<'a> Device<'a> {
         // plane (when provided) comes from the matching private export.
         let image = unsafe { self.raw.create_image(&create, None) }.map_err(vk_error)?;
         let mut resource = Image {
-            device: self.raw,
-            image,
-            semaphores: sync::Semaphores::new(self),
-            memory: vk::DeviceMemory::null(),
-            key,
+            native: NativeImage {
+                device: self.raw.clone(),
+                image,
+                semaphores: sync::Semaphores::new(self),
+                memory: vk::DeviceMemory::null(),
+                key,
+            },
+            _borrow: std::marker::PhantomData,
+            _owner: None,
         };
-        resource.semaphores.create_signal(self.raw)?;
+        resource.native.semaphores.create_signal(self.raw)?;
         Ok(resource)
     }
 }
@@ -392,7 +398,14 @@ pub struct FrameKey(Arc<Allocation>);
 
 /// Native image on one logical device, retained through GPU completion by its renderer.
 pub struct Image<'a> {
-    device: &'a ash::Device,
+    // Fields drop in order. Destroy the Vulkan resources before the retained device.
+    native: NativeImage,
+    _borrow: std::marker::PhantomData<&'a ash::Device>,
+    _owner: Option<Box<dyn Send + Sync>>,
+}
+
+struct NativeImage {
+    device: ash::Device,
     image: vk::Image,
     semaphores: sync::Semaphores,
     memory: vk::DeviceMemory,
@@ -406,30 +419,52 @@ impl fmt::Debug for Image<'_> {
 }
 
 impl Image<'_> {
+    /// Keeps the native device alive when GPU work outlives its original borrow.
+    ///
+    /// # Safety
+    /// The owner must keep this exact Vulkan device and its parent instance valid
+    /// until dropped, including while the image's native resources are destroyed.
+    pub unsafe fn retain_device(self, owner: impl Send + Sync + 'static) -> Image<'static> {
+        Image {
+            native: self.native,
+            _borrow: std::marker::PhantomData,
+            _owner: Some(Box::new(owner)),
+        }
+    }
+
     /// Borrows the Vulkan image for command recording on its original device.
     ///
     /// The renderer must complete all GPU uses before releasing this object. The
     /// exporting queue must initialize all pixels and release external ownership.
     /// The importing queue must acquire ownership before reading them.
     pub fn raw(&self) -> vk::Image {
-        self.image
+        self.native.image
     }
     /// Identifies this allocation independently of its dimensions and numeric handles.
     pub fn key(&self) -> &FrameKey {
-        &self.key
+        &self.native.key
     }
 
     fn requirements(&self) -> vk::MemoryRequirements {
         // SAFETY: image and device are live and related by construction.
-        unsafe { self.device.get_image_memory_requirements(self.image) }
+        unsafe {
+            self.native
+                .device
+                .get_image_memory_requirements(self.native.image)
+        }
     }
     fn bind(&self) -> io::Result<()> {
         // SAFETY: memory is a dedicated, compatible allocation for this image.
-        unsafe { self.device.bind_image_memory(self.image, self.memory, 0) }.map_err(vk_error)
+        unsafe {
+            self.native
+                .device
+                .bind_image_memory(self.native.image, self.native.memory, 0)
+        }
+        .map_err(vk_error)
     }
 }
 
-impl Drop for Image<'_> {
+impl Drop for NativeImage {
     fn drop(&mut self) {
         // SAFETY: this object owns both native handles and callers using them in
         // unsafe Vulkan submissions must retain it through completion.
@@ -452,6 +487,13 @@ pub struct Ticket {
     bytes: u64,
     plane: vk::SubresourceLayout,
 }
+impl Ticket {
+    /// Deadline after which the consumer must decline this transfer.
+    pub fn deadline(&self) -> std::time::Instant {
+        self.deadline
+    }
+}
+
 impl fmt::Debug for Ticket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ticket").finish_non_exhaustive()
@@ -503,6 +545,15 @@ impl Pool {
         })
     }
 
+    /// Charges a retained renderer-owned texture against the terminal and host allocation limits.
+    /// Retain the key through the producer copy or the GUI texture's final draw.
+    ///
+    /// # Errors
+    /// Returns an error for a revoked generation or a full budget.
+    pub fn reserve_texture(&self) -> io::Result<FrameKey> {
+        self.reserve()
+    }
+
     fn reserve(&self) -> io::Result<FrameKey> {
         if !self.generation.load(Ordering::Acquire) {
             return Err(invalid("DMA-BUF generation revoked"));
@@ -545,7 +596,7 @@ impl Pool {
                 "DMA-BUF memory requirements exceed frame limits",
             ));
         }
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image.image);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image.native.image);
         let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(DMA_BUF);
         let allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
@@ -553,15 +604,20 @@ impl Pool {
             .push_next(&mut dedicated)
             .push_next(&mut export);
         // SAFETY: the exact handle type and a compatible memory type were checked.
-        image.memory = unsafe { device.raw.allocate_memory(&allocate, None) }.map_err(vk_error)?;
+        image.native.memory =
+            unsafe { device.raw.allocate_memory(&allocate, None) }.map_err(vk_error)?;
         image.bind()?;
         let sub =
             vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT);
         // SAFETY: the only allowed modifier is LINEAR, with one queried memory plane.
-        let layout = unsafe { device.raw.get_image_subresource_layout(image.image, sub) };
+        let layout = unsafe {
+            device
+                .raw
+                .get_image_subresource_layout(image.native.image, sub)
+        };
         let plane = shape.plane(layout, req.size)?;
         let get_fd = vk::MemoryGetFdInfoKHR::default()
-            .memory(image.memory)
+            .memory(image.native.memory)
             .handle_type(DMA_BUF);
         // SAFETY: this allocation was made exportable; a successful call yields one owned FD.
         let raw = unsafe { device.fd.get_memory_fd(&get_fd) }.map_err(vk_error)?;
@@ -597,7 +653,7 @@ impl Pool {
         if types == 0 || req.size > ticket.bytes {
             return Err(unsupported("incompatible DMA-BUF allocation"));
         }
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image.image);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image.native.image);
         let mut import = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(DMA_BUF)
             .fd(ticket.fd.as_raw_fd());
@@ -608,7 +664,8 @@ impl Pool {
             .push_next(&mut import);
         // SAFETY: all image parameters derive from the private export. Vulkan takes
         // the FD only on success; failure keeps the ticket responsible for close.
-        image.memory = unsafe { device.raw.allocate_memory(&allocate, None) }.map_err(vk_error)?;
+        image.native.memory =
+            unsafe { device.raw.allocate_memory(&allocate, None) }.map_err(vk_error)?;
         let _ = ticket.fd.into_raw_fd();
         image.bind()?;
         Ok(image)

@@ -13,9 +13,9 @@ path = "src/gpui_linux.rs"
 doctest = false
 
 [features]
-linux-dmabuf = ["gpui_wgpu?/linux-dmabuf"]
+linux-dmabuf = ["gpui_wgpu/linux-dmabuf"]
 default = ["wayland", "x11"]
-test-support = ["gpui/test-support"]
+test-support = ["gpui/test-support", "gpui_wgpu?/test-support", "dep:image"]
 offscreen = ["gpui/offscreen", "gpui_wgpu/offscreen", "dep:image"]
 wayland = [
     "dep:accesskit_unix",
