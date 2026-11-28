@@ -293,7 +293,7 @@ impl FrameKey {
         if !Arc::ptr_eq(&self.0, &producer.key().0) || producer.wait_semaphore().is_some() {
             return Err(invalid("wrong producer allocation for DMA-BUF acquire"));
         }
-        if !self.0.generation.load(Ordering::Acquire) {
+        if self.is_revoked() {
             return Err(invalid("DMA-BUF generation revoked"));
         }
         if Instant::now() >= deadline {

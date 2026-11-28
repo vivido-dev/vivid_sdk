@@ -43,7 +43,10 @@ fn stale_frames_keep_their_charge_and_peers_keep_their_identity() {
     let healthy = peer.reserve().unwrap();
     assert!(peer.accepts(&healthy, &stale).is_err());
     let worker = owner.clone();
+    assert!(!stale.is_revoked());
     let owner = owner.replace().unwrap();
+    assert!(stale.is_revoked());
+    assert!(!healthy.is_revoked());
     assert!(worker.reserve().is_err());
     assert!(worker.accepts(&stale, &stale).is_err());
     assert!(worker.replace().is_err());

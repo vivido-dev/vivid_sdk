@@ -396,6 +396,16 @@ struct Allocation {
 #[derive(Clone, Debug)]
 pub struct FrameKey(Arc<Allocation>);
 
+impl FrameKey {
+    /// Whether the owner revoked the generation that allocated this frame.
+    ///
+    /// Unsubmitted work can be discarded after revocation. Submitted work must
+    /// retain its resources until its own GPU queue has retired them.
+    pub fn is_revoked(&self) -> bool {
+        !self.0.generation.load(Ordering::Acquire)
+    }
+}
+
 /// Native image on one logical device, retained through GPU completion by its renderer.
 pub struct Image<'a> {
     // Fields drop in order. Destroy the Vulkan resources before the retained device.
@@ -520,6 +530,12 @@ impl Pool {
             local: Capacity::new(limit, 8)?,
             host,
         })
+    }
+
+    /// Counts host allocations, including charges from older generations.
+    #[cfg(feature = "test-util")]
+    pub fn host_allocations_for_test(&self) -> usize {
+        self.host.allocated()
     }
 
     /// Revokes this generation on both threads while keeping its allocations charged.
