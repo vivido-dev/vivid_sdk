@@ -802,6 +802,8 @@ struct TrackEntry {
     outer_position: Option<super::BridgePositionSnapshot>,
     recovery_pending: bool,
     recovery_requested: bool,
+    /// Released surface hold for which FLUSH has already armed this track's replacement epoch.
+    resume_flush_serial: Option<u64>,
     recovery_minimum_epoch: u32,
     /// The track worker has already read one record and is holding it behind an unapplied
     /// projection. A recovery request issued in that state must discard that record even when it
@@ -2864,6 +2866,7 @@ impl VirtualVivid {
                     recovery_completed = true;
                 }
             } else {
+                track.resume_flush_serial = None;
                 if !track.recovery_pending || delivery.random_access {
                     // The failed packet starts a new recovery episode, while a failed random-access
                     // packet means the previously requested recovery was not usable.
@@ -2972,6 +2975,20 @@ impl VirtualVivid {
             return KeyframeRequestOutcome::Ignored;
         }
         if track.recovery_pending && (track.recovery_requested || recovery_inflight) {
+            return KeyframeRequestOutcome::Damped;
+        }
+        // A fresh foreground can send its snapshot's recovery hint after the producer
+        // has already observed the release and flushed. Incrementing the epoch here would
+        // reject the very keyframe the producer is priming for this hold serial.
+        if track.recovery_pending
+            && reason == KEYFRAME_REASON_TRANSPORT_LOSS
+            && minimum_epoch.is_none()
+            && hold.as_ref().is_some_and(|hold| {
+                !hold.held
+                    && hold.recovery_required
+                    && track.resume_flush_serial == Some(hold.serial)
+            })
+        {
             return KeyframeRequestOutcome::Damped;
         }
         track.recovery_pending = true;
@@ -6010,6 +6027,7 @@ fn dispatch_control_for_connection(
                     outer_position: None,
                     recovery_pending: true,
                     recovery_requested: false,
+                    resume_flush_serial: None,
                     recovery_minimum_epoch: 0,
                     projection_blocked: false,
                     discard_blocked_for_recovery: false,
@@ -6093,6 +6111,7 @@ fn dispatch_control_for_connection(
                 if track.flush_pending_channel_advance {
                     track.flush_pending_channel_advance = false;
                 } else {
+                    track.resume_flush_serial = None;
                     track.decoder_reset_serial = track
                         .decoder_reset_serial
                         .checked_add(1)
@@ -6595,6 +6614,11 @@ fn dispatch_control_for_connection(
                     linked_pause = true;
                 }
                 messages::FLUSH => {
+                    let released_serial = state.surfaces[&key.surface]
+                        .hold
+                        .as_ref()
+                        .filter(|hold| !hold.held && hold.recovery_required)
+                        .map(|hold| hold.serial);
                     let track = state.tracks.get_mut(&key).expect("validated FLUSH target");
                     let epoch = vivid_protocol::track::Flush::decode(&value)
                         .map_err(|_| ControlError::bad("invalid FLUSH"))?
@@ -6603,6 +6627,7 @@ fn dispatch_control_for_connection(
                         return Err(ControlError::state("FLUSH epoch did not advance"));
                     }
                     track.state.media_epoch = epoch;
+                    track.resume_flush_serial = released_serial;
                     track.state.last_media_id = 0;
                     track.eos_epoch = None;
                     track.outer_position = None;
@@ -12435,6 +12460,105 @@ mod tests {
         );
         first.close().unwrap();
         second.close().unwrap();
+    }
+
+    #[test]
+    fn late_foreground_keyframe_request_keeps_the_flushed_resume_epoch() {
+        let directory = tempfile::tempdir().unwrap();
+        let (events, received) = mpsc::sync_channel(8);
+        let presenter = VirtualVivid::start_with_events(
+            TestSocketListener::bind(directory.path().join("resume.sock")).unwrap(),
+            MediaConfig::default(),
+            Some(events),
+        )
+        .unwrap();
+        let metadata = RequestMetadata::default();
+        let mut owners = Vec::new();
+        for pane in [7, 8] {
+            presenter.update_metrics(pane, 80, 24, (8, 16));
+            let secret = presenter.issue_pane_capability(pane).unwrap();
+            let mut config = producer(presenter.endpoint(), &secret);
+            config
+                .optional_profiles
+                .push(registry::TIMED_MEDIA_SYNC.into());
+            let mut client = crate::Session::connect(config).unwrap();
+            let context = client.info().root_context_id;
+            client
+                .create_surface(surface(context, 9), &metadata)
+                .unwrap();
+            let track = client
+                .create_track(video(context, 9, 11), &metadata)
+                .unwrap();
+            let channel = client.open_track_channel(&track).unwrap();
+            let source = BridgeSourceKey {
+                producer: client.info().session_id,
+                context,
+                surface: 9,
+                track: 11,
+            };
+            owners.push((client, track, channel, source));
+        }
+        let [affected, peer] = owners.as_mut_slice() else {
+            unreachable!()
+        };
+        let panes = HashSet::from([7, 8]);
+        presenter.projection_snapshot(&panes);
+        let send = |channel: &crate::TrackChannel, epoch, packet_id, key| {
+            channel
+                .send_video(media::VideoPacket {
+                    epoch,
+                    packet_id,
+                    pts_us: 0,
+                    dts_us: 0,
+                    duration_us: 40_000,
+                    key,
+                    data: if key {
+                        &[0, 0, 0, 1, 0x65, 0x88]
+                    } else {
+                        &[0, 0, 0, 1, 0x41, 0x77]
+                    },
+                })
+                .unwrap();
+        };
+        let accept = |source| {
+            let delivery = received.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(delivery.source, source);
+            presenter.complete_bridge_delivery(delivery.delivery_id, true);
+        };
+        for owner in [&*affected, &*peer] {
+            send(&owner.2, 1, 1, true);
+            accept(owner.3);
+        }
+        presenter.projection_snapshot(&HashSet::from([8]));
+        presenter.prepare_projection_snapshot_with_viewports(&panes, &HashMap::new());
+        let hold = affected
+            .0
+            .query_track(&affected.1)
+            .unwrap()
+            .playback_hold
+            .unwrap();
+        assert!(!hold.held && hold.recovery_required);
+        affected
+            .0
+            .advance_channel(
+                &affected.1,
+                registry::channel_advance_reason::TIMELINE_DISCONTINUITY,
+                &metadata,
+            )
+            .unwrap();
+        affected.0.flush(&affected.1, 2).unwrap();
+        affected.2 = affected.0.open_track_channel(&affected.1).unwrap();
+        // The foreground still holds the snapshot made before it saw the producer's FLUSH.
+        assert_eq!(
+            presenter.request_keyframe(affected.3, None, KEYFRAME_REASON_TRANSPORT_LOSS),
+            KeyframeRequestOutcome::Damped
+        );
+        presenter.projection_snapshot(&panes);
+        send(&affected.2, 2, 2, true);
+        accept(affected.3);
+        send(&peer.2, 1, 2, false);
+        accept(peer.3);
+        assert_eq!(peer.0.query_track(&peer.1).unwrap().media_epoch, 1);
     }
 
     #[test]
