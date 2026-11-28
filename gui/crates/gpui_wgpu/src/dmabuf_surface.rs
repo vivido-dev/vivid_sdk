@@ -6,7 +6,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -15,12 +15,9 @@ use vivid_gpu_share::dmabuf::{self, FrameKey, Image, Pending, Pool, vk};
 use wgpu::hal::api::Vulkan;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const BUSY: u8 = 0;
-const COMPLETE: u8 = 1;
-const FAILED: u8 = 2;
 
 struct Copy {
-    done: Arc<AtomicU8>,
+    retired: Arc<AtomicBool>,
     started: Instant,
 }
 
@@ -76,7 +73,7 @@ impl DmabufSurface {
             || s.pending.is_some()
             || s.copy
                 .as_ref()
-                .is_some_and(|copy| copy.done.load(Ordering::Acquire) != COMPLETE)
+                .is_some_and(|copy| !copy.retired.load(Ordering::Acquire))
             || !transfer.matches_image(
                 &self.pool,
                 &key,
@@ -96,7 +93,7 @@ impl DmabufSurface {
             s.pending.is_some()
                 || s.copy
                     .as_ref()
-                    .is_some_and(|c| c.done.load(Ordering::Acquire) == BUSY)
+                    .is_some_and(|c| !c.retired.load(Ordering::Acquire))
         })
     }
     /// Whether GPUI should retry a pending import.
@@ -115,13 +112,9 @@ impl DmabufSurface {
         if s.pending
             .as_ref()
             .is_some_and(|(_, _, at)| at.elapsed() >= TIMEOUT)
-            || s.copy
-                .as_ref()
-                .is_some_and(|c| match c.done.load(Ordering::Acquire) {
-                    FAILED => true,
-                    BUSY => c.started.elapsed() >= TIMEOUT,
-                    _ => false,
-                })
+            || s.copy.as_ref().is_some_and(|c| {
+                !c.retired.load(Ordering::Acquire) && c.started.elapsed() >= TIMEOUT
+            })
         {
             self.fail(&mut s);
         }
@@ -268,8 +261,8 @@ impl Retirement {
     fn after_submission(&self, queue: &wgpu::Queue, retire: impl FnOnce() + Send + 'static) {
         self.pending.fetch_add(1, Ordering::Relaxed);
         let work = self.work.clone();
-        // The wgpu callback can run inline on the GUI thread. Vulkan fence export
-        // and native destruction always run on the retirement thread.
+        // The wgpu callback can run inline on the GUI thread. Native destruction
+        // runs on the retirement thread.
         queue.on_submitted_work_done(move || {
             let _ = work.send(RetirementWork::Complete(Box::new(retire)));
         });
@@ -325,7 +318,7 @@ impl Destination {
         })
     }
 
-    fn copy(&self, mut image: Image<'static>, fresh: bool) -> io::Result<Copy> {
+    fn copy(&self, image: Image<'static>, fresh: bool) -> io::Result<Copy> {
         let device = &self.device;
         let mut encoder = device.create_command_encoder(&Default::default());
         if fresh {
@@ -402,40 +395,29 @@ impl Destination {
         native_queue.add_wait_semaphore(wait, None, vk::PipelineStageFlags::ALL_COMMANDS);
         let copy_index = self.queue.submit([transition, cmd]);
         let wait_consumed = !native_queue.remove_wait_semaphore(wait);
-        let accepted = |index| {
-            !matches!(
+        drop(native_queue);
+        let submitted = wait_consumed
+            && !matches!(
                 device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(index),
+                    submission_index: Some(copy_index),
                     timeout: Some(Duration::ZERO),
                 }),
                 Err(wgpu::PollError::WrongSubmissionIndex(..))
-            )
-        };
-        let done = Arc::new(AtomicU8::new(BUSY));
-        let submitted = wait_consumed && accepted(copy_index) && {
-            // Stage the signal only after the copy submit returned. A concurrent
-            // submit may consume the signal but is also ordered after the copy.
-            let signal = image.signal_semaphore();
-            native_queue.add_signal_semaphore(signal, None);
-            let marker = self.queue.submit([]);
-            !native_queue.remove_signal_semaphore(signal) && accepted(marker)
-        };
-        drop(native_queue);
-        let status = done.clone();
+            );
+        let retired = Arc::new(AtomicBool::new(false));
+        let complete = retired.clone();
         self.retirement.after_submission(&self.queue, move || {
-            // Some Vulkan drivers wait in vkGetSemaphoreFdKHR. Export only once
-            // the queue completed both the ownership barrier and signal marker.
-            // SAFETY: the callback follows the exact submitted signal.
-            let success = submitted
-                && unsafe { image.release() }.is_ok_and(|release| release.ready().unwrap_or(false));
+            // Queue teardown also drains callbacks on device loss. This copy is
+            // the final use of a single-use allocation; no owner will reacquire it.
+            // The callback only releases resources, including on a failed device.
             drop(image);
-            status.store(if success { COMPLETE } else { FAILED }, Ordering::Release);
+            complete.store(true, Ordering::Release);
         });
         if !submitted {
-            return Err(io::Error::other("DMA-BUF copy or release failed"));
+            return Err(io::Error::other("GUI queue rejected DMA-BUF copy"));
         }
         Ok(Copy {
-            done,
+            retired,
             started: Instant::now(),
         })
     }

@@ -45,6 +45,12 @@ The GUI stores one offer
 per surface generation. When the acquire fence is ready, the renderer copies
 the image into a GUI-owned RGBA texture and samples it on its own queue. The
 destination and in-flight copies share the pane and host allocation limits.
+GPUI is the final consumer of each single-use imported allocation. Its copy
+waits on the producer's acquire fence and records the release ownership barrier.
+Queue completion or device teardown retires the image. The producer never
+reuses this allocation, so there is no outgoing fence recipient. Consumers
+that hand storage back for reuse must submit the release signal, export it with
+`Image::release` and wait for `Completion::ready` before returning the storage.
 Resize, visibility changes and close retire the surface. An export or import
 failure switches that pane to readback while its terminal process keeps running.
 [Linux qualification](../../docs/plans/2026-11-26-vivid-stack/r02-linux-sharing.md)
