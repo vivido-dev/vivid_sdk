@@ -101,6 +101,7 @@ gui-wayland = [
   "dep:tempfile",
   "dep:rustix",
   "dep:wayland-backend",
+  "dep:vivid_gpu_share",
 ]
 # Deterministic GUI contexts for host lifecycle integration tests.
 gui-testing = ["gui", "gpui/test-support", "gpui_platform/test-support"]
@@ -185,6 +186,7 @@ vivid_protocol = { version = "1.5.13", path = "../vivid_protocol", default-featu
 serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+vivid_gpu_share = { path = "gpu-share", features = ["test-util"] }
 wayland-client = { path = "vendor/wayland/wayland-client" }
 wayland-protocols = { path = "vendor/wayland/wayland-protocols", features = [
   "client",

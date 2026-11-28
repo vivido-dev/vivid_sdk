@@ -10,6 +10,7 @@ mod clipboard;
 mod cursor;
 mod damage;
 mod dispatch;
+mod dmabuf;
 mod popups;
 mod readback;
 mod resources;
@@ -298,6 +299,26 @@ impl WaylandHost {
         })
     }
 
+    /// Advertises `zwp_linux_dmabuf_v1` backed by a dedicated Vulkan import device.
+    ///
+    /// Selects the adapter whose DRM render node (`dev_t`) is `render_node`, or the
+    /// first adapter exposing one. Only single-plane RGBA8 formats and modifiers
+    /// that device can import for transfer are advertised. Call before launching
+    /// the client. Returns the render node advertised as the main device.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` when no adapter can import client DMA-BUFs. The
+    /// display then keeps serving SHM clients only.
+    pub fn enable_dmabuf(&mut self, render_node: Option<u64>) -> io::Result<u64> {
+        if let Some(dmabufs) = &self.state.dmabufs {
+            return Ok(dmabufs.render_node());
+        }
+        let dmabufs = dmabuf::Dmabufs::open(&self.display.handle(), render_node)?;
+        let node = dmabufs.render_node();
+        self.state.dmabufs = Some(dmabufs);
+        Ok(node)
+    }
+
     /// Returns the absolute socket path for the child's `WAYLAND_DISPLAY`.
     pub fn socket_path(&self) -> &Path {
         &self.socket
@@ -472,6 +493,10 @@ impl WaylandHost {
                 "native dispatch cancelled",
             ));
         }
+        self.state.clear_blockers(
+            &self.display.handle(),
+            self.clients.iter().map(|c| &c.client),
+        );
         self.state.refresh();
         self.state.check_window_gesture();
         self.display.flush_clients().map_err(io::Error::other)?;

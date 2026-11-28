@@ -718,6 +718,49 @@ to draw a new size. A client may also acknowledge configure and commit its uncha
 buffer. The server repaints owned pixels with a fresh target after that commit and
 still requires new presentation before restoring input.
 
+### Client DMA-BUF buffers
+
+`WaylandHost::enable_dmabuf(render_node)` advertises `zwp_linux_dmabuf_v1`
+version 5 with default feedback. It opens a dedicated Vulkan device on the
+adapter whose DRM render node matches `render_node`, or on the first adapter
+that reports one. The display offers only ARGB8888, XRGB8888, ABGR8888 and
+XBGR8888 modifiers that the device can import as single-plane transfer
+sources. On the RTX 3090 with NVIDIA 580.178.04, that is six block-linear
+modifiers plus linear for each format. Without such an adapter the call
+returns `Unsupported` and the display serves SHM only. Call it before launching
+the client.
+
+Admission checks the declared extent against the device's limits and the
+2048-pixel cap. It refuses Y-inverted and multi-plane buffers. The DMA-BUF's
+actual size must cover the plane offset and the image's memory requirement, at
+most 32 MiB. Linear planes also have their stride and last row checked. The
+display imports at most 16 client buffers, counting helper connections. A
+refused import emits `failed` or the protocol's `invalid_wl_buffer` error. A
+buffer from another adapter is refused when its memory is incompatible.
+
+A commit that attaches a DMA-BUF with unsignaled implicit write fences is held
+by a Smithay transaction blocker. The DMA-BUF becomes readable once its writers
+finish. Later commits for that surface queue behind it. Other surfaces and
+clients keep committing. Each display allows eight held commits; one more posts
+a protocol error. Every dispatch reapplies commits whose fences have signaled.
+The client's DMA-BUF is never read before its rendering completes, and a held
+buffer is never released early.
+
+An applied commit copies the same full or damaged rectangle as SHM readback.
+The copy runs on the import device and lands in a host-visible staging buffer.
+The rows are converted to RGBA and patched into the owned poster. The host
+waits up to one second for that copy, then releases the `wl_buffer`. A timed-out
+copy keeps its image alive until the queue retires it. `ReadbackStats` counts
+these copies in `full_reads`, `partial_reads` and `pixel_bytes`, and separately in
+`dmabuf_reads`. `ResourceUsage` reports imported buffers, their backing bytes,
+held commits and refusals. Destroying a buffer or disconnecting its client
+releases its import without affecting another display that reuses the same IDs.
+
+The importer does not advertise `linux-drm-syncobj-v1` or
+`zwp_linux_explicit_synchronization_v1`. A lost import device fails later DMA-BUF
+commits on that display. GPU sampling without a host copy is not implemented.
+[Native results](../../docs/plans/2026-11-26-vivid-stack/h01-wayland-buffers.md)
+
 This backend supports required ARGB/XRGB SHM formats, integer buffer scale,
 all eight buffer transforms with zero attachment offset, a virtual output, physical
 evdev keys, pointer buttons, motion and scrolling. Buffers are capped at 2048 pixels
@@ -1011,9 +1054,8 @@ deadline as text. Both directions cap PNG bytes at 1 MiB. Up to two background
 workers normalize copies using the 8192-pixel dimension and 32 MiB decoded
 image limits. Primary selection remains text-only.
 
-Cross-pane and OS drag-and-drop,
-client DMA-BUF import and synchronized release, full protocol-object/resource
-quotas, physical desktop acceptance, and a direct
+Cross-pane and OS drag-and-drop, explicit DMA-BUF synchronization, full
+protocol-object/resource quotas, physical desktop acceptance, and a direct
 seat/display backend remain later milestones.
 
 ## Trusted linked applications

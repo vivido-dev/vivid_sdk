@@ -4,8 +4,8 @@
 use super::*;
 use smithay::{
     backend::renderer::pixman::PixmanRenderer,
-    delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_viewporter,
-    delegate_xdg_shell,
+    delegate_compositor, delegate_dmabuf, delegate_output, delegate_seat, delegate_shm,
+    delegate_viewporter, delegate_xdg_shell,
     input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::wayland_server::{
@@ -23,6 +23,7 @@ use smithay::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorLimits,
             CompositorState, SurfaceAttributes, with_states,
         },
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         output::OutputHandler,
         shell::xdg::{
             Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler,
@@ -140,6 +141,7 @@ pub(super) struct State {
     configured: bool,
     surfaces: usize,
     renderer: PixmanRenderer,
+    pub(super) dmabufs: Option<super::dmabuf::Dmabufs>,
     output: Output,
 }
 
@@ -195,6 +197,25 @@ impl State {
             }
         }
         self.dirty = true;
+    }
+    /// Applies commits whose DMA-BUF writers finished since the last dispatch.
+    pub(super) fn clear_blockers<'a>(
+        &mut self,
+        display: &DisplayHandle,
+        clients: impl Iterator<Item = &'a Client>,
+    ) {
+        if !self
+            .dmabufs
+            .as_ref()
+            .is_some_and(super::dmabuf::Dmabufs::has_pending)
+        {
+            return;
+        }
+        for client in clients {
+            if let Some(data) = client.get_data::<ClientState>() {
+                data.compositor.blocker_cleared(self, display);
+            }
+        }
     }
     pub(super) fn install_clipboard(
         &mut self,
@@ -291,6 +312,7 @@ impl State {
             configured: false,
             surfaces: 0,
             renderer: PixmanRenderer::new().map_err(io::Error::other)?,
+            dmabufs: None,
             output,
         })
     }
@@ -465,8 +487,17 @@ impl State {
         damage: &[smithay::wayland::compositor::Damage],
         single_commit: bool,
     ) -> io::Result<(Frame, super::readback::Layout)> {
-        let layout =
-            super::readback::Layout::from_buffer(surface, buffer, scale, transform.into())?;
+        let dmabuf = self
+            .dmabufs
+            .as_ref()
+            .and_then(|dmabufs| dmabufs.size(buffer));
+        let is_dmabuf = dmabuf.is_some();
+        let layout = match dmabuf {
+            Some(size) => {
+                super::readback::Layout::from_extent(surface, size?, scale, transform.into())?
+            }
+            None => super::readback::Layout::from_buffer(surface, buffer, scale, transform.into())?,
+        };
         if matches!(
             smithay::wayland::compositor::get_role(surface),
             Some(
@@ -481,15 +512,47 @@ impl State {
             return Err(invalid("retained surface pixels exceed hosted bounds"));
         }
         let previous = self.scene.take_poster(surface);
-        let (rgba, damage) = super::readback::capture(
-            &mut self.renderer,
-            buffer,
-            layout,
-            previous,
-            damage,
-            single_commit,
-            &mut self.readback_stats,
-        )?;
+        let (rgba, damage) = match self.dmabufs.as_mut().filter(|_| is_dmabuf) {
+            Some(dmabufs) => {
+                let (rgba, damage) = super::readback::capture(
+                    &mut |region, consume| {
+                        dmabufs.read(
+                            buffer,
+                            vivid_gpu_share::dmabuf::client::Region {
+                                x: region.loc.x as u32,
+                                y: region.loc.y as u32,
+                                width: region.size.w as u32,
+                                height: region.size.h as u32,
+                            },
+                            consume,
+                        )
+                    },
+                    layout,
+                    previous,
+                    damage,
+                    single_commit,
+                    &mut self.readback_stats,
+                )?;
+                if damage != FrameDamage::Unchanged {
+                    self.readback_stats.dmabuf_reads =
+                        self.readback_stats.dmabuf_reads.saturating_add(1);
+                }
+                (rgba, damage)
+            }
+            None => {
+                let renderer = &mut self.renderer;
+                super::readback::capture(
+                    &mut |region, consume| {
+                        super::readback::shm_reader(renderer, buffer, region, consume)
+                    },
+                    layout,
+                    previous,
+                    damage,
+                    single_commit,
+                    &mut self.readback_stats,
+                )?
+            }
+        };
         Ok((
             Frame {
                 damage,
@@ -512,7 +575,32 @@ impl State {
 }
 
 impl BufferHandler for State {
-    fn buffer_destroyed(&mut self, _: &wl_buffer::WlBuffer) {}
+    fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
+        if let Some(dmabufs) = &mut self.dmabufs {
+            dmabufs.destroyed(buffer);
+        }
+    }
+}
+impl DmabufHandler for State {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        // The global exists only while its importer does.
+        &mut self
+            .dmabufs
+            .as_mut()
+            .expect("DMA-BUF global without importer")
+            .state
+    }
+    fn dmabuf_imported(
+        &mut self,
+        _: &DmabufGlobal,
+        dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        match &mut self.dmabufs {
+            Some(dmabufs) => dmabufs.imported(&dmabuf, notifier),
+            None => notifier.failed(),
+        }
+    }
 }
 impl ShmHandler for State {
     fn shm_state(&self) -> &ShmState {
@@ -560,7 +648,12 @@ impl CompositorHandler for State {
         self.scales.created(surface);
         smithay::wayland::compositor::add_pre_commit_hook::<Self, _>(
             surface,
-            |state, _, surface| state.scene.note_commit(surface),
+            |state, _, surface| {
+                state.scene.note_commit(surface);
+                if let Some(dmabufs) = &state.dmabufs {
+                    dmabufs.block_commit(surface);
+                }
+            },
         );
     }
     fn destroyed(&mut self, surface: &WlSurface) {
@@ -913,6 +1006,7 @@ impl SeatHandler for State {
 delegate_compositor!(State);
 delegate_viewporter!(State);
 delegate_shm!(State);
+delegate_dmabuf!(State);
 delegate_xdg_shell!(State);
 delegate_seat!(State);
 impl OutputHandler for State {}

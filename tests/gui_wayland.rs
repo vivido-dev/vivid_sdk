@@ -20,6 +20,22 @@ use wayland_client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 #[cfg(feature = "gui-process")]
+/// Reads a `WAYLAND_DEBUG` trace in libwayland 1.23's `interface#id` form.
+///
+/// libwayland 1.22 and earlier print `interface@id`; both are normalized.
+fn read_trace(path: &std::path::Path) -> String {
+    let raw = std::fs::read_to_string(path).unwrap();
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '@' && chars.peek().is_some_and(char::is_ascii_digit) {
+            out.push('#');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
 #[path = "support/gui_wayland_model.rs"]
 mod model;
 #[path = "support/gui_wayland_reuse.rs"]
@@ -918,7 +934,7 @@ fn weston_stacking_maps_a_transient_and_preserves_an_independent_display() {
         if let Some(frame) = host.dispatch().unwrap() {
             present(&mut host, &frame);
             if frame.target != base.target && frame.rgba != base.rgba {
-                let protocol = std::fs::read_to_string(trace.path()).unwrap();
+                let protocol = read_trace(trace.path());
                 if protocol.contains(".set_parent(") {
                     assert!(!protocol.contains(".close()"));
                     assert!(

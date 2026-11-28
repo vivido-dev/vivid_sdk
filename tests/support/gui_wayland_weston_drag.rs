@@ -35,7 +35,7 @@ fn wait_protocol(
             present(host, &frame);
             last = Some(frame);
         }
-        let trace = std::fs::read_to_string(trace.path()).unwrap();
+        let trace = read_trace(trace.path());
         assert!(
             !trace.contains("wl_display#1.error("),
             "Weston received a protocol error"
@@ -137,7 +137,7 @@ fn exercise_weston(cancel: bool) {
         assert_eq!(moved.target, drag.target);
     }
     assert!(weston.0.try_wait().unwrap().is_none());
-    let log = std::fs::read_to_string(trace.path()).unwrap();
+    let log = read_trace(trace.path());
     assert!(protocol(
         &log,
         "wl_data_source.offer(\"text/plain;charset=utf-8\")"

@@ -1,4 +1,4 @@
-//! Owned SHM readback and its bounded diagnostic counters.
+//! Owned SHM and DMA-BUF readback and its bounded diagnostic counters.
 
 // Rust guideline compliant 2026-10-07
 use super::*;
@@ -18,9 +18,18 @@ pub(super) struct Layout {
     pub height: u32,
     pub scale: u32,
     pub mapping: super::viewport::Mapping,
-    stride: usize,
-    offset: usize,
-    format: wl_shm::Format,
+    source: Source,
+}
+
+/// Distinguishes the storage behind a retained poster; posters never patch across them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Shm {
+        stride: usize,
+        offset: usize,
+        format: wl_shm::Format,
+    },
+    Dmabuf,
 }
 impl Layout {
     pub(super) fn from_buffer(
@@ -59,9 +68,36 @@ impl Layout {
                 scale as u32,
                 transform,
             )?,
-            stride,
-            offset,
-            format: data.format,
+            source: Source::Shm {
+                stride,
+                offset,
+                format: data.format,
+            },
+        })
+    }
+    /// Lays out an imported DMA-BUF whose plane bounds the importer already validated.
+    pub(super) fn from_extent(
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        [width, height]: [u32; 2],
+        scale: i32,
+        transform: Transform,
+    ) -> io::Result<Self> {
+        extent(width, height)?;
+        if scale < 1 || scale > MAX_DIMENSION as i32 {
+            return Err(invalid("surface scale exceeds hosted bounds"));
+        }
+        Ok(Self {
+            width,
+            height,
+            scale: scale as u32,
+            mapping: super::viewport::Mapping::for_surface(
+                surface,
+                width,
+                height,
+                scale as u32,
+                transform,
+            )?,
+            source: Source::Dmabuf,
         })
     }
     pub(super) fn bytes(self) -> usize {
@@ -158,9 +194,33 @@ fn damage_region(layout: Layout, damage: &[Damage]) -> io::Result<Option<Rectang
     }))
 }
 
-pub(super) fn capture(
+/// Reads one buffer region and passes its tightly packed RGBA rows to the consumer.
+pub(super) type Reader<'a> = &'a mut dyn FnMut(
+    Rectangle<i32, Buffer>,
+    &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()>;
+
+/// Reads a region of an SHM buffer through Pixman's owned mapping.
+pub(super) fn shm_reader(
     renderer: &mut PixmanRenderer,
     buffer: &wl_buffer::WlBuffer,
+    region: Rectangle<i32, Buffer>,
+    consume: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let texture = renderer
+        .import_shm_buffer(buffer, None, &[region])
+        .map_err(io::Error::other)?;
+    // Pixman's owned mapping guards concurrent SHM truncation. No Rust slice
+    // into the client's mutable mapping is created here.
+    let mapping = renderer
+        .copy_texture(&texture, region, Fourcc::Abgr8888)
+        .map_err(io::Error::other)?;
+    let pixels = renderer.map_texture(&mapping).map_err(io::Error::other)?;
+    consume(pixels)
+}
+
+pub(super) fn capture(
+    read: Reader<'_>,
     layout: Layout,
     previous: Option<(Frame, Layout)>,
     damage: &[Damage],
@@ -191,25 +251,21 @@ pub(super) fn capture(
         ));
     };
     let partial = can_patch && region != full;
-    let texture = renderer
-        .import_shm_buffer(buffer, None, &[region])
-        .map_err(io::Error::other)?;
-    // Pixman's owned mapping guards concurrent SHM truncation. No Rust slice
-    // into the client's mutable mapping is created here.
-    let mapping = renderer
-        .copy_texture(&texture, region, Fourcc::Abgr8888)
-        .map_err(io::Error::other)?;
-    let pixels = renderer.map_texture(&mapping).map_err(io::Error::other)?;
     let row_bytes = region.size.w as usize * 4;
     let bytes = row_bytes
         .checked_mul(region.size.h as usize)
         .ok_or_else(|| invalid("readback size overflow"))?;
-    if pixels.len() != bytes {
-        return Err(invalid("unsupported Pixman row padding"));
-    }
-    let rgba = if partial {
-        let mut rgba = previous.expect("validated patch base").0.rgba;
-        let target = Arc::make_mut(&mut rgba);
+    let mut base = partial.then(|| previous.expect("validated patch base").0.rgba);
+    let mut produced = None;
+    read(region, &mut |pixels: &[u8]| {
+        if pixels.len() != bytes {
+            return Err(invalid("unsupported readback row padding"));
+        }
+        let Some(rgba) = base.as_mut() else {
+            produced = Some(Arc::<[u8]>::from(pixels));
+            return Ok(());
+        };
+        let target = Arc::make_mut(rgba);
         for row in 0..region.size.h as usize {
             let dst =
                 ((region.loc.y as usize + row) * layout.width as usize + region.loc.x as usize) * 4;
@@ -219,11 +275,14 @@ pub(super) fn capture(
                 .ok_or_else(|| invalid("patch outside poster"))?
                 .copy_from_slice(&pixels[source..source + row_bytes]);
         }
+        Ok(())
+    })?;
+    let rgba = if let Some(rgba) = base {
         stats.partial_reads = stats.partial_reads.saturating_add(1);
         rgba
     } else {
         stats.full_reads = stats.full_reads.saturating_add(1);
-        pixels.into()
+        produced.ok_or_else(|| invalid("readback produced no pixels"))?
     };
     stats.pixel_bytes = stats.pixel_bytes.saturating_add(bytes as u64);
     let changed = if partial {
@@ -239,7 +298,7 @@ pub(super) fn capture(
     Ok((rgba, changed))
 }
 
-/// Completed native SHM pixel readback work.
+/// Completed native SHM and DMA-BUF pixel readback work.
 ///
 /// Counts describe logical pixel bytes copied by the importer, not memory-bus
 /// traffic, later scene composition, GPU uploads or child allocations. Diagnostic
@@ -252,8 +311,10 @@ pub struct ReadbackStats {
     pub partial_reads: u64,
     /// Attachments reusing an owned poster without reading SHM pixels.
     pub reused_buffers: u64,
-    /// Logical RGBA pixel bytes copied from imported SHM.
+    /// Logical RGBA pixel bytes copied from imported SHM or DMA-BUF storage.
     pub pixel_bytes: u64,
+    /// Full or partial reads that copied a client DMA-BUF on the import device.
+    pub dmabuf_reads: u64,
 }
 
 #[cfg(test)]
@@ -273,9 +334,11 @@ mod tests {
                 Default::default(),
             )
             .unwrap(),
-            stride: 256,
-            offset: 0,
-            format: wl_shm::Format::Argb8888,
+            source: Source::Shm {
+                stride: 256,
+                offset: 0,
+                format: wl_shm::Format::Argb8888,
+            },
         }
     }
 

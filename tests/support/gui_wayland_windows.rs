@@ -298,7 +298,7 @@ pub(super) fn exercise_weston_decorations(
             if let Some(frame) = host.dispatch().unwrap() {
                 present(host, &frame);
             }
-            let events = std::fs::read_to_string(trace).unwrap();
+            let events = read_trace(trace);
             let mut after_request = events
                 .lines()
                 .skip_while(|line| !(line.contains("xdg_toplevel#") && line.contains(request)));
@@ -336,7 +336,7 @@ pub(super) fn exercise_weston_decorations(
     let resized = until(host, |f| green(f, 530, 420));
     button(host, moved.target, false);
     assert_ne!(resized.target, moved.target);
-    let events = std::fs::read_to_string(trace).unwrap();
+    let events = read_trace(trace);
     assert!(events.contains(".configure(276, 266,"));
     assert!(events.contains(".set_window_geometry(32, 32, 276, 266)"));
 }

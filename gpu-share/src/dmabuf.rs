@@ -18,6 +18,7 @@ use std::{
     },
 };
 
+pub mod client;
 mod sync;
 #[doc(inline)]
 pub use sync::{Completion, Pending};
