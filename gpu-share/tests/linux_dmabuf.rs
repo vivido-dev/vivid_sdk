@@ -7,7 +7,9 @@ use std::{
     io,
     time::{Duration, Instant},
 };
-use vivid_gpu_share::dmabuf::{Budget, Device, Pool, required_extensions};
+use vivid_gpu_share::dmabuf::{
+    Budget, Completion, Device, Image, Pending, Pool, required_extensions,
+};
 
 struct Instance {
     instance: ash::Instance,
@@ -255,6 +257,96 @@ impl Drop for Readback<'_> {
     }
 }
 
+impl Logical<'_> {
+    fn publish(&self, owner: &Pool, color: [f32; 4]) -> (Image<'_>, Pending) {
+        let (mut image, ticket) = owner
+            .allocate(&self.sharing().unwrap(), 2, 2, vk::Format::B8G8R8A8_UNORM)
+            .unwrap();
+        self.submit(None, image.signal_semaphore(), |cmd| {
+            // SAFETY: recording on the owning queue outside a render pass, writing the entire color subresource.
+            unsafe {
+                image.begin_access(cmd, self.family);
+                let range = vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1);
+                self.raw.cmd_clear_color_image(
+                    cmd,
+                    image.raw(),
+                    vk::ImageLayout::GENERAL,
+                    &vk::ClearColorValue { float32: color },
+                    &[range],
+                );
+                image.end_access(cmd, self.family);
+            }
+        });
+        // SAFETY: the exact allocation's full write and release signal have completed.
+        let pending = unsafe { ticket.publish(&mut image) }.unwrap();
+        (image, pending)
+    }
+}
+
+impl Readback<'_> {
+    fn copy(&self, owner: &Pool, producer: &Image<'_>, pending: &mut Pending) -> Completion {
+        let consumer_device = self.device.sharing().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = loop {
+            if let Some(frame) = owner
+                .try_import(&consumer_device, producer.key(), pending)
+                .unwrap()
+            {
+                break frame;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        self.device.submit(
+            received.wait_semaphore(),
+            received.signal_semaphore(),
+            |cmd| {
+                // SAFETY: the consumer waits on the imported signal, acquires the image
+                // and copies exactly 2x2 BGRA texels before its release and host read.
+                unsafe {
+                    received.begin_access(cmd, self.device.family);
+                    let region = vk::BufferImageCopy::default()
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: 2,
+                            height: 2,
+                            depth: 1,
+                        });
+                    self.device.raw.cmd_copy_image_to_buffer(
+                        cmd,
+                        received.raw(),
+                        vk::ImageLayout::GENERAL,
+                        self.buffer,
+                        &[region],
+                    );
+                    received.end_access(cmd, self.device.family);
+                    let barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::HOST_READ);
+                    self.device.raw.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[barrier],
+                        &[],
+                        &[],
+                    );
+                }
+            },
+        );
+        // SAFETY: the final read and the consumer's signal retired on its queue.
+        unsafe { received.release() }.unwrap()
+    }
+}
+
 #[test]
 #[ignore = "requires linear DMA-BUF export/import and binary SYNC_FD on a native Vulkan GPU"]
 fn two_logical_devices_transfer_exact_pixels_and_retire_release() {
@@ -276,97 +368,49 @@ fn two_logical_devices_transfer_exact_pixels_and_retire_release() {
     let pool = Pool::new(1, budget.clone()).unwrap();
     let peer = Pool::new(1, budget.clone()).unwrap();
     let readback = Readback::new(&consumer);
+
+    let (held, mut delayed) = producer.publish(&pool, [0., 0., 1., 1.]);
+    let (green, mut pending) = producer.publish(&peer, [0., 1., 0., 1.]);
+    let destination = consumer.sharing().unwrap();
+    // A matching extent cannot authorize another allocation's descriptor.
+    assert!(
+        pool.try_import(&destination, held.key(), &mut pending)
+            .is_err()
+    );
+    assert!(
+        peer.try_import(&destination, green.key(), &mut delayed)
+            .is_err()
+    );
+    let release = readback.copy(&peer, &green, &mut pending);
+    assert!(release.ready().unwrap());
+    assert_eq!(readback.pixels().as_slice(), [0, 255, 0, 255].repeat(4));
+    drop(green);
+    assert_eq!(budget.allocated(), 2);
+    drop(release);
+    assert_eq!(budget.allocated(), 1);
+
+    // The producer already signaled this image. Delay admission past its
+    // five-second deadline and prove its pixels never replace the peer.
+    std::thread::sleep(Duration::from_millis(5100));
+    let expired = pool
+        .try_import(&destination, held.key(), &mut delayed)
+        .unwrap_err();
+    assert_eq!(expired.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(readback.pixels().as_slice(), [0, 255, 0, 255].repeat(4));
+    let replacement = pool.replace().unwrap();
+    assert_eq!(budget.allocated(), 1); // the original Vulkan image is still alive
+    drop(held);
+    assert_eq!(budget.allocated(), 0);
+
     for (owner, color, pixel) in [
-        (&pool, [1.0, 0.0, 0.0, 1.0], [0, 0, 255, 255]),
-        (&peer, [0.0, 1.0, 0.0, 1.0], [0, 255, 0, 255]),
+        (&replacement, [1., 0., 0., 1.], [0, 0, 255, 255]),
+        (&peer, [0., 1., 1., 1.], [255, 255, 0, 255]),
     ] {
-        let (mut image, ticket) = owner
-            .allocate(
-                &producer.sharing().unwrap(),
-                2,
-                2,
-                vk::Format::B8G8R8A8_UNORM,
-            )
-            .unwrap();
-        producer.submit(None, image.signal_semaphore(), |cmd| {
-            // SAFETY: recording on the owning queue outside a render pass, writing the entire color subresource.
-            unsafe {
-                image.begin_access(cmd, family);
-                let range = vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .level_count(1)
-                    .layer_count(1);
-                producer.raw.cmd_clear_color_image(
-                    cmd,
-                    image.raw(),
-                    vk::ImageLayout::GENERAL,
-                    &vk::ClearColorValue { float32: color },
-                    &[range],
-                );
-                image.end_access(cmd, family);
-            }
-        });
-        // SAFETY: the exact allocation's full write and release signal have completed.
-        let mut pending = unsafe { ticket.publish(&mut image) }.unwrap();
-        let consumer_device = consumer.sharing().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut received = loop {
-            if let Some(frame) = owner
-                .try_import(&consumer_device, image.key(), &mut pending)
-                .unwrap()
-            {
-                break frame;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        };
-        consumer.submit(
-            received.wait_semaphore(),
-            received.signal_semaphore(),
-            |cmd| {
-                // SAFETY: the consumer waits on the imported signal, acquires the image
-                // and copies exactly 2x2 BGRA texels before its release and host read.
-                unsafe {
-                    received.begin_access(cmd, family);
-                    let region = vk::BufferImageCopy::default()
-                        .image_subresource(
-                            vk::ImageSubresourceLayers::default()
-                                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                                .layer_count(1),
-                        )
-                        .image_extent(vk::Extent3D {
-                            width: 2,
-                            height: 2,
-                            depth: 1,
-                        });
-                    consumer.raw.cmd_copy_image_to_buffer(
-                        cmd,
-                        received.raw(),
-                        vk::ImageLayout::GENERAL,
-                        readback.buffer,
-                        &[region],
-                    );
-                    received.end_access(cmd, family);
-                    let barrier = vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::HOST_READ);
-                    consumer.raw.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::HOST,
-                        vk::DependencyFlags::empty(),
-                        &[barrier],
-                        &[],
-                        &[],
-                    );
-                }
-            },
-        );
-        // SAFETY: the final read and the consumer's signal retired on its queue.
-        let release = unsafe { received.release() }.unwrap();
+        let (image, mut pending) = producer.publish(owner, color);
+        let release = readback.copy(owner, &image, &mut pending);
         assert!(release.ready().unwrap());
         assert_eq!(readback.pixels().as_slice(), pixel.repeat(4));
-        drop((image, received));
+        drop(image);
         assert_eq!(budget.allocated(), 1);
         drop(release);
         assert_eq!(budget.allocated(), 0);

@@ -86,6 +86,7 @@ gui = [
 ]
 # Compile Metal shaders at runtime when the Xcode Metal command-line tool is absent.
 gui-runtime-shaders = ["gui", "gpui_platform/runtime_shaders"]
+gui-gpu-share = ["gui", "gpu-share", "gpui_platform/linux-dmabuf"]
 # Production frame readback without enabling deterministic test runtimes.
 gui-offscreen = ["gui", "gpui/offscreen", "gpui_platform/offscreen"]
 # Optional app-defined methods and checkpoints on an independent process channel.

@@ -9,6 +9,48 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::TextureFormat;
 
+/// Opens the GUI queue with the external image and binary fence extensions.
+#[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+fn open_dmabuf_device(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+) -> Option<(wgpu::Device, wgpu::Queue)> {
+    use vivid_gpu_share::dmabuf::required_extensions;
+    use wgpu::hal::api::Vulkan;
+
+    // SAFETY: the adapter remains live while inspecting it and opening a child device.
+    let native = unsafe { adapter.as_hal::<Vulkan>() }?;
+    let caps = native.physical_device_capabilities();
+    let version = native
+        .shared_instance()
+        .instance_api_version()
+        .min(caps.properties().api_version);
+    let extensions = required_extensions(version)?;
+    if !extensions.iter().all(|name| caps.supports_extension(name)) {
+        return None;
+    }
+    // SAFETY: keep the backend's features, limits and queue configuration and
+    // add only advertised extension names for this adapter and API version.
+    let opened = unsafe {
+        native.open_with_callback(
+            descriptor.required_features,
+            &descriptor.required_limits,
+            &descriptor.memory_hints,
+            Some(Box::new(move |args| {
+                for &name in extensions {
+                    if !args.extensions.contains(&name) {
+                        args.extensions.push(name);
+                    }
+                }
+            })),
+        )
+    }
+    .ok()?;
+    drop(native);
+    // SAFETY: this exact adapter and descriptor were used to open the HAL device.
+    unsafe { adapter.create_device_from_hal::<Vulkan>(opened, descriptor) }.ok()
+}
+
 #[derive(Clone)]
 pub struct WgpuContext {
     pub instance: wgpu::Instance,
@@ -470,18 +512,26 @@ impl WgpuContext {
             .using_resolution(adapter.limits())
             .using_alignment(adapter.limits());
 
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("gpui_device"),
-                required_features,
-                required_limits,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                trace: wgpu::Trace::Off,
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                default_queue: wgpu::QueueDescriptor::default(),
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to create wgpu device: {e}"))?;
+        let descriptor = wgpu::DeviceDescriptor {
+            label: Some("gpui_device"),
+            required_features,
+            required_limits,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            default_queue: wgpu::QueueDescriptor::default(),
+        };
+        #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+        let extended = open_dmabuf_device(adapter, &descriptor);
+        #[cfg(not(all(target_os = "linux", feature = "linux-dmabuf")))]
+        let extended = None;
+        let (device, queue) = match extended {
+            Some(pair) => pair,
+            None => adapter
+                .request_device(&descriptor)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to create wgpu device: {e}"))?,
+        };
 
         Ok((
             device,
@@ -785,6 +835,124 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::{DeviceErrorState, parse_pci_id};
+
+    #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+    #[test]
+    #[ignore = "requires a Linux Vulkan adapter"]
+    fn linux_gui_device_preserves_rendering_and_negotiates_native_handles() {
+        use super::WgpuContext;
+        use vivid_gpu_share::dmabuf::required_extensions;
+        use wgpu::hal::api::Vulkan;
+
+        let instance = WgpuContext::instance(None);
+        let adapters = gpui::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+        assert!(
+            !adapters.is_empty(),
+            "Linux qualification requires a Vulkan ICD"
+        );
+        for adapter in adapters {
+            // SAFETY: query the capabilities on this live Vulkan adapter.
+            let native = unsafe { adapter.as_hal::<Vulkan>() }.unwrap();
+            let caps = native.physical_device_capabilities();
+            let version = native
+                .shared_instance()
+                .instance_api_version()
+                .min(caps.properties().api_version);
+            let required = required_extensions(version);
+            let advertised =
+                required.is_some_and(|names| names.iter().all(|ext| caps.supports_extension(ext)));
+            drop(native);
+            let (device, queue, _, _) =
+                gpui::block_on(WgpuContext::create_device(&adapter)).unwrap();
+            // SAFETY: read the actual device's enabled names without retaining its handles.
+            let native = unsafe { device.as_hal::<Vulkan>() }.unwrap();
+            let enabled = required.is_some_and(|names| {
+                names
+                    .iter()
+                    .all(|ext| native.enabled_device_extensions().contains(ext))
+            });
+            let info = adapter.get_info();
+            eprintln!(
+                "{} ({}): DMA-BUF extensions advertised={advertised} enabled={enabled}",
+                info.name, info.driver_info
+            );
+            assert_eq!(
+                enabled, advertised,
+                "mismatched GUI device extensions for {:?}",
+                info.name
+            );
+            drop(native);
+            assert_pixel_readback(&device, &queue);
+        }
+
+        // The same GPUI device request must keep the GL renderer usable when
+        // a compositor was built with the optional Vulkan sharing support.
+        for adapter in gpui::block_on(instance.enumerate_adapters(wgpu::Backends::GL)) {
+            let (device, queue, _, _) =
+                gpui::block_on(WgpuContext::create_device(&adapter)).unwrap();
+            assert_pixel_readback(&device, &queue);
+            eprintln!(
+                "GL fallback returned the expected RGBA pixel on {}",
+                adapter.get_info().name
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+    fn assert_pixel_readback(device: &wgpu::Device, queue: &wgpu::Queue) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gui-dmabuf-control"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let layout = wgpu::TexelCopyBufferLayout {
+            bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+            ..Default::default()
+        };
+        let pixel = [31, 67, 173, 255];
+        queue.write_texture(texture.as_image_copy(), &pixel, layout, texture.size());
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout,
+            },
+            texture.size(),
+        );
+        let sequence = queue.submit([encoder.finish()]);
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                send.send(result).unwrap();
+            });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(sequence),
+                timeout: Some(std::time::Duration::from_secs(5)),
+            })
+            .unwrap();
+        recv.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*buffer.slice(..).get_mapped_range().unwrap(), &pixel);
+    }
 
     #[test]
     fn device_errors_are_observed_independently() {
