@@ -31,6 +31,20 @@ and poll `Completion::ready` on later passes. On replacement, distribute the new
 pool generation to both renderers. Outstanding images retain their original
 charges and older pool clones can no longer admit frames.
 
+### Client buffers from nested Wayland applications
+
+`dmabuf::client::Importer` reads DMA-BUFs that an independent client allocated.
+It opens its own instance and device with `VK_EXT_physical_device_drm`. It
+reports the adapter's render node, and `formats()` lists the importable
+single-plane RGBA8 format/modifier pairs. `import` checks client parameters
+against the DMA-BUF's size from `lseek` and duplicates the descriptor.
+`read` acquires the image from the foreign queue family in `GENERAL` layout,
+copies one region to staging memory, releases it back and waits for the fence.
+`writers_done` polls a DMA-BUF for completed implicit writes without blocking.
+With the `test-util` feature, `client::testing::Producer` plays the client
+renderer, including a held write fence attached through
+`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`.
+
 Vivido’s offscreen producer and the GPUI renderer request sharing extensions
 when opening compatible Linux Vulkan devices. The registered Terminal selects
 this path with the compositor’s `gpu-sharing` feature and the per-pane option

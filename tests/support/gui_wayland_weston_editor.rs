@@ -45,7 +45,7 @@ fn event(host: &mut WaylandHost, trace: &tempfile::NamedTempFile, method: &str) 
         if let Some(frame) = host.dispatch().unwrap() {
             present(host, &frame);
         }
-        for line in std::fs::read_to_string(trace.path()).unwrap().lines() {
+        for line in read_trace(trace.path()).lines() {
             if let Some((_, tail)) = line.split_once("zwp_text_input_v1#")
                 && let Some((id, arguments)) = tail.split_once('.')
                 && arguments.starts_with(method)

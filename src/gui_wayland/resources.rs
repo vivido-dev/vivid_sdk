@@ -42,6 +42,14 @@ pub struct ResourceUsage {
     pub drag_buffered_bytes: usize,
     /// Cumulative drag receive requests refused at the issued-endpoint limit.
     pub drag_refusals: u64,
+    /// Client DMA-BUFs imported on the display's opt-in import device.
+    pub dmabuf_buffers: usize,
+    /// Backing bytes of those imported DMA-BUFs, owned by their clients.
+    pub dmabuf_bytes: u64,
+    /// Commits waiting for client DMA-BUF write fences.
+    pub dmabuf_pending_acquires: usize,
+    /// Cumulative DMA-BUF imports refused for limits, layout or device support.
+    pub dmabuf_refusals: u64,
     /// Bytes Linux reports queued for receipt on these server-side sockets.
     pub kernel_receive_bytes: u64,
     /// Incoming SCM_RIGHTS descriptors queued on these sockets, when procfs reports all of them.
@@ -76,6 +84,9 @@ impl WaylandHost {
         };
         if let Some(clipboard) = &self.state.clipboard {
             clipboard.account(&mut usage);
+        }
+        if let Some(dmabufs) = &self.state.dmabufs {
+            dmabufs.account(&mut usage);
         }
         for connection in &self.clients {
             let _ = backend
