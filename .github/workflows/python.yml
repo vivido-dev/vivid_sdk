@@ -124,3 +124,71 @@ jobs:
         run: |
           python -I -m pip download --only-binary=:all: --dest test-wheels "pytest>=7.4"
       - run: python -I packed/test_wheel_install.py packed --test-wheels test-wheels
+
+  linux-wheels:
+    strategy: &linux-wheel-strategy
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        policy: [manylinux_2_34, musllinux_1_2]
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+          - { policy: manylinux_2_34, rust: "rust:1.95-bookworm" }
+          - { policy: musllinux_1_2, rust: "rust:1.95-alpine" }
+    runs-on: ${{ matrix.runner }}
+    env:
+      POLICY: ${{ matrix.policy }}
+      PYTHON_IMAGE: quay.io/pypa/${{ matrix.policy }}_${{ matrix.arch }}:latest
+      RUST_IMAGE: ${{ matrix.rust }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: vivid_sdk
+      - uses: actions/checkout@v4
+        with:
+          repository: vivido-dev/vivid_protocol
+          ref: c5e967364aa964396905a2e2651442ef2adc6e04
+          path: vivid_protocol
+      - name: Build all three wheels at the published libc floor
+        run: |
+          mkdir packed
+          docker pull "$PYTHON_IMAGE"
+          image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$PYTHON_IMAGE")
+          echo "$image" > packed/pypa-image
+          docker build -t sdk-wheel-builder --build-arg PYTHON_IMAGE="$image" --build-arg RUST_IMAGE \
+            - < vivid_sdk/scripts/linux-wheels.Dockerfile
+          docker run --rm -e CARGO_TARGET_DIR=/tmp/target \
+            -v "$PWD/vivid_sdk:/src/vivid_sdk:ro" -v "$PWD/vivid_protocol:/src/vivid_protocol:ro" \
+            -v "$PWD/packed:/packed" -w /src/vivid_sdk sdk-wheel-builder \
+            bash scripts/build_linux_wheels.sh "$POLICY" /packed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-wheels-${{ matrix.policy }}-${{ matrix.arch }}
+          path: packed
+          if-no-files-found: error
+
+  installed-linux-wheels:
+    needs: linux-wheels
+    strategy: *linux-wheel-strategy
+    runs-on: ${{ matrix.runner }}
+    env:
+      POLICY: ${{ matrix.policy }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-wheels-*-${{ matrix.arch }}
+          path: releases
+      - name: Select from both libc releases and test each interpreter offline
+        run: |
+          if [[ "$POLICY" == manylinux_2_34 ]]; then other=musllinux_1_2; else other=manylinux_2_34; fi
+          packed="$PWD/releases/python-wheels-$POLICY-$ARCH"
+          foreign="$PWD/releases/python-wheels-$other-$ARCH"
+          image=$(cat "$packed/pypa-image")
+          mkdir test-wheels
+          docker run --rm -v "$packed:/packed:ro" -v "$PWD/test-wheels:/test-wheels" \
+            "$image" bash /packed/test_linux_wheels.sh download "$POLICY"
+          docker run --rm --network none -v "$packed:/packed:ro" -v "$foreign:/foreign:ro" \
+            -v "$PWD/test-wheels:/test-wheels:ro" "$image" \
+            bash /packed/test_linux_wheels.sh verify "$POLICY" /foreign

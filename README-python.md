@@ -23,6 +23,20 @@ extension against its archive and captures a pixel over loopback TCP. To run the
 the same environment, copy `python-tests/` into the wheel directory and pass `--test-wheels DIR`
 with pytest and its dependencies for that interpreter.
 
+Linux release wheels target glibc 2.34 and musl 1.2 on x86-64 and arm64. To test
+pip's selection with both releases available, put each libc's three wheels in
+its own directory on the same architecture. Run the following with each standard
+CPython from 3.9 through 3.15 and with free-threaded 3.14 and 3.15. Use the glibc
+directory first on GNU/Linux and the musl directory first on Alpine.
+
+```sh
+python -I scripts/test_wheel_install.py "$NATIVE_WHEELS" --other-platform-wheels "$OTHER_LIBC_WHEELS"
+```
+
+The Linux workflow builds the archives once at each libc floor. Its consumer
+jobs download both same-architecture artifacts and run the binding tests in a
+fresh, offline container using the builder's PyPA image digest. [Wheel workflow](.github/workflows/python.yml)
+
 The module namespace produces media; `vivid_sdk.presenter` accepts it. One wheel carries both, so a
 Python program can be either end of a session — or, as the tests do, both at once.
 

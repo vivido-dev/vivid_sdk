@@ -14,7 +14,9 @@ import zipfile
 from pathlib import Path
 
 
-def main(wheels: Path, test_wheels: Path | None = None) -> None:
+def main(
+    wheels: Path, test_wheels: Path | None = None, other_platform: Path | None = None
+) -> None:
     machine = platform.machine().lower()
     runner_arch = os.environ.get("RUNNER_ARCH")
     machines = {"X64": {"amd64", "x86_64"}, "ARM64": {"arm64", "aarch64"}}
@@ -31,6 +33,18 @@ def main(wheels: Path, test_wheels: Path | None = None) -> None:
     version = stable.name.split("-")[1]
     if any(wheel.name.split("-")[1] != version for wheel in free_wheels):
         raise ValueError("all wheels must contain the same SDK version")
+    find_links = ["--find-links", str(wheels)]
+    if other_platform is not None:
+        if other_platform == wheels:
+            raise ValueError("the two platform directories must be distinct")
+        foreign = sorted(other_platform.glob("vivid_sdk-*.whl"))
+        # Each platform must supply the same distribution, version and ABI variants.
+        if sorted(w.name.rsplit("-", 1)[0] for w in candidates) != sorted(
+            w.name.rsplit("-", 1)[0] for w in foreign
+        ):
+            raise ValueError("other platform does not have the matching release wheels")
+        candidates.extend(foreign)
+        find_links.extend(["--find-links", str(other_platform)])
     expected = stable
     if sysconfig.get_config_var("Py_GIL_DISABLED"):
         tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
@@ -45,7 +59,7 @@ def main(wheels: Path, test_wheels: Path | None = None) -> None:
             [sys.executable, "-I", "-m", "venv", consumer], cwd=temp, check=True
         )
         python = consumer / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        pip = [
+        pip: list[str | Path] = [
             python,
             "-I",
             "-m",
@@ -72,7 +86,7 @@ def main(wheels: Path, test_wheels: Path | None = None) -> None:
                     f"Expected pip to refuse {other.name}: {refused.stderr}"
                 )
 
-        # Hash-pin the expected archive while letting pip select by name from the entire directory.
+        # Hash-pin the expected archive while letting pip select by name across the release sets.
         # This also works with ensurepip versions predating pip install --report.
         digest = hashlib.sha256(expected.read_bytes()).hexdigest()
         requirements = Path(temp) / "requirements.txt"
@@ -83,8 +97,7 @@ def main(wheels: Path, test_wheels: Path | None = None) -> None:
             [
                 *pip,
                 "--no-deps",
-                "--find-links",
-                wheels,
+                *find_links,
                 "--require-hashes",
                 "-r",
                 requirements,
@@ -139,11 +152,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheels", type=Path)
     parser.add_argument(
+        "--other-platform-wheels",
+        type=Path,
+        help="include a second platform's release set and require pip to refuse each archive",
+    )
+    parser.add_argument(
         "--test-wheels",
         type=Path,
         help="offline pytest dependencies for the python-tests suite beside the SDK wheels",
     )
     args = parser.parse_args()
     main(
-        args.wheels.resolve(), args.test_wheels.resolve() if args.test_wheels else None
+        args.wheels.resolve(),
+        args.test_wheels.resolve() if args.test_wheels else None,
+        args.other_platform_wheels.resolve() if args.other_platform_wheels else None,
     )
