@@ -20,11 +20,11 @@ jobs:
         with:
           submodules: recursive
           path: vivid_sdk
-      # Match the SDK’s sibling path dependency on vivid_protocol 1.5.13.
+      # The SDK uses borrowed raster encoding and file-drop withdrawal from this revision.
       - uses: actions/checkout@v4
         with:
           repository: vivido-dev/vivid_protocol
-          ref: ca0483e75f7a0ec55b4367268fe25b7333a5c5fd
+          ref: c5e967364aa964396905a2e2651442ef2adc6e04
           path: vivid_protocol
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

@@ -1207,6 +1207,7 @@ fn build_surface_config(
     if let Some(policy) = optional(config, "policy")? {
         builder = builder.policy(policy);
     }
+    let dict = PyDict::new(py);
     if let Some(parameters) = config.get_item("desktop_parameters")?
         && !parameters.is_none()
     {
@@ -1215,9 +1216,9 @@ fn build_surface_config(
             .map_err(|_| PyValueError::new_err("desktop_parameters must be a dict"))?;
         let encoded = parse_desktop_parameters(Some(parameters.clone().into_any()))?;
         builder = builder.profile_parameters(encoded);
+        dict.set_item("desktop_parameters", parameters)?;
     }
     let definition = builder.build().map_err(io_error)?;
-    let dict = PyDict::new(py);
     dict.set_item("context_id", definition.context_id)?;
     dict.set_item("surface_id", definition.surface_id)?;
     dict.set_item("semantic_profile", &definition.semantic_profile)?;
@@ -2331,6 +2332,7 @@ fn transfer_event_to_pydict(
         IncomingFileTransferEvent::Finished(finish) => {
             dict.set_item("kind", "finished")?;
             dict.set_item("final_length", finish.final_length)?;
+            dict.set_item("sha256", PyBytes::new(py, &finish.sha256))?;
         }
         IncomingFileTransferEvent::Aborted(abort) => {
             dict.set_item("kind", "aborted")?;

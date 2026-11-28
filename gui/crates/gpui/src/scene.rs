@@ -798,11 +798,11 @@ pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
-    #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+    #[cfg(all(target_os = "linux", feature = "linux-surface"))]
     pub linux_surface: std::sync::Arc<dyn LinuxSurface>,
     #[cfg(windows)]
     pub windows_surface: std::sync::Arc<dyn WindowsSurface>,
-    #[cfg(any(windows, all(target_os = "linux", feature = "linux-dmabuf")))]
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-surface")))]
     pub opacity: f32,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
@@ -812,8 +812,13 @@ pub struct PaintSurface {
     pub packed_mapping: Option<objc2_core_foundation::CFRetained<objc2_core_video::CVMetalTexture>>,
 }
 
-/// A generation-scoped native surface on the Linux GUI renderer.
-#[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+#[cfg(all(target_os = "linux", feature = "linux-surface"))]
+mod rgba_surface;
+#[cfg(all(target_os = "linux", feature = "linux-surface"))]
+pub use rgba_surface::{RgbaSurface, RgbaUploads};
+
+/// A native surface on the Linux GUI renderer.
+#[cfg(all(target_os = "linux", feature = "linux-surface"))]
 pub trait LinuxSurface: std::fmt::Debug + Send + Sync {
     /// Polls a pending import and returns a ready texture on this queue.
     fn texture(
@@ -824,10 +829,12 @@ pub trait LinuxSurface: std::fmt::Debug + Send + Sync {
 }
 
 /// A GPU texture and its allocation lease retained through draw submission.
-#[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+#[cfg(all(target_os = "linux", feature = "linux-surface"))]
 pub trait LinuxSurfaceTexture: std::fmt::Debug + Send + Sync {
     /// Returns the premultiplied RGBA image while its owner generation is live.
     fn current(&self) -> Option<&wgpu::Texture>;
+    /// Reports that a draw sampling this texture was submitted to its queue.
+    fn submitted(&self) {}
 }
 
 impl From<PaintSurface> for Primitive {

@@ -41,8 +41,8 @@ Boundaries, stated plainly:
 * This drives *products*; it is not a Vivid session role. Producing and presenting media is the
   rest of this package. Messaging other agents is the mesh — `agent_mesh`, a separate
   distribution, because the mesh deliberately is not Vivid.
-* Unix only. The runtimes also serve Windows named pipes, which the standard library cannot open;
-  use the CLI there.
+* The Python client supports Unix sockets. On Windows, use the product CLI to connect over
+  a named pipe. Python discovery and connection calls raise `unsupported_platform` there.
 * Trust is one operating-system account, the same trust the runtimes themselves grant: every
   socket is checked to belong to this user before a byte is written to it, and the peer's
   credential is checked after connect. Registries are only read from a runtime directory that is
@@ -112,6 +112,11 @@ class AutomationError(OSError):
 # -------------------------------------------------------------------------------------------
 # Shared endpoint plumbing
 # -------------------------------------------------------------------------------------------
+
+
+def _require_unix() -> None:
+    if os.name != "posix":
+        raise AutomationError("unsupported_platform", "local automation requires Unix sockets")
 
 
 def _validate_session_name(name: str) -> str:
@@ -302,6 +307,7 @@ def vivido_instances() -> Tuple[Dict[str, Any], ...]:
     The same registries `vivido list --all --json` prints, with the same validation: a registry
     whose identity does not check out, or whose process is gone, is not an instance."""
 
+    _require_unix()
     root = _runtime_dir("vivido")
     found = []
     for entry in sorted(root.glob("session-*.json")):
@@ -424,6 +430,7 @@ def vivido_connect(
     there is exactly one, and finally the newest windowed instance on this display.
     """
 
+    _require_unix()
     root: Optional[Path] = None
     try:
         root = _runtime_dir("vivido")
@@ -645,6 +652,7 @@ def vvmux_connect(target: str = "default", *, timeout: Optional[float] = None) -
     vvmux rebuilt across a version bump still connects, without this module being edited.
     """
 
+    _require_unix()
     _validate_session_name(target)
     root = _runtime_dir("vvmux")
     digest = hashlib.sha256(target.encode()).hexdigest()[:32]

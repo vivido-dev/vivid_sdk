@@ -12,6 +12,8 @@
 
 #![allow(clippy::type_complexity)]
 
+// Rust guideline compliant 2026-10-07
+
 mod automation;
 mod convert;
 mod desktop;
@@ -87,6 +89,29 @@ fn presenter_module(lua: &Lua) -> LuaResult<LuaTable> {
 }
 
 fn root(lua: &Lua) -> LuaResult<LuaTable> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+            GetModuleHandleExW,
+        };
+
+        // lua_close releases native libraries while cancelled SDK workers can still be exiting.
+        // Pin this image before exposing any constructors that can start a worker.
+        let mut module = std::ptr::null_mut();
+        // SAFETY: FROM_ADDRESS treats this function's address as an image location.
+        // The output points to a live HMODULE slot for the duration of the call.
+        let pinned = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                (root as *const ()).cast(),
+                &mut module,
+            )
+        };
+        if pinned == 0 {
+            return Err(error::io(std::io::Error::last_os_error()));
+        }
+    }
     let module = lua.create_table()?;
     module.set("VERSION", env!("CARGO_PKG_VERSION"))?;
 

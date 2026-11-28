@@ -1256,6 +1256,7 @@ function InputLane:close() end
 ---@field offset integer?
 ---@field bytes vivid_sdk.Bytes?
 ---@field final_length vivid_sdk.WireInteger?
+---@field sha256 vivid_sdk.Bytes? Compare this 32-byte digest before committing a finished transfer.
 ---@field reason integer?
 ---@field final_offset vivid_sdk.WireInteger?
 

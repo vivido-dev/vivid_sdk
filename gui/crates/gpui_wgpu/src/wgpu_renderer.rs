@@ -1570,7 +1570,7 @@ impl WgpuRendererCore {
                 )
             })?;
         self.prepare_texture_bind_groups(scene);
-        #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+        #[cfg(all(target_os = "linux", feature = "linux-surface"))]
         let mut sampled_surfaces = Vec::new();
 
         let mut encoder =
@@ -1684,7 +1684,7 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+                    #[cfg(all(target_os = "linux", feature = "linux-surface"))]
                     PrimitiveBatch::Surfaces(range) => {
                         for surface in &scene.surfaces[range] {
                             let resources = self.resources();
@@ -1702,7 +1702,7 @@ impl WgpuRendererCore {
                             }
                         }
                     }
-                    #[cfg(not(all(target_os = "linux", feature = "linux-dmabuf")))]
+                    #[cfg(not(all(target_os = "linux", feature = "linux-surface")))]
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                 }
             }
@@ -1712,12 +1712,14 @@ impl WgpuRendererCore {
             .resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
-        #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
-        drop(sampled_surfaces);
+        #[cfg(all(target_os = "linux", feature = "linux-surface"))]
+        for texture in sampled_surfaces {
+            texture.submitted();
+        }
         Ok(submission)
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+    #[cfg(all(target_os = "linux", feature = "linux-surface"))]
     fn draw_linux_surface(
         &mut self,
         surface: &gpui::PaintSurface,
@@ -2999,6 +3001,73 @@ mod tests {
         let image = renderer.render_scene_to_image(&Scene::default(), device_size(13, 7))?;
         assert_eq!(image.dimensions(), (13, 7));
         assert!(image.pixels().all(|pixel| pixel.0 == BLACK));
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-surface"))]
+    #[test]
+    fn partial_rgba_upload_preserves_prior_scenes_and_recovers_on_another_device()
+    -> anyhow::Result<()> {
+        use gpui::{LinuxSurface as _, PaintSurface, RgbaSurface, RgbaUploads};
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let extent = device_size(5, 4);
+        let scene = |surface: Arc<RgbaSurface>| {
+            let bounds = Bounds::new(Default::default(), gpui::size(5.0.into(), 4.0.into()));
+            let mut scene = Scene::default();
+            scene.insert_primitive(PaintSurface {
+                order: 0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                opacity: 1.,
+                linux_surface: surface,
+            });
+            scene.finish();
+            scene
+        };
+        let counts = Arc::new(RgbaUploads::default());
+        let base = [10, 20, 30, 255].repeat(20);
+        let first = Arc::new(RgbaSurface::new(
+            [5, 4],
+            base.clone().into(),
+            None,
+            counts.clone(),
+        )?);
+        let original = scene(first.clone());
+        assert_eq!(
+            renderer.render_scene_to_image(&original, extent)?.as_raw(),
+            &base
+        );
+        let mut changed = base.clone();
+        changed[24..32].copy_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255]);
+        changed[44..52].copy_from_slice(&[0, 0, 255, 255, 255, 255, 0, 255]);
+        let second = Arc::new(RgbaSurface::new(
+            [5, 4],
+            changed.clone().into(),
+            Some((&first, [1, 1, 2, 2])),
+            counts.clone(),
+        )?);
+        let updated = scene(second.clone());
+        assert_eq!(
+            renderer.render_scene_to_image(&updated, extent)?.as_raw(),
+            &changed
+        );
+        assert_eq!(
+            renderer.render_scene_to_image(&original, extent)?.as_raw(),
+            &base
+        );
+        assert_eq!(counts.counts(), [1, 80, 1, 16]);
+
+        let (device, queue) =
+            gpui::block_on(renderer.context.adapter.request_device(&Default::default()))?;
+        let lease = second.texture(&device, &queue).expect("new device texture");
+        assert!(lease.current().is_some());
+        assert_eq!(counts.counts(), [2, 160, 1, 16]);
+        assert_eq!(
+            renderer.render_scene_to_image(&updated, extent)?.as_raw(),
+            &changed
+        );
+        assert_eq!(counts.counts(), [3, 240, 1, 16]);
         Ok(())
     }
 

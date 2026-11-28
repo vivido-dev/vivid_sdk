@@ -83,6 +83,8 @@ export interface TransferEvent {
   readonly offset?: number;
   readonly bytes?: Uint8Array;
   readonly finalLength?: number;
+  /** Compare this 32-byte digest with the received bytes before committing a finished transfer. */
+  readonly sha256?: Uint8Array;
   readonly reason?: number;
   readonly finalOffset?: number;
 }

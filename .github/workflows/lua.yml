@@ -28,11 +28,11 @@ jobs:
         with:
           submodules: recursive
           path: vivid_sdk
-      # Match the SDK’s sibling path dependency on vivid_protocol 1.5.13.
+      # The SDK uses borrowed raster encoding and file-drop withdrawal from this revision.
       - uses: actions/checkout@v4
         with:
           repository: vivido-dev/vivid_protocol
-          ref: ca0483e75f7a0ec55b4367268fe25b7333a5c5fd
+          ref: c5e967364aa964396905a2e2651442ef2adc6e04
           path: vivid_protocol
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -53,3 +53,72 @@ jobs:
       - run: ${{ matrix.interpreter }} lua-tests/run.lua
         env:
           LUA_CPATH: lua/?.so;;
+
+  native-rock:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, windows-2025, windows-11-arm]
+        lua: ["5.1.5", "5.2.4", "5.3.6", "5.4.8", "5.5.0", "luajit"]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: vivid_sdk
+      - uses: actions/checkout@v4
+        with:
+          repository: vivido-dev/vivid_protocol
+          ref: c5e967364aa964396905a2e2651442ef2adc6e04
+          path: vivid_protocol
+      - uses: actions/checkout@v4
+        with:
+          repository: luarocks/hererocks
+          ref: ec31d070ae0076415c0175a2006b29496494d37a
+          path: hererocks
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: step-security/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      - name: Install the matching Lua and LuaRocks
+        env:
+          LUA_VERSION: ${{ matrix.lua }}
+        run: |
+          $runtime = Join-Path $env:RUNNER_TEMP lua
+          $variant = if ($env:LUA_VERSION -eq 'luajit') {
+            '-j', '@c6ffc141a8762b41703f9287d63d93622a13dd8f'
+          } else {
+            '-l', $env:LUA_VERSION
+          }
+          python hererocks/hererocks.py $runtime @variant -r 3.13.0 --no-readline
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Join-Path $runtime bin >> $env:GITHUB_PATH
+      # An existing 0.2.6 installation fails to load under Lua 5.5.
+      # Let the SDK rockspec upgrade it on one runner and resolve a fresh backend elsewhere.
+      - if: matrix.os == 'macos-latest' && matrix.lua == '5.5.0'
+        run: luarocks install luarocks-build-rust-mlua 0.2.6-1
+      - run: luarocks make vivid-sdk-scm-1.rockspec
+        working-directory: vivid_sdk
+      - name: Pack and verify the installed binary
+        env:
+          LUA_VERSION: ${{ matrix.lua }}
+          EXPECTED_ARCH: ${{ (matrix.os == 'macos-15-intel' || matrix.os == 'windows-2025') && 'x86_64' || 'arm64' }}
+        run: |
+          New-Item -ItemType Directory packed | Out-Null
+          Push-Location packed
+          luarocks pack vivid-sdk scm-1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $rock = (Get-ChildItem *.rock -File).FullName
+          $abi = if ($env:LUA_VERSION -eq 'luajit') { 'luajit' } else { $env:LUA_VERSION.Substring(0, 3) }
+          python ../vivid_sdk/scripts/test_rock_install.py $rock $abi --arch $env:EXPECTED_ARCH
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lua-rock-${{ matrix.os }}-${{ matrix.lua }}
+          path: packed/*.rock
+          if-no-files-found: error

@@ -370,6 +370,7 @@ impl LuaUserData for LuaIncomingFileTransfer {
                 IncomingFileTransferEvent::Finished(finish) => {
                     table.set("kind", "finished")?;
                     table.set("final_length", exact_u64(lua, finish.final_length)?)?;
+                    table.set("sha256", lua.create_string(finish.sha256)?)?;
                 }
                 IncomingFileTransferEvent::Aborted(abort) => {
                     table.set("kind", "aborted")?;

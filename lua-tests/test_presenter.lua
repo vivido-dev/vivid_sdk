@@ -142,7 +142,11 @@ test("a negative timeout is refused rather than waiting forever", function()
   end)
 end)
 
-test("a Unix endpoint is created owner-only", function()
+test("a Unix endpoint is owner-only where supported", function()
+  if t.windows then
+    t.raises("vivid", "Unix endpoints are not available", vivid.presenter.start, "unix:C:/presenter.sock")
+    return
+  end
   local directory = t.tempdir()
   local path = directory .. "/presenter.sock"
   local running = vivid.presenter.start("unix:" .. path)

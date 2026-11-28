@@ -9,6 +9,8 @@
 //! So the ordinary cases live here, addressed the way [`vivid_protocol::wire::Endpoint`] addresses
 //! them: `unix:/absolute/path` or `tcp:host:port`.
 
+// Rust guideline compliant 2026-10-07
+
 #[cfg(any(unix, windows))]
 use mio::net::TcpListener;
 #[cfg(unix)]
@@ -122,9 +124,11 @@ impl SocketListener {
         };
         #[cfg(any(unix, windows))]
         {
+            #[cfg(windows)]
+            let Bound::Tcp(source) = &mut listener.kind;
+            #[cfg(unix)]
             let source: &mut dyn mio::event::Source = match &mut listener.kind {
                 Bound::Tcp(tcp) => tcp,
-                #[cfg(unix)]
                 Bound::Unix { listener, .. } => listener,
             };
             listener

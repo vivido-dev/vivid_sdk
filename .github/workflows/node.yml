@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: &native-runners [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -20,11 +20,11 @@ jobs:
         with:
           submodules: recursive
           path: vivid_sdk
-      # Match the SDK’s sibling path dependency on vivid_protocol 1.5.13.
+      # The SDK uses borrowed raster encoding and file-drop withdrawal from this revision.
       - uses: actions/checkout@v4
         with:
           repository: vivido-dev/vivid_protocol
-          ref: ca0483e75f7a0ec55b4367268fe25b7333a5c5fd
+          ref: c5e967364aa964396905a2e2651442ef2adc6e04
           path: vivid_protocol
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -37,7 +37,138 @@ jobs:
 
       - run: npm ci
       - run: npm run build
+      - name: Pack the wrapper, native addon and install checks
+        shell: bash
+        run: |
+          mkdir -p packed/scripts
+          npm run pack:native -- packed
+          npm pack --ignore-scripts --pack-destination packed
+          cp package.json packed/
+          cp scripts/{packed-smoke,test-packed,test-packed-registry}.mjs packed/scripts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: js-packages-${{ matrix.os }}
+          path: vivid_sdk/packed/
+          if-no-files-found: error
+
       - run: npm run typecheck
       - run: npm test
-      - run: npm run test:packed
       - run: npm run test:bun
+
+  linux-musl:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: &linux-runners [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          path: vivid_sdk
+      - uses: actions/checkout@v4
+        with:
+          repository: vivido-dev/vivid_protocol
+          ref: c5e967364aa964396905a2e2651442ef2adc6e04
+          path: vivid_protocol
+      - name: Pack the native musl addon
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work/vivid_sdk rust:1-alpine sh -ec '
+            apk add --no-cache build-base nodejs npm git
+            # napi-rs otherwise looks for a cross-linker on native arm64 Alpine.
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=cc
+            # npm 10 can bootstrap the checkout before its optional addons are published.
+            npx --yes npm@10.9.9 ci
+            npm run build
+            mkdir -p packed
+            npm run pack:native -- packed
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: js-packages-${{ matrix.os }}-musl
+          path: vivid_sdk/packed/*.tgz
+          if-no-files-found: error
+
+  portable-lock:
+    needs: [verify, linux-musl]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: js-packages-*
+          path: candidates
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Generate one lockfile for the available native packages
+        shell: bash
+        run: |
+          # The release has one wrapper shared by every native consumer.
+          cp -R candidates/js-packages-ubuntu-latest packed
+          for candidate in candidates/*; do
+            addons=("$candidate"/vivido-vivid-sdk-*-*.tgz)
+            [[ ${#addons[@]} == 1 && -f "${addons[0]}" ]]
+            cp "${addons[0]}" packed/
+          done
+          cd packed
+          npm run test:packed -- --from . --all-targets --write-lock candidates.lock
+      - uses: actions/upload-artifact@v4
+        with:
+          name: js-portable-install
+          path: packed/
+          if-no-files-found: error
+
+  installed:
+    needs: [verify, portable-lock]
+    # Each consumer can verify its artifact even if a different producer failed.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: *native-runners
+        node: ["20", "22", "24"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.portable-lock.result == 'success' && 'js-portable-install' || format('js-packages-{0}', matrix.os) }}
+          path: packed
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.node == '22'
+      - uses: denoland/setup-deno@v2
+        if: matrix.node == '22'
+        with:
+          deno-version: v2.x
+      - name: Verify runtime architecture and install the saved packages
+        working-directory: packed
+        shell: bash
+        run: |
+          node -e 'require("node:assert/strict").equal(process.arch, process.env.RUNNER_ARCH.toLowerCase())'
+          runtimes=()
+          if [[ "${{ matrix.node }}" == 22 ]]; then runtimes=(--bun --deno); fi
+          lock=()
+          if [[ -f candidates.lock ]]; then lock=(--all-targets --verify-lock candidates.lock); fi
+          npm run test:packed -- --from . "${lock[@]}" "${runtimes[@]}"
+
+  musl-installed:
+    needs: portable-lock
+    strategy:
+      fail-fast: false
+      matrix:
+        os: *linux-runners
+        node: ["20", "22", "24"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: js-portable-install
+          path: packed
+      - name: Install from the shared lock on Alpine
+        env:
+          NODE_MAJOR: ${{ matrix.node }}
+        run: |
+          docker run --rm --network none -v "$PWD/packed:/packed:ro" -w /packed \
+            "node:${NODE_MAJOR}-alpine" npm run test:packed -- --from . --all-targets --verify-lock candidates.lock

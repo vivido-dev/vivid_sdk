@@ -18,6 +18,7 @@ import stat
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import pytest
@@ -224,6 +225,8 @@ def runtime_root(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     a refused runtime directory, and these tests are about resolution, not about this one.
     """
 
+    if os.name != "posix":
+        pytest.skip("the runtime directory and socket peer checks require Unix")
     root = Path(tempfile.mkdtemp(prefix="vvsdk-", dir="/tmp"))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(root))
     monkeypatch.delenv("VIVIDO_SESSION", raising=False)
@@ -430,13 +433,12 @@ def test_instances_lists_live_registries_only(runtime_dir: Path) -> None:
 
 
 def test_an_unsafe_runtime_directory_is_declined(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    runtime_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    readable = tmp_path / "readable" / "vivido"
+    readable = runtime_root / "readable" / "vivido"
     readable.mkdir(parents=True)
     readable.chmod(0o755)
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "readable"))
-    monkeypatch.delenv("VIVIDO_SESSION", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(readable.parent))
     with pytest.raises(auto.AutomationError) as raised:
         auto.vivido_connect(timeout=TIMEOUT)
     assert raised.value.code == "endpoint_unsafe"
@@ -560,6 +562,20 @@ def test_a_method_without_a_verb_is_refused_before_the_wire(
 # -------------------------------------------------------------------------------------------
 # Shared rules
 # -------------------------------------------------------------------------------------------
+
+
+def test_unsupported_platform_is_refused_before_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.name == "posix":
+        monkeypatch.setattr(auto, "os", SimpleNamespace(name="nt"))
+    for call in (
+        auto.vivido_instances,
+        auto.vivido_connect,
+        auto.vvmux_connect,
+        lambda: auto.vivido_connect(socket="example"),
+    ):
+        with pytest.raises(auto.AutomationError) as raised:
+            call()
+        assert raised.value.code == "unsupported_platform"
 
 
 def test_session_names_follow_the_runtime_rule() -> None:

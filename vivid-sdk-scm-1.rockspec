@@ -26,17 +26,17 @@ dependencies = {
 }
 
 build_dependencies = {
-  "luarocks-build-rust-mlua",
+  "luarocks-build-rust-mlua >= 0.2.7",
 }
 
 build = {
   type = "rust-mlua",
   -- The crate is its own Cargo workspace inside the SDK, and the backend chooses the Lua feature
   -- (luajit, lua51 ... lua55), so the crate's LuaJIT default is switched off.
-  cargo_extra_args = { "--manifest-path=lua-bindings/Cargo.toml" },
+  cargo_extra_args = { "--locked", "--manifest-path=lua-bindings/Cargo.toml" },
   target_path = "lua-bindings/target",
   default_features = false,
   modules = {
-    vivid_sdk = "vivid_sdk_lua",
+    "vivid_sdk",
   },
 }

@@ -356,6 +356,16 @@ impl State {
         if !self.configured {
             return;
         }
+        let target = Target {
+            host: self.identity,
+            root: self.root_serial,
+            geometry: self.geometry,
+        };
+        let pending = self.frame.take().map(|frame| (frame.target, frame.damage));
+        let previous = self
+            .last_frame
+            .take()
+            .filter(|frame| frame.target == target);
         let composed = self
             .windows
             .layouts(root.wl_surface(), &self.scene)
@@ -365,7 +375,7 @@ impl State {
                 self.popups
                     .layouts(&self.scene, root.wl_surface(), &windows)
             })
-            .and_then(|layers| self.scene.compose(root.wl_surface(), &layers));
+            .and_then(|layers| self.scene.compose(root.wl_surface(), &layers, previous));
         match composed {
             Ok(Some((mut frame, changed))) => {
                 if changed {
@@ -382,6 +392,15 @@ impl State {
                 };
                 self.logical_size = frame.logical_size;
                 self.last_frame = Some(frame.clone());
+                // Multiple dispatches can compose while the last delivery awaits
+                // presentation. The next delivery includes every intervening change.
+                if let Some((target, damage)) = pending {
+                    frame.damage = if target == frame.target {
+                        damage.union(frame.damage)
+                    } else {
+                        FrameDamage::Full
+                    };
+                }
                 self.frame = Some(frame);
             }
             Ok(None) => {
@@ -462,7 +481,7 @@ impl State {
             return Err(invalid("retained surface pixels exceed hosted bounds"));
         }
         let previous = self.scene.take_poster(surface);
-        let rgba = super::readback::capture(
+        let (rgba, damage) = super::readback::capture(
             &mut self.renderer,
             buffer,
             layout,
@@ -473,6 +492,8 @@ impl State {
         )?;
         Ok((
             Frame {
+                damage,
+                base: None,
                 cursor: CursorImage::Default,
                 id: 0,
                 target: Target {

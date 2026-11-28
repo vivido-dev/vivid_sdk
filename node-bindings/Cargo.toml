@@ -23,5 +23,10 @@ vivid_protocol = { version = "1.5", path = "../../vivid_protocol" }
 zeroize = "1.9"
 vivid_sdk = { version = "1.5", path = "..", features = ["presenter", "local-control"] }
 
+# Official Windows runtimes export Node-API from the executable. MSVC uses
+# host-symbol lookup automatically, while MinGW otherwise imports libnode.dll.
+[target.'cfg(all(windows, target_env = "gnu"))'.dependencies]
+napi = { version = "3.12", default-features = false, features = ["dyn-symbols"] }
+
 [build-dependencies]
 napi-build = "2.4"

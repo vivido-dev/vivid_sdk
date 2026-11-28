@@ -380,6 +380,19 @@ def test_surface_config_preserves_scale_and_descriptor() -> None:
         vivid.close(session)
 
 
+def test_desktop_surface_keeps_topology_and_keyboard_capability() -> None:
+    session = vivid.connect(dry_run=True, desktop=True)
+    try:
+        output = vivid.OutputConfig(7, -20, 0, 20, 10, primary=True)
+        parameters = vivid.DesktopParameters(-20, 0, (output,), 3, vivid.INPUT_CLASS_KEYBOARD)
+        config = vivid.SurfaceConfig(20, 10, semantic_profile=vivid.SURFACE_DESKTOP,
+                                     role=vivid.ROLE_DESKTOP, desktop_parameters=parameters)
+        assert config.native(session)["desktop_parameters"] == parameters.native()
+        vivid.create_surface(session, config)
+    finally:
+        vivid.close(session)
+
+
 def test_audio_channels_do_not_wrap() -> None:
     session = vivid.connect(dry_run=True)
     try:

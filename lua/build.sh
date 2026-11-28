@@ -34,9 +34,9 @@ cargo build "$@"
 
 target=${CARGO_TARGET_DIR:-$root/lua-bindings/target}/$profile
 case "$(uname -s)" in
-  Darwin) built=$target/libvivid_sdk_lua.dylib staged=$here/vivid_sdk.so ;;
-  MINGW*|MSYS*|CYGWIN*) built=$target/vivid_sdk_lua.dll staged=$here/vivid_sdk.dll ;;
-  *) built=$target/libvivid_sdk_lua.so staged=$here/vivid_sdk.so ;;
+  Darwin) built=$target/libvivid_sdk.dylib staged=$here/vivid_sdk.so ;;
+  MINGW*|MSYS*|CYGWIN*) built=$target/vivid_sdk.dll staged=$here/vivid_sdk.dll ;;
+  *) built=$target/libvivid_sdk.so staged=$here/vivid_sdk.so ;;
 esac
 # A copy rather than a link: the next build for another Lua must not change a staged module
 # underneath a running interpreter.

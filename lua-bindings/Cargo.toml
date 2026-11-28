@@ -14,9 +14,8 @@ publish = false
 [workspace]
 
 [lib]
-# The file Lua loads is named for the module, `vivid_sdk.so`; the build script (`lua/build.sh`) and
-# the rockspec copy this library to that name. The entry points are named in `src/lib.rs`.
-name = "vivid_sdk_lua"
+# On Windows the LuaRocks backend loads the Cargo DLL by its Lua module name.
+name = "vivid_sdk"
 crate-type = ["cdylib"]
 test = false
 doctest = false
@@ -45,3 +44,6 @@ vivid_protocol = { version = "1.5", path = "../../vivid_protocol" }
 # Python wheel and the Node addon make.
 vivid_sdk = { version = "1.5", path = "..", features = ["presenter"] }
 zeroize = "1.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader"] }

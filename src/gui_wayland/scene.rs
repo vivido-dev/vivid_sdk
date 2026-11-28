@@ -24,6 +24,7 @@ const MAX_REGION_RECTS: usize = MAX_REGION_OPERATIONS;
 
 #[derive(Default)]
 struct Image {
+    damage: FrameDamage,
     frame: Option<Frame>,
     layout: Option<super::readback::Layout>,
     commits: u8,
@@ -183,6 +184,11 @@ impl Scene {
             .checked_sub(old)
             .and_then(|sum| sum.checked_add(new))
             .expect("validated retained pixel charge");
+        image.damage = image.damage.union(
+            frame
+                .as_ref()
+                .map_or(FrameDamage::Full, |frame| frame.damage),
+        );
         image.frame = frame;
         image.layout = layout;
         if image.frame.is_none() {
@@ -266,7 +272,7 @@ impl Scene {
             .physical;
         let mut pixels = vec![0; base.rgba.len()];
         for layer in layers {
-            blend(&mut pixels, &base, &layer);
+            blend(&mut pixels, &base, &layer, [0, 0, base.width, base.height]);
         }
         Ok(Some(Frame {
             rgba: pixels.into(),
@@ -308,6 +314,7 @@ impl Scene {
         &mut self,
         root: &WlSurface,
         popups: &[(WlSurface, [i32; 2])],
+        previous: Option<Frame>,
     ) -> io::Result<Option<(Frame, bool)>> {
         let Some(mut base) = self.frame(root).cloned() else {
             self.clear_rendered();
@@ -329,17 +336,58 @@ impl Scene {
             .expect("imported poster layout")
             .mapping
             .physical;
+        let size = [base.width, base.height];
+        let same_layout = !changed
+            && previous.as_ref().is_some_and(|old| {
+                [old.width, old.height] == size && old.logical_size == base.logical_size
+            });
+        let mut damage = if same_layout {
+            FrameDamage::Unchanged
+        } else {
+            FrameDamage::Full
+        };
+        for layer in &layers {
+            let image = self
+                .images
+                .get_mut(&layer.surface.id())
+                .expect("collected scene image");
+            let raw = std::mem::take(&mut image.damage);
+            if damage != FrameDamage::Full {
+                let projected =
+                    projection(&base, layer).project(raw, [layer.frame.width, layer.frame.height]);
+                damage = damage.union(projected);
+                if damage.bounds(size) == [0, 0, base.width, base.height] {
+                    damage = FrameDamage::Full;
+                }
+            }
+        }
         let rgba = if layers.len() == 1
             && layers[0].surface == *root
             && layers[0].placement.mapping.can_reuse_pixels()
         {
             base.rgba.clone()
         } else {
-            let mut pixels = vec![0; base.rgba.len()];
-            for layer in &layers {
-                blend(&mut pixels, &base, layer);
+            let mut pixels = match (damage, previous) {
+                (FrameDamage::Full, _) | (_, None) => vec![0; base.rgba.len()].into(),
+                (_, Some(previous)) => previous.rgba,
+            };
+            if damage != FrameDamage::Unchanged {
+                let bounds = damage.bounds(size);
+                let pixels = Arc::make_mut(&mut pixels);
+                if damage != FrameDamage::Full {
+                    // Reblend every intersecting layer from transparent black, including
+                    // when an upper layer's former opaque pixels become transparent.
+                    let [left, top, right, bottom] = bounds;
+                    for y in top..bottom {
+                        let row = y * base.width;
+                        pixels[((row + left) * 4) as usize..((row + right) * 4) as usize].fill(0);
+                    }
+                }
+                for layer in &layers {
+                    blend(pixels, &base, layer, bounds);
+                }
             }
-            pixels.into()
+            pixels
         };
         self.layers = layers
             .into_iter()
@@ -348,7 +396,14 @@ impl Scene {
                 placement: layer.placement,
             })
             .collect();
-        Ok(Some((Frame { rgba, ..base }, changed)))
+        Ok(Some((
+            Frame {
+                damage,
+                rgba,
+                ..base
+            },
+            changed,
+        )))
     }
     fn collect(
         &self,
@@ -501,38 +556,22 @@ fn region_rects(region: Option<&RegionAttributes>) -> io::Result<Option<Vec<[i32
         .map(Some)
 }
 
-fn blend(pixels: &mut [u8], base: &Frame, layer: &Layer) {
-    let [logical_width, logical_height] = base.logical_size;
-    let [ox, oy] = layer.placement.origin;
-    let x0 = ((i64::from(ox).max(0) * i64::from(base.width)) / i64::from(logical_width)) as u32;
-    let y0 = ((i64::from(oy).max(0) * i64::from(base.height)) / i64::from(logical_height)) as u32;
-    let x1 = ((i64::from(ox) + i64::from(layer.frame.logical_size[0]))
-        .clamp(0, i64::from(logical_width))
-        * i64::from(base.width)
-        / i64::from(logical_width)) as u32;
-    let y1 = ((i64::from(oy) + i64::from(layer.frame.logical_size[1]))
-        .clamp(0, i64::from(logical_height))
-        * i64::from(base.height)
-        / i64::from(logical_height)) as u32;
-    // Retain the fractional logical position until converting to source pixels.
-    // Rounding to whole logical coordinates first loses physical pixels even
-    // when the root and child have exactly the same scale. Validated 2048-pixel
-    // extents and 8192-pixel origins keep these products within u64.
-    for y in y0..y1 {
-        let ly = i64::from(y) * i64::from(logical_height) - i64::from(oy) * i64::from(base.height);
-        let sy = layer
-            .placement
-            .mapping
-            .sample(1, ly.max(0) as u64, base.height)
-            .min(u64::from(layer.placement.mapping.physical[1] - 1));
-        for x in x0..x1 {
-            let lx =
-                i64::from(x) * i64::from(logical_width) - i64::from(ox) * i64::from(base.width);
-            let sx = layer
-                .placement
-                .mapping
-                .sample(0, lx.max(0) as u64, base.width)
-                .min(u64::from(layer.placement.mapping.physical[0] - 1));
+fn projection(base: &Frame, layer: &Layer) -> super::damage::Projection {
+    super::damage::Projection {
+        mapping: layer.placement.mapping,
+        origin: layer.placement.origin,
+        physical: [base.width, base.height],
+        logical: base.logical_size,
+    }
+}
+
+fn blend(pixels: &mut [u8], base: &Frame, layer: &Layer, clip: [u32; 4]) {
+    let grid = projection(base, layer);
+    let [x0, y0, x1, y1] = grid.bounds();
+    for y in y0.max(clip[1])..y1.min(clip[3]) {
+        let sy = grid.sample(1, y);
+        for x in x0.max(clip[0])..x1.min(clip[2]) {
+            let sx = grid.sample(0, x);
             let [sx, sy] = layer.placement.mapping.raw_pixel(sx, sy);
             let source = (sy * u64::from(layer.frame.width) + sx) as usize * 4;
             let dest = (u64::from(y) * u64::from(base.width) + u64::from(x)) as usize * 4;

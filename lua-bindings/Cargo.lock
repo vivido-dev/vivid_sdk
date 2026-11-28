@@ -497,6 +497,7 @@ dependencies = [
  "sha2",
  "vivid_protocol",
  "vivid_sdk",
+ "windows-sys",
  "zeroize",
 ]
 

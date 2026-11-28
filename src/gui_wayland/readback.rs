@@ -166,7 +166,7 @@ pub(super) fn capture(
     damage: &[Damage],
     single_commit: bool,
     stats: &mut ReadbackStats,
-) -> io::Result<Arc<[u8]>> {
+) -> io::Result<(Arc<[u8]>, FrameDamage)> {
     let full =
         Rectangle::<i32, Buffer>::from_size((layout.width as i32, layout.height as i32).into());
     // Pixels outside a viewport source are not surface content. A new buffer
@@ -185,7 +185,10 @@ pub(super) fn capture(
     };
     let Some(region) = region else {
         stats.reused_buffers = stats.reused_buffers.saturating_add(1);
-        return Ok(previous.expect("validated previous poster").0.rgba);
+        return Ok((
+            previous.expect("validated previous poster").0.rgba,
+            FrameDamage::Unchanged,
+        ));
     };
     let partial = can_patch && region != full;
     let texture = renderer
@@ -223,7 +226,17 @@ pub(super) fn capture(
         pixels.into()
     };
     stats.pixel_bytes = stats.pixel_bytes.saturating_add(bytes as u64);
-    Ok(rgba)
+    let changed = if partial {
+        FrameDamage::Region {
+            x: region.loc.x as u32,
+            y: region.loc.y as u32,
+            width: region.size.w as u32,
+            height: region.size.h as u32,
+        }
+    } else {
+        FrameDamage::Full
+    };
+    Ok((rgba, changed))
 }
 
 /// Completed native SHM pixel readback work.

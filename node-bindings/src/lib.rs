@@ -2951,6 +2951,8 @@ pub struct TransferEventPayload {
     pub offset: Option<f64>,
     pub bytes: Option<Buffer>,
     pub final_length: Option<f64>,
+    /// The sender's SHA-256 digest on a finished event.
+    pub sha256: Option<Buffer>,
     pub reason: Option<f64>,
     pub final_offset: Option<f64>,
 }
@@ -2962,6 +2964,7 @@ fn transfer_event(event: IncomingFileTransferEvent) -> TransferEventPayload {
             offset: Some(offset as f64),
             bytes: Some(bytes.into()),
             final_length: None,
+            sha256: None,
             reason: None,
             final_offset: None,
         },
@@ -2970,6 +2973,7 @@ fn transfer_event(event: IncomingFileTransferEvent) -> TransferEventPayload {
             offset: None,
             bytes: None,
             final_length: Some(finish.final_length as f64),
+            sha256: Some(finish.sha256.to_vec().into()),
             reason: None,
             final_offset: None,
         },
@@ -2978,6 +2982,7 @@ fn transfer_event(event: IncomingFileTransferEvent) -> TransferEventPayload {
             offset: None,
             bytes: None,
             final_length: None,
+            sha256: None,
             reason: Some(abort.reason as f64),
             final_offset: Some(abort.final_offset as f64),
         },

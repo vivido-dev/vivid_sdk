@@ -16,11 +16,11 @@ jobs:
         with:
           submodules: recursive
           path: vivid_sdk
-      # Match the SDK’s sibling path dependency on vivid_protocol 1.5.13.
+      # The SDK uses borrowed raster encoding and file-drop withdrawal from this revision.
       - uses: actions/checkout@v4
         with:
           repository: vivido-dev/vivid_protocol
-          ref: ca0483e75f7a0ec55b4367268fe25b7333a5c5fd
+          ref: c5e967364aa964396905a2e2651442ef2adc6e04
           path: vivid_protocol
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -47,3 +47,80 @@ jobs:
           uv venv --python 3.12 "$RUNNER_TEMP/wheel-consumer"
           uv pip install --offline --python "$RUNNER_TEMP/wheel-consumer/bin/python" "$RUNNER_TEMP"/wheels/*.whl
           "$RUNNER_TEMP/wheel-consumer/bin/python" -I scripts/packed_smoke.py
+
+  native-wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: &wheel-runners [macos-latest, macos-15-intel, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: vivid_sdk
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: vivid_sdk
+      - uses: actions/checkout@v4
+        with:
+          repository: vivido-dev/vivid_protocol
+          ref: c5e967364aa964396905a2e2651442ef2adc6e04
+          path: vivid_protocol
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        id: free314
+        with:
+          python-version: "3.14t"
+      - uses: actions/setup-python@v6
+        id: free315
+        with:
+          python-version: "3.15t"
+      - uses: actions/setup-python@v6
+        id: standard
+        with:
+          python-version: "3.14"
+      - run: python -m pip install "maturin>=1.9.4,<2"
+      - name: Build stable-ABI and free-threaded release wheels
+        env:
+          STANDARD_PYTHON: ${{ steps.standard.outputs.python-path }}
+          FREE_314: ${{ steps.free314.outputs.python-path }}
+          FREE_315: ${{ steps.free315.outputs.python-path }}
+        run: |
+          for interpreter in "$STANDARD_PYTHON" "$FREE_314" "$FREE_315"; do
+            maturin build --locked --release --interpreter "$interpreter" --out packed
+          done
+          cp scripts/{test_wheel_install,packed_smoke}.py packed/
+          mkdir packed/python-tests
+          cp python-tests/*.py packed/python-tests/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-wheels-${{ matrix.os }}
+          path: vivid_sdk/packed/
+          if-no-files-found: error
+
+  installed-wheels:
+    needs: native-wheels
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: *wheel-runners
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t"]
+        exclude:
+          # setup-python has native Windows ARM64 interpreters starting at 3.11.
+          - { os: windows-11-arm, python: "3.9" }
+          - { os: windows-11-arm, python: "3.10" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-wheels-${{ matrix.os }}
+          path: packed
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Download test dependencies for this interpreter
+        run: |
+          python -I -m pip download --only-binary=:all: --dest test-wheels "pytest>=7.4"
+      - run: python -I packed/test_wheel_install.py packed --test-wheels test-wheels

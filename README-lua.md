@@ -57,6 +57,16 @@ matching interpreter. Select the build by operating system, CPU, Lua interpreter
 libc. Keep binary rocks for different ABIs in separate directories because their filenames
 can coincide.
 
+For source builds, LuaRocks resolves version 0.2.7 or later of the Rust backend. Earlier
+versions can fail to load under Lua 5.5. To check a local Linux, macOS or Windows binary rock, put
+the matching `lua` and `luarocks` on PATH and run
+`python scripts/test_rock_install.py /path/to/package.rock 5.5` from the SDK directory.
+Pass `luajit` for a LuaJIT build. The check installs into an empty tree, loads each public
+submodule in a fresh interpreter, catches an invalid RGBA call, captures a pixel on the same
+pane and runs the Lua binding suite against the installed module. On Windows, the LuaJIT
+check also closes two successive Lua states in one embedding process. For a Linux LuaJIT
+cross-build, verify error unwinding on the target libc as well as loading the module.
+
 Editor support: `lua/types/vivid_sdk.lua` is a lua-language-server definition file for the whole
 module. Add `lua/types` to `workspace.library`. It is never loaded at runtime.
 
@@ -152,6 +162,8 @@ contexts, leases, and resume identity (`session:create_context{...}`,
   timeout (30 seconds by default), or when the session is closed underneath it.
 - **Closing**: dropping a handle is an unclean loss, like dropping a Rust `Session`; `close()` is
   the clean one. On Lua 5.4 and later every closable handle supports `local s <close> = ...`.
+  On Windows, the SDK DLL stays mapped until the host process exits so background workers can
+  finish after an embedded Lua state closes. Restart the host to load a replacement DLL.
 - **Lua has no sleep or monotonic clock**, so the module provides `vivid.sleep(seconds)` and
   `vivid.monotonic()` for pacing frames and bounding loops.
 
@@ -267,5 +279,7 @@ Python's standard library, because Lua has no sockets; they are skipped without 
 
 ## Current limits
 
-- No prebuilt rocks are published, and Windows builds are untested; the automation client is Unix
-  only.
+- Binary rocks are available from local builds. Public LuaRocks publication is pending.
+- Windows x64 and ARM64 rocks have loaded and captured a pixel under Wine with Lua 5.1–5.5
+  and LuaJIT. Qualification on native Windows remains open.
+- The automation client supports Unix.

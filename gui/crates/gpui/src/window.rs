@@ -5552,7 +5552,7 @@ impl Window {
     }
 
     /// Paints an imported Linux texture at the current clip, opacity and z-index.
-    #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+    #[cfg(all(target_os = "linux", feature = "linux-surface"))]
     pub fn paint_linux_surface(
         &mut self,
         bounds: Bounds<Pixels>,

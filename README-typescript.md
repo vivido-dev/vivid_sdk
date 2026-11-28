@@ -4,7 +4,7 @@ See [pane overlays](docs/OVERLAYS.md) for interactive windows, submission receip
 
 See the [progressive examples](examples/README.md) for six runnable tutorials in each language, from displaying an image to a producer/presenter round trip.
 
-`@vivido/vivid-sdk` is the TypeScript SDK for Vivid Protocol 1.5, for both roles. The local 2.0.0 wrapper and matching addon tarballs passed a producer/presenter pixel round trip on macOS arm64 and Linux arm64 with glibc or musl. All three targets used clean installs under Node 20, 22 and 24 and Bun 1.3.14. Deno passed at 2.9.6 on macOS and Debian and at 2.3.1 on Alpine. Under QEMU, Linux x64 glibc and musl also passed clean installs with all three Node majors, Bun and Deno. Physical x64 Linux, Intel macOS and native Windows installs remain open.
+`@vivido/vivid-sdk` is the TypeScript SDK for Vivid Protocol 1.5, for both roles. The local 2.0.0 wrapper and matching addon tarballs passed a producer/presenter pixel round trip on macOS arm64 and Linux arm64 with glibc or musl. All three targets used clean installs under Node 20, 22 and 24 and Bun 1.3.14. Deno passed at 2.9.6 on macOS and Debian and at 2.3.1 on Alpine. Under QEMU, Linux x64 glibc and musl also passed clean installs with all three Node majors, Bun and Deno. The packed Windows ARM64 and x64 addons also passed under Wine with Windows Node 20, 22 and 24, Bun 1.3.14 and Deno 2.9.6. Physical x64 Linux, Intel macOS and native Windows installs remain open.
 
 The package produces media. Its `presenter` export accepts it. One
 artifact carries both, so a program can be either end of a session — or, as the tests do, both at
@@ -210,8 +210,11 @@ These APIs target direct Vivido connections; terminating SDK presenters reject t
 
 The preview wrapper declares exact-version optional addons for macOS, Linux and Windows
 on arm64 and x64. The Linux package also specifies glibc or musl. Local release candidates
-can be installed from a matching pair of tarballs. To build from source, run `npm ci` and
-`npm run build:debug` in this checkout with the matching sibling `vivid_protocol` revision.
+can be installed from a matching pair of tarballs. For a source build, use the matching
+sibling `vivid_protocol` revision. Run `npm ci` followed by `npm run build:debug`.
+If npm 11 reports missing unpublished addon packages during checkout setup,
+`npx --yes npm@10.9.9 ci` installs the locked build dependencies. On arm64 Alpine,
+set `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=cc` for the build.
 
 Lease IDs, session metadata, resource contracts, control payload keys and unsigned scalar values
 use `bigint`. Lease options also accept safe integer numbers. Use `bigint` for timed-media packet
@@ -241,3 +244,16 @@ npm install --offline --ignore-scripts --no-audit --no-fund \
 Run `npm run build` on the target machine, then `npm run test:packed`. One clean project installs the wrapper and target addon from local tarballs offline. Another requests just the wrapper by name from a loopback registry serving those tarballs. The latter checks that npm selected the native package as an optional dependency. Both exercise a producer and presenter with exact pixels and install scripts disabled. A wrapper-only negative control checks the missing-addon diagnostic.
 
 To retain the tarballs, run `npm pack --pack-destination DIR` and `npm run pack:native -- DIR` with an existing output directory. Both package versions must match. On Linux the addon name also identifies the C library (`gnu` or `musl`). Public registry availability is independent of local packaging.
+
+To verify saved archives, run `npm run test:packed -- --from DIR`. Put the wrapper and native tarballs in the same directory. The test serves their manifests to a loopback registry, installs the wrapper by name, and checks which native package npm placed on disk. Add `--bun --deno` to load that installation with both runtimes.
+
+For a release candidate, use npm 11 on Node 24 to write the shared lock. Each clean consumer can then use that exact file on its own OS, CPU and libc. Keep the wrapper and all eight native archives together. The release check requires the wrapper to declare every supported target and each native archive to declare the OS, CPU and Linux libc in its package name. npm 10.9.4 can read the shared lock. Its lock writer omits the Linux libc constraints.
+
+```sh
+npm run test:packed -- --from DIR --all-targets --write-lock candidates.lock
+npm run test:packed -- --from DIR --all-targets --verify-lock candidates.lock
+```
+
+For a Windows GNU cross-build, set `LIBNODE_PATH` to a directory containing the target architecture’s MSYS2 `libnode.dll` and `libnode.dll.a`. The locked napi-rs build script looks for these files at build time. The addon resolves Node-API functions from the running executable. The LLVM-MinGW build also links the toolchain’s static unwind library. The resulting npm package can load in stock Windows Node without installing either DLL separately.
+
+The Node workflow builds the GNU, musl, macOS and Windows packages on arm64 and x64. Each consumer verifies the archive integrity and captures a pixel with the installed SDK. [Node packaging workflow](.github/workflows/node.yml)

@@ -641,10 +641,18 @@ additional SHM access in either case.
 Pixman still guards SHM reads and returns owned mappings. Patching uses copy on
 write when an older poster is shared, preserving immutable snapshots.
 `WaylandHost::readback_stats` reports saturating full/partial/reused counts and
-logical RGBA bytes copied from imported SHM. These are diagnostic counters, not
-memory-bus measurements: owned-poster copies, scene composition and GUI uploads
-can still cover the full frame. End-to-end damage optimization and performance
-comparison remain pending.
+logical RGBA bytes copied from SHM. A renderer can pass the target and ID of its
+retained image to `Frame::damage_since`. The result is `Unchanged`, a rectangle
+in the delivered RGBA poster's physical pixels, or `Full`. A skipped delivery,
+different target or changed layout requires the complete poster. The full RGBA
+snapshot remains available in every case.
+
+For a stable layer tree, the compositor projects source damage through the same
+sampling grid used to draw the layer. It clears and blends the affected area
+across all intersecting layers, including translucent ones. Changes accumulated
+before the next delivery are combined. An embedder can upload the rectangle to
+a texture derived from the exact previous image. Owned-poster copies and GPU
+texture copies are separate from the SHM readback counter.
 
 `Frame::cursor` carries a `CursorImage` under the frame's full target identity:
 the host default, a named SDK cursor style, hidden, or an owned premultiplied RGBA
@@ -1004,8 +1012,8 @@ workers normalize copies using the 8192-pixel dimension and 32 MiB decoded
 image limits. Primary selection remains text-only.
 
 Cross-pane and OS drag-and-drop,
-DMA-BUF, end-to-end damage
-optimization, full protocol-object/resource quotas, physical desktop acceptance, and a direct
+client DMA-BUF import and synchronized release, full protocol-object/resource
+quotas, physical desktop acceptance, and a direct
 seat/display backend remain later milestones.
 
 ## Trusted linked applications

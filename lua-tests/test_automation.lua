@@ -17,6 +17,15 @@ local function test(name, fn)
   tests[#tests + 1] = { name, fn }
 end
 
+if t.windows then
+  test("local automation reports unsupported_platform on Windows", function()
+    for _, name in ipairs({ "vivido_connect", "vivido_instances", "vvmux_connect" }) do
+      t.eq(t.raises("automation", nil, auto[name]).code, "unsupported_platform", name)
+    end
+  end)
+  return tests
+end
+
 local here = (arg and arg[0] or ""):match("^(.*)[/\\]") or "."
 local python = t.python()
 
@@ -29,10 +38,7 @@ local interpreter = (function()
   return arg and arg[index] or "lua"
 end)()
 
-local function need_unix_and_python()
-  if package.config:sub(1, 1) ~= "/" then
-    t.skip("the automation client is Unix only")
-  end
+local function need_python()
   if not python then
     t.skip("no python3 for the fake servers; set VIVID_TEST_PYTHON")
   end
@@ -79,7 +85,7 @@ end
 
 local function scenario(name, config, environment)
   test(name, function()
-    need_unix_and_python()
+    need_python()
     local root = runtime_root()
     local stop = config and serve(root, config(root))
     local ok, err = pcall(child, root, name, environment)
@@ -95,7 +101,7 @@ end
 
 -- In-process tests connect to an explicit socket, which needs no runtime directory.
 local function with_server(config, fn)
-  need_unix_and_python()
+  need_python()
   local root = runtime_root()
   config.socket = root .. "/s.sock"
   local stop = serve(root, config)
@@ -173,7 +179,7 @@ test("arrays, nulls, and nesting cross the wire as JSON", function()
 end)
 
 test("a symlinked or missing socket is declined before connecting", function()
-  need_unix_and_python()
+  need_python()
   local root = runtime_root()
   assert(t.execute("ln -s " .. q(root .. "/real.sock") .. " " .. q(root .. "/link.sock")))
   local info = t.raises("automation", nil, auto.vivido_connect, { socket = root .. "/link.sock" })

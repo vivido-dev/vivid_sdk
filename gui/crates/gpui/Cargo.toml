@@ -18,7 +18,8 @@ autobenches = false
 workspace = true
 
 [features]
-linux-dmabuf = ["dep:wgpu"]
+linux-surface = ["dep:wgpu"]
+linux-dmabuf = ["linux-surface"]
 default = ["font-kit", "wayland", "x11", "windows-manifest"]
 test-support = [
     "bench_metrics?/test-support",

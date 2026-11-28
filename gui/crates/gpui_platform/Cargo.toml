@@ -21,6 +21,7 @@ bench-support = ["gpui/bench-support", "gpui_macos/bench-support", "gpui_wgpu/be
 font-kit = ["gpui_macos/font-kit"]
 offscreen = ["gpui/offscreen", "gpui_macos/offscreen", "gpui_windows/offscreen", "gpui_linux/offscreen", "gpui_wgpu/offscreen"]
 inspector = ["gpui/inspector"]
+linux-surface = ["gpui_linux/linux-surface"]
 linux-dmabuf = ["gpui_linux/linux-dmabuf"]
 test-support = ["gpui/test-support", "gpui_linux/test-support", "gpui_macos/test-support", "gpui_windows/test-support", "gpui_wgpu/test-support"]
 screen-capture = ["gpui/screen-capture", "gpui_macos/screen-capture", "gpui_windows/screen-capture", "gpui_linux/screen-capture"]

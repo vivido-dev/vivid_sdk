@@ -7,6 +7,7 @@ only place file bytes travel, and it never touches the control or media lanes.
 
 from __future__ import annotations
 
+import builtins
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -99,9 +100,8 @@ class FileDropStatus:
 class TransferEvent:
     """One event on an incoming transfer connection.
 
-    `data` carries a byte range at `offset`; `finished` reports the final length; `aborted` says
-    the sender gave up. A receiver must write `data` at its offset and answer with `grant_transfer`
-    to keep flow moving.
+    Write `data` at its offset and use `grant_transfer` to replenish credit. Before committing,
+    compare the received length and SHA-256 digest with the `finished` event.
     """
 
     kind: str
@@ -110,6 +110,7 @@ class TransferEvent:
     final_length: Optional[int] = None
     reason: Optional[int] = None
     final_offset: Optional[int] = None
+    sha256: Optional[builtins.bytes] = None
 
 
 def set_binding(

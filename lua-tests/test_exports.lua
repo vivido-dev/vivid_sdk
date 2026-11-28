@@ -16,7 +16,7 @@ local here = (arg and arg[0] or ""):match("^(.*)[/\\]") or "."
 local root = here .. "/.."
 
 local function source(path)
-  return t.read_file(root .. "/" .. path)
+  return (t.read_file(root .. "/" .. path):gsub("\r\n", "\n"))
 end
 
 test("every table constant is a module field with the table's value", function()

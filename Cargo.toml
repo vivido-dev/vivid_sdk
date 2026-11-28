@@ -96,6 +96,7 @@ gui-remote = ["gui-offscreen", "gui-process", "dep:url", "dep:futures-channel"]
 # Optional Linux nested Wayland server; independent of Vivid wire authority.
 gui-wayland = [
   "gui",
+  "gpui_platform/linux-surface",
   "dep:smithay",
   "dep:tempfile",
   "dep:rustix",

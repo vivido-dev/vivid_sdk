@@ -13,6 +13,7 @@ path = "src/gpui_linux.rs"
 doctest = false
 
 [features]
+linux-surface = ["gpui_wgpu/linux-surface"]
 linux-dmabuf = ["gpui_wgpu/linux-dmabuf"]
 default = ["wayland", "x11"]
 test-support = ["gpui/test-support", "gpui_wgpu?/test-support", "dep:image"]

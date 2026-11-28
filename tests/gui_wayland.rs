@@ -22,6 +22,8 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 #[cfg(feature = "gui-process")]
 #[path = "support/gui_wayland_model.rs"]
 mod model;
+#[path = "support/gui_wayland_reuse.rs"]
+mod reuse;
 #[path = "support/gui_wayland_weston_drag.rs"]
 mod weston_drag;
 #[path = "support/gui_wayland_weston_editor.rs"]
@@ -37,6 +39,9 @@ impl Drop for Client {
     }
 }
 fn client(host: &WaylandHost) -> Client {
+    client_with(host, &[])
+}
+fn client_with(host: &WaylandHost, environment: &[(&str, &str)]) -> Client {
     Client(
         Command::new(std::env::current_exe().unwrap())
             .args([
@@ -46,6 +51,7 @@ fn client(host: &WaylandHost) -> Client {
                 "--nocapture",
             ])
             .env("VIVID_TEST_WAYLAND_SOCKET", host.socket_path())
+            .envs(environment.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
@@ -494,6 +500,7 @@ fn wayland_child_fixture() {
 }
 
 struct Fixture {
+    reusable: Option<reuse::Buffer>,
     windows: window_tests::Windows,
     surface: Option<wl_surface::WlSurface>,
     shm: Option<wl_shm::WlShm>,
@@ -507,6 +514,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         Self {
+            reusable: None,
             windows: Default::default(),
             surface: None,
             shm: None,
@@ -530,6 +538,10 @@ impl Fixture {
         }
     }
     fn draw(&mut self, qh: &QueueHandle<Self>, callback: bool) {
+        if std::env::var_os("VIVID_TEST_WAYLAND_REUSE").is_some() {
+            reuse::configure(self, qh);
+            return;
+        }
         let (width, height) = if std::env::var_os("VIVID_TEST_WAYLAND_OVERSIZE").is_some() {
             (4096, 1)
         } else {
@@ -724,6 +736,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Fixture {
     ) {
         if let wl_keyboard::Event::Enter { ref surface, .. } = event {
             state.windows.focus = Some(surface.clone());
+        }
+        if let wl_keyboard::Event::Key {
+            key: key @ (34..=36),
+            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            ..
+        } = event
+            && let Some(buffer) = &state.reusable
+        {
+            buffer.paint(state.surface.as_ref().unwrap(), key);
+            return;
         }
         if let wl_keyboard::Event::Key {
             key,

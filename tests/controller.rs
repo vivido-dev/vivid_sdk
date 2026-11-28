@@ -33,6 +33,7 @@ fn desktop_request(lease_id: u64) -> LeaseRequest {
                 DESKTOP_SURFACE.to_owned(),
                 LIVE_MEDIA.to_owned(),
                 DESKTOP_INPUT.to_owned(),
+                vivid_sdk::FILE_DROP.to_owned(),
             ];
             profiles.sort();
             profiles
@@ -52,10 +53,14 @@ fn vivido_admin_issues_a_lease_with_a_locally_minted_secret() {
 
     let caps = admin.capabilities().unwrap();
     assert!(caps.profiles.iter().any(|p| p == DESKTOP_SURFACE));
+    assert!(caps.profiles.iter().any(|p| p == vivid_sdk::FILE_DROP));
+    assert!(caps.profiles.iter().any(|p| p == DESKTOP_INPUT));
+    assert!(!caps.profiles.iter().any(|p| p == vivid_sdk::FILE_DROP_PATH));
     assert_eq!(caps.carrier, vivid_sdk::Carrier::Native);
 
     let request = desktop_request(7);
     let grant = admin.issue(&request).unwrap();
+    assert_eq!(grant.permitted_profiles, request.permitted_profiles);
     assert_eq!(grant.lease_id, 7);
     assert_eq!(grant.context_id, request.parent_context_id);
     assert!(!grant.activation.is_taken());

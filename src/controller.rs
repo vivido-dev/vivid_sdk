@@ -411,7 +411,7 @@ impl VividoAdmin {
         };
         let mut required = vec![target_profile.to_owned(), registry::CORE_CONTROL.to_owned()];
         required.sort();
-        let session = Session::connect(ProducerConfig {
+        let mut config = ProducerConfig {
             endpoint_control: Some(control),
             endpoint_interactive: endpoints.interactive.clone(),
             endpoint_realtime: endpoints.realtime.clone(),
@@ -420,7 +420,17 @@ impl VividoAdmin {
             target_profile: target_profile.to_owned(),
             required_profiles: required,
             ..ProducerConfig::default()
-        })?;
+        };
+        if target_profile == registry::DESKTOP_SURFACE {
+            // Capabilities come from WELCOME. Offer the optional profiles a desktop worker
+            // can use so the controller can request them in its lease when the target agrees.
+            config.optional_profiles.extend([
+                registry::DESKTOP_INPUT.to_owned(),
+                registry::FILE_DROP.to_owned(),
+            ]);
+            config.optional_profiles.sort_unstable();
+        }
+        let session = Session::connect(config)?;
         Ok(Self {
             session: Mutex::new(session),
             endpoints,

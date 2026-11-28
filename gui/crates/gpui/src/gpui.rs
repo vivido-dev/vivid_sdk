@@ -45,6 +45,7 @@ mod key_dispatch;
 mod keymap;
 #[cfg(any(
     test,
+    all(target_os = "linux", feature = "linux-surface"),
     feature = "offscreen",
     feature = "test-support",
     feature = "bench-support"
@@ -53,6 +54,7 @@ mod offscreen;
 mod path_builder;
 #[cfg(any(
     test,
+    all(target_os = "linux", feature = "linux-surface"),
     feature = "offscreen",
     feature = "test-support",
     feature = "bench-support"

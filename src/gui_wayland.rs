@@ -8,6 +8,7 @@
 // Rust guideline compliant 2026-10-07
 mod clipboard;
 mod cursor;
+mod damage;
 mod dispatch;
 mod popups;
 mod readback;
@@ -21,6 +22,8 @@ mod toplevels;
 mod viewport;
 #[doc(inline)]
 pub use cursor::{CursorImage, CursorSurface, MAX_CURSOR_DIMENSION, MAX_CURSOR_HOTSPOT};
+#[doc(inline)]
+pub use damage::FrameDamage;
 #[doc(inline)]
 pub use dispatch::DispatchControl;
 #[doc(inline)]
@@ -97,6 +100,8 @@ pub struct Target {
 /// Owned packed RGBA pixels awaiting the host's presentation acknowledgement.
 #[derive(Clone)]
 pub struct Frame {
+    damage: FrameDamage,
+    base: Option<(Target, u64)>,
     /// Cursor snapshot to paint with this delivery, scoped to `target`.
     pub cursor: CursorImage,
     /// Monotonic delivery identity, local to this display.
@@ -111,6 +116,21 @@ pub struct Frame {
     pub logical_size: [u32; 2],
     /// Packed premultiplied RGBA pixels.
     pub rgba: Arc<[u8]>,
+}
+impl Frame {
+    /// Returns physical RGBA damage relative to an exact previous delivery.
+    ///
+    /// Pass the target and ID of the pixels actually retained by the renderer.
+    /// A different display, root, geometry or skipped delivery requires a full upload.
+    pub fn damage_since(&self, target: Target, id: u64) -> FrameDamage {
+        if target == self.target && id == self.id {
+            FrameDamage::Unchanged
+        } else if target == self.target && self.base == Some((target, id)) {
+            self.damage
+        } else {
+            FrameDamage::Full
+        }
+    }
 }
 impl fmt::Debug for Frame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -161,7 +181,7 @@ pub struct WaylandHost {
         Target,
         Vec<smithay::reexports::wayland_server::protocol::wl_callback::WlCallback>,
     )>,
-    next_frame: u64,
+    last_delivery: Option<(Target, u64)>,
     origin: Instant,
 }
 
@@ -273,7 +293,7 @@ impl WaylandHost {
             active: false,
             presented: None,
             pending: None,
-            next_frame: 0,
+            last_delivery: None,
             origin: Instant::now(),
         })
     }
@@ -481,11 +501,13 @@ impl WaylandHost {
         let Some(mut frame) = self.state.frame.take() else {
             return Ok(None);
         };
-        self.next_frame = self
-            .next_frame
+        frame.base = self.last_delivery;
+        frame.id = self
+            .last_delivery
+            .map_or(0, |(_, id)| id)
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Wayland frame identity exhausted"))?;
-        frame.id = self.next_frame;
+        self.last_delivery = Some((frame.target, frame.id));
         let pointer = self.state.seat.get_pointer().expect("pointer");
         let cursor_visible = self.active
             && self.presented == Some(frame.target)

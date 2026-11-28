@@ -1,5 +1,8 @@
 """Exercise both roles after installing a wheel in an empty virtual environment."""
 
+import sys
+import sysconfig
+
 from vivid_sdk import PaneSession, presenter
 
 host = presenter.start("tcp:127.0.0.1:0")
@@ -19,3 +22,6 @@ try:
         pane.close()
 finally:
     presenter.close(host)
+
+if sysconfig.get_config_var("Py_GIL_DISABLED"):
+    assert not sys._is_gil_enabled(), "Loading the SDK enabled the GIL"

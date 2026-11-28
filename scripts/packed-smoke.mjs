@@ -1,6 +1,7 @@
 // Copy into a fresh consumer directory before running, so resolution starts at the install.
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import process from "node:process";
 import { PaneSession, presenter } from "@vivido/vivid-sdk";
 const host = await presenter.Presenter.start({ endpoint: "tcp:127.0.0.1:0" });
 try {
@@ -20,3 +21,7 @@ try {
 } finally {
   await host.close();
 }
+
+const runtime = process.versions.bun ? `Bun ${process.versions.bun}`
+  : globalThis.Deno ? `Deno ${Deno.version.deno}` : `Node ${process.versions.node}`;
+console.log(`${runtime} (${process.platform}-${process.arch}) captured RGBA 23,45,67,255`);

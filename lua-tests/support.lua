@@ -3,7 +3,7 @@
 
 local vivid = require("vivid_sdk")
 
-local support = {}
+local support = { windows = package.config:sub(1, 1) == "\\" }
 
 -- Red, green, blue, white: four distinguishable pixels, so a capture that returned the wrong
 -- buffer cannot pass by being uniformly coloured.
@@ -112,10 +112,16 @@ function support.shell_quote(text)
   return "'" .. text:gsub("'", "'\\''") .. "'"
 end
 
--- A fresh, empty, owner-only directory under a short root: AF_UNIX paths are capped near 104
--- bytes, and a registry socket name alone carries a 32-hex digest.
+-- Unix sockets need a short, owner-only directory; Windows file tests use the user's temp root.
 function support.tempdir()
   local path = os.tmpname()
+  if support.windows then
+    local leaf = assert(path:match("([^/\\]+)$"))
+    assert(leaf:match("^[%w_.-]+$"), "unexpected temporary filename")
+    local name = "vvsdk-lua-" .. leaf
+    assert(execute('mkdir "%TEMP%\\' .. name .. '"'), "mkdir failed")
+    return assert(os.getenv("TEMP")) .. "\\" .. name
+  end
   os.remove(path)
   path = "/tmp/vvsdk-lua-" .. path:match("([^/]+)$")
   assert(execute("mkdir -m 700 " .. support.shell_quote(path)), "mkdir failed")
@@ -123,7 +129,12 @@ function support.tempdir()
 end
 
 function support.remove_tree(path)
-  execute("rm -rf " .. support.shell_quote(path))
+  if support.windows then
+    local name = assert(path:match("\\(vvsdk%-lua%-[%w_.-]+)$"))
+    assert(execute('rmdir /s /q "%TEMP%\\' .. name .. '"'), "rmdir failed")
+  else
+    execute("rm -rf " .. support.shell_quote(path))
+  end
 end
 
 function support.read_file(path)

@@ -12,8 +12,16 @@ wheel in an empty environment, point pip at its directory:
 python -m pip install --no-index --only-binary=:all: --find-links /path/to/wheels vivid-sdk
 ```
 
-Use a wheel matching the operating system, architecture and Python ABI. Free-threaded
-CPython 3.14 uses a separate `cp314t` build.
+Use a wheel matching the operating system and architecture. Standard CPython uses the
+`cp39-abi3` wheel. Free-threaded CPython 3.14 and 3.15 each require their own wheel
+(`cp314t` and `cp315t`). The binding’s PyO3 dependency supports free-threaded builds
+starting with CPython 3.14.
+
+To qualify a release directory, run `python -I scripts/test_wheel_install.py /path/to/wheels`
+with each supported interpreter. The verifier rejects the incompatible wheels, checks the installed
+extension against its archive and captures a pixel over loopback TCP. To run the binding suite in
+the same environment, copy `python-tests/` into the wheel directory and pass `--test-wheels DIR`
+with pytest and its dependencies for that interpreter.
 
 The module namespace produces media; `vivid_sdk.presenter` accepts it. One wheel carries both, so a
 Python program can be either end of a session — or, as the tests do, both at once.
@@ -182,7 +190,9 @@ that has gone away is an error, never a silent fall-through to another instance.
 Unix only, and one operating-system account of trust: every socket is owner-checked before a byte
 is written and peer-credential-checked after connect; registries are only read from a plain,
 owner-only runtime directory, and identity is derived from the session name rather than taken from
-the registry. The module is pure standard library.
+the registry. On Windows, the three discovery and connection functions raise
+`AutomationError` with code `unsupported_platform`. Use the product CLI to connect over a named
+pipe. The module is pure standard library.
 
 ## Conformance
 
