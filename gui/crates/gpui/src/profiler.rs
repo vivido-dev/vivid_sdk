@@ -1653,10 +1653,17 @@ impl FrameTimingCollector {
     }
 }
 
+/// Serializes tests that enable tracing or inspect the process-wide trace flag.
+#[cfg(all(test, feature = "profiler"))]
+pub(crate) fn lock_trace_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(all(test, feature = "profiler"))]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::MutexGuard;
 
     #[test]
     fn interruptions_drop_latency_samples_but_hiding_keeps_draw_work() {
@@ -2150,7 +2157,6 @@ mod tests {
     }
 
     const FRAME: Duration = Duration::from_millis(16);
-    static TRACE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct TraceTestGuard {
         was_enabled: bool,
@@ -2159,9 +2165,7 @@ mod tests {
 
     impl TraceTestGuard {
         fn new() -> Self {
-            let lock = TRACE_TEST_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let lock = lock_trace_for_test();
             let was_enabled = trace_enabled();
             set_trace_enabled(false);
             Self {
