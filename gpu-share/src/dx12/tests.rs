@@ -1,7 +1,31 @@
 //! Native DX12/D3D11 constituent test. Run explicitly on a Windows graphics host.
 
 use super::*;
-use windows::Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_UNKNOWN, Dxgi::IDXGIAdapter};
+use windows::Win32::{
+    Foundation::{ERROR_INVALID_HANDLE, GetHandleInformation},
+    Graphics::{
+        Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP},
+        Dxgi::IDXGIAdapter,
+    },
+    System::Threading::{GetCurrentProcess, GetProcessHandleCount},
+};
+
+fn dx12_instance() -> wgpu::Instance {
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        flags: Default::default(),
+        backend_options: Default::default(),
+        memory_budget_thresholds: Default::default(),
+        display: None,
+    })
+}
+
+fn process_handle_count() -> io::Result<u32> {
+    let mut count = 0;
+    // SAFETY: the pseudo-handle denotes the current process and the output is writable.
+    unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count)? };
+    Ok(count)
+}
 
 struct Gate(ID3D12Fence);
 impl Drop for Gate {
@@ -145,13 +169,7 @@ fn gui_device(adapter: &wgpu::Adapter) -> io::Result<ID3D11Device> {
 #[ignore = "requires native Windows DX12 and D3D11.4 devices on one adapter"]
 fn held_owner_expires_while_peer_imports_and_replacement_survives_late_signal()
 -> Result<(), Box<dyn std::error::Error>> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::DX12,
-        flags: Default::default(),
-        backend_options: Default::default(),
-        memory_budget_thresholds: Default::default(),
-        display: None,
-    });
+    let instance = dx12_instance();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let (first, first_queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let (peer, peer_queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
@@ -221,13 +239,7 @@ fn held_owner_expires_while_peer_imports_and_replacement_survives_late_signal()
 #[ignore = "requires native Windows DX12 and D3D11.4 devices on one adapter"]
 fn gui_draw_retires_old_destination_and_falls_back_only_for_replaced_device()
 -> Result<(), Box<dyn std::error::Error>> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::DX12,
-        flags: Default::default(),
-        backend_options: Default::default(),
-        memory_budget_thresholds: Default::default(),
-        display: None,
-    });
+    let instance = dx12_instance();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let gui = gui_device(&adapter)?;
@@ -357,5 +369,226 @@ fn gui_draw_retires_old_destination_and_falls_back_only_for_replaced_device()
         std::thread::yield_now();
     }
     assert_eq!(budget.allocated(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows DX12; run in an isolated test process for exact handle counts"]
+fn repeated_frame_retirement_restores_the_process_handle_count()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CYCLES: u32 = 64;
+    // Compare after teardown of both runs so transient driver handles have the same lifetime.
+    retirement_cycles(8)?;
+    std::thread::sleep(Duration::from_secs(1));
+    let baseline = process_handle_count()?;
+    let (active, peak) = retirement_cycles(CYCLES)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let final_count = loop {
+        std::thread::sleep(Duration::from_millis(30));
+        let count = process_handle_count()?;
+        if count == baseline || Instant::now() >= deadline {
+            break count;
+        }
+    };
+    eprintln!(
+        "cycles={CYCLES} warmup=8 baseline={baseline} active={active} peak={peak} final={final_count}"
+    );
+    assert_eq!(
+        final_count, baseline,
+        "process handle count after full GPU teardown"
+    );
+    Ok(())
+}
+
+fn retirement_cycles(cycles: u32) -> Result<(u32, u32), Box<dyn std::error::Error>> {
+    let instance = dx12_instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let gui = gui_device(&adapter)?;
+    let budget = Dx12FrameBudget::new(4)?;
+    let mut owner = Dx12FramePool::new(2, budget.clone())?;
+    let peer = Dx12FramePool::new(2, budget.clone())?;
+    let red = source(&device, &queue, 3, [191, 12, 22, 255]);
+    let blue = source(&device, &queue, 7, [31, 17, 201, 255]);
+
+    let mut cycle = || -> Result<u32, Box<dyn std::error::Error>> {
+        let mut old = owner.begin_copy(&device, &queue, &red)?;
+        let mut live = peer.begin_copy(&device, &queue, &blue)?;
+        let peak = process_handle_count()?;
+        let handles = [&old.texture, &old.fence, &live.texture, &live.fence]
+            .map(|handle| HANDLE(handle.as_raw_handle()));
+
+        old.deadline = Instant::now();
+        assert_eq!(
+            import(&owner, &mut old, &gui).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        owner.invalidate();
+        assert!(import(&owner, &mut old, &gui).is_err());
+        verify_pixels(
+            &gui,
+            &import(&peer, &mut live, &gui)?,
+            7,
+            [31, 17, 201, 255],
+        )?;
+        drop((old, live));
+        for handle in handles {
+            let mut flags = 0;
+            // SAFETY: GetHandleInformation accepts a closed handle and only writes flags.
+            let error = unsafe { GetHandleInformation(handle, &mut flags) }.unwrap_err();
+            assert_eq!(error.code(), ERROR_INVALID_HANDLE.to_hresult());
+        }
+        device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(GPU_TIMEOUT),
+        })?;
+        let deadline = Instant::now() + GPU_TIMEOUT;
+        while budget.allocated() != 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(budget.allocated(), 0);
+        Ok(peak)
+    };
+    let active = process_handle_count()?;
+    let mut peak = active;
+    for _ in 0..cycles {
+        peak = peak.max(cycle()?);
+    }
+    assert!(
+        peak >= active + 4,
+        "two live tickets must hold at least four NT handles"
+    );
+    Ok((active, peak))
+}
+
+#[test]
+#[ignore = "requires a hardware DX12 adapter and the Windows D3D11 WARP adapter"]
+fn a_distinct_adapter_rejects_the_ticket_and_preserves_the_hardware_peer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let instance = dx12_instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    assert_ne!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let gui = gui_device(&adapter)?;
+    let mut warp = None;
+    // SAFETY: no explicit adapter for WARP, with a valid descriptor and live output location.
+    unsafe {
+        D3D11CreateDevice(
+            None::<&IDXGIAdapter>,
+            D3D_DRIVER_TYPE_WARP,
+            Default::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut warp),
+            None,
+            None,
+        )?;
+    }
+    let warp = warp.expect("WARP device");
+    let budget = Dx12FrameBudget::new(4)?;
+    let owner = Dx12FramePool::new(2, budget.clone())?;
+    let peer = Dx12FramePool::new(2, budget)?;
+    let red = source(&device, &queue, 3, [203, 21, 12, 255]);
+    let blue = source(&device, &queue, 3, [29, 17, 213, 255]);
+    let mut refused = owner.begin_copy(&device, &queue, &red)?;
+    let mut live = peer.begin_copy(&device, &queue, &blue)?;
+    let error = import(&owner, &mut refused, &warp).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(error.to_string(), "shared GPU adapter mismatch");
+    assert!(import(&owner, &mut refused, &gui).is_err());
+    verify_pixels(
+        &gui,
+        &import(&peer, &mut live, &gui)?,
+        3,
+        [29, 17, 213, 255],
+    )?;
+    let surface = Dx12Surface::new(owner.next_generation(), [3, 3]);
+    drop(refused);
+    let ticket = surface.pool().begin_copy(&device, &queue, &red)?;
+    device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(GPU_TIMEOUT),
+    })?;
+    assert!(surface.offer(ticket));
+    let deadline = Instant::now() + GPU_TIMEOUT;
+    while !surface.failed() && Instant::now() < deadline {
+        // SAFETY: the test owns the WARP immediate context and never samples a foreign ticket.
+        unsafe { surface.draw(&warp, &mut |_, _| panic!("sampled from a foreign adapter")) };
+        std::thread::yield_now();
+    }
+    assert!(
+        surface.failed(),
+        "the GUI route must select readback after a mismatch"
+    );
+    let mut fresh = owner.begin_copy(&device, &queue, &red)?;
+    verify_pixels(
+        &gui,
+        &import(&owner, &mut fresh, &gui)?,
+        3,
+        [203, 21, 12, 255],
+    )?;
+    eprintln!(
+        "adapter mismatch on hardware DX12 to D3D11 WARP; peer and fresh hardware pixels passed"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows DX12; run alone because the native device is a per-adapter singleton"]
+fn removed_dx12_device_rejects_pending_frame_and_reopens_on_the_same_adapter()
+-> Result<(), Box<dyn std::error::Error>> {
+    let instance = dx12_instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    assert_ne!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    let gui = gui_device(&adapter)?;
+    let budget = Dx12FrameBudget::new(4)?;
+    let mut owner = Dx12FramePool::new(2, budget.clone())?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let red = source(&device, &queue, 3, [172, 7, 1, 255]);
+    // SAFETY: the test exclusively owns the queue and always releases the gate on unwind.
+    let held = unsafe {
+        let native = device.as_hal::<wgpu::hal::api::Dx12>().unwrap();
+        let fence: ID3D12Fence = native.raw_device().CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        queue
+            .as_hal::<wgpu::hal::api::Dx12>()
+            .unwrap()
+            .as_raw()
+            .Wait(&fence, 1)?;
+        Gate(fence)
+    };
+    let mut old = owner.begin_copy(&device, &queue, &red)?;
+    let adapter_luid = old.adapter;
+    let dest = destination(&old, &gui)?;
+    // SAFETY: this test thread exclusively uses the GUI immediate context.
+    assert!(!unsafe { owner.try_import(&mut old, &dest)? });
+    // SAFETY: the test owns every DX12 resource in this process. RemoveDevice only
+    // invalidates the process's Direct3D 12 device and does not disable the adapter.
+    unsafe {
+        let hal = device.as_hal::<wgpu::hal::api::Dx12>().unwrap();
+        let native = hal.raw_device().cast::<ID3D12Device5>()?;
+        native.RemoveDevice();
+        assert!(native.GetDeviceRemovedReason().is_err());
+    }
+    let error = import(&owner, &mut old, &gui).unwrap_err();
+    assert_eq!(error.to_string(), "shared GPU producer device lost");
+    owner.invalidate();
+    assert!(import(&owner, &mut old, &gui).is_err());
+    drop((held, old, red, queue, device, adapter, instance));
+    assert_eq!(budget.allocated(), 0);
+
+    let instance = dx12_instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (replacement, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let green = source(&replacement, &queue, 7, [5, 181, 21, 255]);
+    let mut fresh = owner.begin_copy(&replacement, &queue, &green)?;
+    assert_eq!(fresh.adapter, adapter_luid);
+    verify_pixels(
+        &gui,
+        &import(&owner, &mut fresh, &gui)?,
+        7,
+        [5, 181, 21, 255],
+    )?;
+    eprintln!("native DX12 device removal retired the old frame; replacement pixels passed");
     Ok(())
 }
