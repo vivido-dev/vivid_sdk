@@ -48,7 +48,11 @@ drop, session leases, media resources, and the presenter role. See `README-types
 
 ## Platform support
 
-The JavaScript wrapper requires a matching native addon. The package targets Node 20 or newer. The source checkout has also run under Bun. Public npm metadata for `@vivido/vivid-sdk` returned 404 on 2026-11-27. Deno and native binaries for other platforms require independent install tests.
+The JavaScript wrapper requires a native addon matching its platform, CPU and Linux libc.
+Local tarballs passed clean installs on macOS arm64 and on both GNU and musl Linux arm64
+with Node 20, 22 and 24, Bun and Deno. Public npm metadata for `@vivido/vivid-sdk`
+returned 404 on 2026-11-27. See the [TypeScript guide](../README-typescript.md) for
+tested runtime versions and instructions for installing a local package.
 
 ### Timed media and microphone values
 

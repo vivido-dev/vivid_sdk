@@ -1,11 +1,19 @@
 # vivid-sdk for Python
 
-See [pane overlays](OVERLAYS.md) for interactive windows, submission receipts, and viewport events.
+See [pane overlays](docs/OVERLAYS.md) for interactive windows, submission receipts, and viewport events.
 
 See the [progressive examples](examples/README.md) for six runnable tutorials in each language, from displaying an image to a producer/presenter round trip.
 
-`vivid-sdk` is the typed Python SDK for Vivid Protocol 1.5, for both roles. Python 3.9+ and Rust
-1.95+ are required.
+`vivid-sdk` is the typed Python SDK for Vivid Protocol 1.5, for both roles. It supports Python
+3.9 and later. Building from source requires Rust 1.95 or later. To install a locally supplied
+wheel in an empty environment, point pip at its directory:
+
+```sh
+python -m pip install --no-index --only-binary=:all: --find-links /path/to/wheels vivid-sdk
+```
+
+Use a wheel matching the operating system, architecture and Python ABI. Free-threaded
+CPython 3.14 uses a separate `cp314t` build.
 
 The module namespace produces media; `vivid_sdk.presenter` accepts it. One wheel carries both, so a
 Python program can be either end of a session — or, as the tests do, both at once.
@@ -92,7 +100,7 @@ By default, discovery reads `VIVID_ENDPOINT_CONTROL`, optional interactive/realt
 variables, and `VIVID_ROOT_SECRET`. Explicit values are keyword-only. Secrets, channel tags, and
 derived keys are absent from handle representations and exceptions.
 
-See [MIGRATING-1.1-TO-1.5.md](MIGRATING-1.1-TO-1.5.md) for the complete breaking-change guide.
+The original 1.1 to 1.5 upgrade notes are available in the [archived migration guide](https://github.com/vivido-dev/vivid_sdk/blob/3e5f0d187b2b03270161a6b4ab9aa4384d2ae6d0/MIGRATING-1.1-TO-1.5.md).
 
 ## Presenter
 
@@ -192,7 +200,7 @@ See [conformance/README.md](conformance/README.md).
 
 Pane overlays have blocking `OverlaySession` / `OverlayWindow` handles and asyncio counterparts
 in `vivid_sdk.aio`. Use `vivid_sdk.overlay` for Canvas builders and typed events. See the
-[overlay API and validation guide](OVERLAYS.md#python-and-typescript). Direct Vivido connections
+[overlay API and validation guide](docs/OVERLAYS.md#python-and-typescript). Direct Vivido connections
 are supported; the SDK's terminating presenter explicitly rejects the overlay profiles.
 
 The bindings cover both roles, but method coverage is not yet proof of full Rust parity.

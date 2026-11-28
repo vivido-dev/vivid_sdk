@@ -61,6 +61,17 @@ export function compareReports(reports, validate = validateReport) {
 }
 
 function examples() {
+  const directory = process.env.VIVID_CONFORMANCE_BIN_DIR;
+  if (directory) {
+    const binaries = {};
+    const suffix = process.platform === "win32" ? ".exe" : "";
+    for (const name of ["conformance", "conformance-input-host"]) {
+      const path = resolve(directory, name + suffix);
+      if (!existsSync(path)) throw new Error(`missing conformance executable: ${path}`);
+      binaries[name] = path;
+    }
+    return binaries;
+  }
   const build = spawnSync("cargo", ["build", "--quiet", "--message-format=json", "--features", "testing",
     "--example", "conformance", "--example", "conformance-input-host"], { cwd: root, encoding: "utf8", timeout: 300000 });
   if (build.status !== 0) throw new Error(build.stderr || build.error?.message || "cannot build conformance host");

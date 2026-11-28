@@ -4,7 +4,7 @@ See [pane overlays](docs/OVERLAYS.md) for interactive windows, submission receip
 
 See the [progressive examples](examples/README.md) for six runnable tutorials in each language, from displaying an image to a producer/presenter round trip.
 
-`@vivido/vivid-sdk` is the TypeScript SDK for Vivid Protocol 1.5, for both roles. The local 2.0.0 wrapper and matching addon tarballs passed a producer/presenter pixel round trip on macOS arm64 and Linux arm64 with glibc or musl. All three targets used clean installs under Node 20, 22 and 24 and Bun 1.3.14. Deno passed at 2.9.6 on macOS and Debian and at 2.3.1 on Alpine. Linux x64, macOS x64 and Windows builds still need their own packed-install checks.
+`@vivido/vivid-sdk` is the TypeScript SDK for Vivid Protocol 1.5, for both roles. The local 2.0.0 wrapper and matching addon tarballs passed a producer/presenter pixel round trip on macOS arm64 and Linux arm64 with glibc or musl. All three targets used clean installs under Node 20, 22 and 24 and Bun 1.3.14. Deno passed at 2.9.6 on macOS and Debian and at 2.3.1 on Alpine. Under QEMU, Linux x64 glibc and musl also passed clean installs with all three Node majors, Bun and Deno. Physical x64 Linux, Intel macOS and native Windows installs remain open.
 
 The package produces media. Its `presenter` export accepts it. One
 artifact carries both, so a program can be either end of a session — or, as the tests do, both at
@@ -199,13 +199,13 @@ does not; prefer the environment.
 ## From 1.5
 
 Version 2.0 replaces the old subprocess wrapper. See
-[MIGRATING-node-1.5-to-2.0.md](MIGRATING-node-1.5-to-2.0.md).
+[MIGRATING-node-1.5-to-2.0.md](docs/MIGRATING-node-1.5-to-2.0.md).
 
 ## Current limits
 
 Pane overlays expose native asynchronous `OverlaySession` / `OverlayWindow` handles, retained
 images, typed Canvas builders, and asynchronous event iteration. Overlay revisions and hit IDs
-use `bigint`. See the [overlay API and validation guide](OVERLAYS.md#python-and-typescript).
+use `bigint`. See the [overlay API and validation guide](docs/OVERLAYS.md#python-and-typescript).
 These APIs target direct Vivido connections; terminating SDK presenters reject the profiles.
 
 The preview wrapper declares exact-version optional addons for macOS, Linux and Windows
@@ -227,6 +227,16 @@ and `resumed.adoptTrack(track)` before querying retained state. A prepared crede
 transport failures within its original deadline. Authentication bytes stay in the native addon.
 
 ## Qualifying native packages
+
+To install the local 2.0.0 release candidates on GNU/Linux x64, run this in an empty npm project.
+Set `packages` to the directory containing both tarballs. Other targets use the matching addon
+suffix from the wrapper's `optionalDependencies`.
+
+```sh
+npm install --offline --ignore-scripts --no-audit --no-fund \
+  "$packages/vivido-vivid-sdk-2.0.0.tgz" \
+  "$packages/vivido-vivid-sdk-linux-x64-gnu-2.0.0.tgz"
+```
 
 Run `npm run build` on the target machine, then `npm run test:packed`. One clean project installs the wrapper and target addon from local tarballs offline. Another requests just the wrapper by name from a loopback registry serving those tarballs. The latter checks that npm selected the native package as an optional dependency. Both exercise a producer and presenter with exact pixels and install scripts disabled. A wrapper-only negative control checks the missing-addon diagnostic.
 

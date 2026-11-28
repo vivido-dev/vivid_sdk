@@ -6,7 +6,13 @@ Build the Python extension, Node addon and Lua module for the interpreter you wi
 VIVID_CONFORMANCE_PYTHON="$PWD/.venv/bin/python" npm run test:conformance
 ```
 
-The runner builds its Rust client and private input presenter with Cargo. Each language gets a fresh authenticated desktop lane and starts a separate terminating presenter on loopback.
+The runner builds its Rust client and private input presenter with Cargo. To check installed packages on a machine without a compiler, build both examples for the consumer platform on the build machine:
+
+```sh
+cargo build --locked --release --features testing --example conformance --example conformance-input-host
+```
+
+Copy the two executables to one directory and the `conformance/` scripts to the consumer. Set `VIVID_CONFORMANCE_BIN_DIR` to the directory containing the executables and run `node conformance/compare.mjs` with the installed runtime paths described below. Each language gets a fresh authenticated desktop lane and starts a separate terminating presenter on loopback.
 
 | Scenario | Independent expectation |
 | --- | --- |

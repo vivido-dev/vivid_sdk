@@ -3,7 +3,7 @@
 // Runs the same scenarios every binding runs and prints the same report, so the comparison is
 // between languages rather than between expectations.
 
-const sdk = await import(process.env.VIVID_CONFORMANCE_JS_ENTRY ?? "../dist/index.js");
+import sdk from "./js-binding.mjs";
 const { PaneSession, connect, constantTable, presenter } = sdk;
 
 const PIXELS = Buffer.from([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]);

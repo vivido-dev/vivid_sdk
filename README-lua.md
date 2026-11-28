@@ -18,7 +18,8 @@ SDK rather than a reimplementation: constants, resource claims, and image contai
 come from Rust, so it cannot disagree with the Rust, Python, or TypeScript packages about a wire
 value, and the [conformance check](conformance/README.md) compares it with them.
 
-LuaJIT, Lua 5.1, 5.2, 5.3, 5.4, and 5.5 are supported, one per build. Rust 1.95+ is required.
+LuaJIT, Lua 5.1, 5.2, 5.3, 5.4, and 5.5 are supported, one per build. Building from source
+requires Rust 1.95 or later.
 
 ## Building
 
@@ -49,10 +50,12 @@ which selects the feature for the Lua it targets. From a checkout:
 luarocks make vivid-sdk-scm-1.rockspec
 ```
 
-Like the Python and Node packages, this is a source-build preview: the sibling `vivid_protocol`
-checkout is a build prerequisite, and no prebuilt rocks are published yet. `lua-bindings/` is a
-Cargo workspace of its own, because a build targets one Lua and mlua's Lua features are mutually
-exclusive.
+The source build requires the sibling `vivid_protocol` checkout. `lua-bindings/` is a separate
+Cargo workspace because each build targets one Lua ABI. A locally supplied binary rock can
+be installed with `luarocks install /path/to/package.rock` using LuaRocks configured for the
+matching interpreter. Select the build by operating system, CPU, Lua interpreter and Linux
+libc. Keep binary rocks for different ABIs in separate directories because their filenames
+can coincide.
 
 Editor support: `lua/types/vivid_sdk.lua` is a lua-language-server definition file for the whole
 module. Add `lua/types` to `workspace.library`. It is never loaded at runtime.

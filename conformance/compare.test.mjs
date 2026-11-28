@@ -1,6 +1,23 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { compareReports, validateLiveReport } from "./compare.mjs";
+
+test("loads the installed JS binding from a path containing spaces and a hash", t => {
+  const dir = mkdtempSync(join(tmpdir(), "sdk #"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const entry = join(dir, "package.mjs");
+  writeFileSync(entry, 'console.log("installed binding");');
+  const output = execFileSync(process.execPath, [fileURLToPath(new URL("./js-binding.mjs", import.meta.url))], {
+    env: { ...process.env, VIVID_CONFORMANCE_JS_ENTRY: entry },
+    encoding: "utf8",
+  });
+  assert.equal(output.trim(), "installed binding");
+});
 
 function valid() {
   return {

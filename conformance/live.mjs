@@ -1,4 +1,4 @@
-const sdk = await import(process.env.VIVID_CONFORMANCE_JS_ENTRY ?? "../dist/index.js");
+import sdk from "./js-binding.mjs";
 import { writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 
