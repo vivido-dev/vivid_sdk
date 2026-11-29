@@ -227,6 +227,510 @@ fn dmabuf_size(fd: BorrowedFd<'_>) -> io::Result<u64> {
     Ok(end as u64)
 }
 
+/// A client buffer description that owns a duplicate of its plane descriptor.
+///
+/// It lets another thread or renderer import the same allocation after the
+/// borrowed [`ClientBuffer`] that described it has gone.
+#[derive(Debug)]
+pub struct OwnedClientBuffer {
+    fd: OwnedFd,
+    width: u32,
+    height: u32,
+    format: ClientFormat,
+    offset: u32,
+    stride: u32,
+}
+
+impl OwnedClientBuffer {
+    /// Duplicates the plane descriptor of `buffer`.
+    ///
+    /// # Errors
+    /// Returns the duplication failure, or `Unsupported` for a format outside
+    /// ARGB8888, XRGB8888, ABGR8888 and XBGR8888.
+    pub fn new(buffer: &ClientBuffer<'_>) -> io::Result<Self> {
+        if !FORMATS
+            .iter()
+            .any(|(code, ..)| *code == buffer.format.fourcc)
+        {
+            return Err(unsupported("unsupported client DMA-BUF format"));
+        }
+        Ok(Self {
+            fd: buffer.plane.fd.try_clone_to_owned()?,
+            width: buffer.width,
+            height: buffer.height,
+            format: buffer.format,
+            offset: buffer.plane.offset,
+            stride: buffer.plane.stride,
+        })
+    }
+
+    /// Borrows the description for an import.
+    pub fn buffer(&self) -> ClientBuffer<'_> {
+        ClientBuffer {
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            plane: ClientPlane {
+                fd: self.fd.as_fd(),
+                offset: self.offset,
+                stride: self.stride,
+            },
+        }
+    }
+
+    /// Pixel extent.
+    pub fn size(&self) -> [u32; 2] {
+        [self.width, self.height]
+    }
+
+    /// Whether memory holds B, G, R, A bytes rather than R, G, B, A.
+    pub fn bgra(&self) -> bool {
+        matches!(self.format.fourcc, fourcc::ARGB8888 | fourcc::XRGB8888)
+    }
+
+    /// Whether the fourth byte is unused and the pixels must be treated as opaque.
+    pub fn opaque(&self) -> bool {
+        matches!(self.format.fourcc, fourcc::XRGB8888 | fourcc::XBGR8888)
+    }
+}
+
+/// Imports client buffers on another renderer's Vulkan device for GPU copies.
+///
+/// Admission matches [`Importer::import`], checked against this device's adapter.
+pub struct DeviceImport<'a> {
+    instance: &'a ash::Instance,
+    physical: vk::PhysicalDevice,
+    device: &'a ash::Device,
+    fd: khr::external_memory_fd::Device,
+    foreign: bool,
+}
+
+impl fmt::Debug for DeviceImport<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceImport").finish_non_exhaustive()
+    }
+}
+
+impl<'a> DeviceImport<'a> {
+    /// Borrows the Vulkan handles of one renderer.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` unless the device enabled external memory, DMA-BUF
+    /// and DRM format modifier support.
+    ///
+    /// # Safety
+    /// The instance must support Vulkan 1.1 core queries, and the logical device
+    /// must have been created on `physical` from that instance with the supplied
+    /// enabled extensions. All handles must remain live for the borrow.
+    pub unsafe fn borrow(
+        instance: &'a ash::Instance,
+        physical: vk::PhysicalDevice,
+        device: &'a ash::Device,
+        enabled: &[&CStr],
+    ) -> io::Result<Self> {
+        let required = [
+            khr::external_memory_fd::NAME,
+            ext::external_memory_dma_buf::NAME,
+            ext::image_drm_format_modifier::NAME,
+        ];
+        if !required.iter().all(|name| enabled.contains(name)) {
+            return Err(unsupported("renderer cannot import client DMA-BUFs"));
+        }
+        Ok(Self {
+            instance,
+            physical,
+            device,
+            fd: khr::external_memory_fd::Device::new(instance, device),
+            foreign: enabled.contains(&ext::queue_family_foreign::NAME),
+        })
+    }
+
+    /// Imports `buffer` as a transfer source on the borrowed device.
+    ///
+    /// # Errors
+    /// Returns the same refusals as [`Importer::import`], including
+    /// `Unsupported` when this adapter cannot import the format or modifier.
+    pub fn import(&self, buffer: &OwnedClientBuffer) -> io::Result<DeviceImage<'a>> {
+        let (_, format, _) = FORMATS
+            .iter()
+            .copied()
+            .find(|(code, ..)| *code == buffer.format.fourcc)
+            .ok_or_else(|| unsupported("unsupported client DMA-BUF format"))?;
+        // SAFETY: the borrow requires a live adapter on this instance.
+        let max_extent =
+            unsafe { importable(self.instance, self.physical, format, buffer.format.modifier) }
+                .ok_or_else(|| unsupported("unsupported client DMA-BUF modifier"))?;
+        // SAFETY: the borrow checked the required extensions on this device.
+        let imported =
+            unsafe { import_image(self.device, &self.fd, max_extent, &buffer.buffer()) }?;
+        Ok(DeviceImage {
+            native: DeviceNative {
+                device: self.device.clone(),
+                image: imported.image,
+                memory: imported.memory,
+            },
+            format,
+            size: buffer.size(),
+            foreign: self.foreign,
+            _borrow: std::marker::PhantomData,
+            _owner: None,
+        })
+    }
+}
+
+struct DeviceNative {
+    device: ash::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+}
+
+impl Drop for DeviceNative {
+    fn drop(&mut self) {
+        // SAFETY: this object owns both handles, and callers using them in Vulkan
+        // submissions must retain it through completion.
+        unsafe {
+            self.device.destroy_image(self.image, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// A client buffer imported on a renderer's own device.
+pub struct DeviceImage<'a> {
+    // Fields drop in order. Destroy the Vulkan resources before the retained device.
+    native: DeviceNative,
+    format: vk::Format,
+    size: [u32; 2],
+    foreign: bool,
+    _borrow: std::marker::PhantomData<&'a ash::Device>,
+    _owner: Option<Box<dyn Send + Sync>>,
+}
+
+impl fmt::Debug for DeviceImage<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceImage")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeviceImage<'_> {
+    /// Keeps the native device alive when GPU work outlives its original borrow.
+    ///
+    /// # Safety
+    /// The owner must keep this exact Vulkan device and its parent instance valid
+    /// until dropped, including while the image's native resources are destroyed.
+    pub unsafe fn retain_device(self, owner: impl Send + Sync + 'static) -> DeviceImage<'static> {
+        DeviceImage {
+            native: self.native,
+            format: self.format,
+            size: self.size,
+            foreign: self.foreign,
+            _borrow: std::marker::PhantomData,
+            _owner: Some(Box::new(owner)),
+        }
+    }
+
+    /// The imported image, for command recording on its device.
+    pub fn raw(&self) -> vk::Image {
+        self.native.image
+    }
+
+    /// The image format: B8G8R8A8 or R8G8B8A8 UNORM.
+    pub fn format(&self) -> vk::Format {
+        self.format
+    }
+
+    /// Pixel extent.
+    pub fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    /// Records the acquire from the client's queue in `GENERAL` layout.
+    ///
+    /// The image is then a `TRANSFER_SRC_OPTIMAL` source on `family`. The client's
+    /// writes must already be complete, as they are for a commit the display applied.
+    ///
+    /// # Safety
+    /// `cmd` must be recording on this image's device for a queue in `family`.
+    pub unsafe fn begin_access(&self, cmd: vk::CommandBuffer, family: u32) {
+        let barrier = self
+            .barrier(family, true)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+        // SAFETY: the caller supplies a recording command buffer on this device.
+        unsafe {
+            self.native.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+        }
+    }
+
+    /// Records the release back to the client's queue in `GENERAL` layout.
+    ///
+    /// # Safety
+    /// `cmd` must be recording on this image's device for a queue in `family`,
+    /// after the transfer reads that followed [`Self::begin_access`].
+    pub unsafe fn end_access(&self, cmd: vk::CommandBuffer, family: u32) {
+        let barrier = self
+            .barrier(family, false)
+            .src_access_mask(vk::AccessFlags::TRANSFER_READ);
+        // SAFETY: the caller supplies a recording command buffer on this device.
+        unsafe {
+            self.native.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+        }
+    }
+
+    fn barrier(&self, family: u32, acquire: bool) -> vk::ImageMemoryBarrier<'static> {
+        let external = if self.foreign {
+            vk::QUEUE_FAMILY_FOREIGN_EXT
+        } else {
+            vk::QUEUE_FAMILY_EXTERNAL
+        };
+        let (src, dst, old, new) = if acquire {
+            (
+                external,
+                family,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            )
+        } else {
+            (
+                family,
+                external,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+            )
+        };
+        vk::ImageMemoryBarrier::default()
+            .image(self.native.image)
+            .old_layout(old)
+            .new_layout(new)
+            .src_queue_family_index(src)
+            .dst_queue_family_index(dst)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+            )
+    }
+}
+
+/// Native handles of one validated client buffer import.
+struct Imported {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    alpha: bool,
+    format: vk::Format,
+    bytes: u64,
+}
+
+/// Validates `buffer` against its actual DMA-BUF and imports it as a transfer source.
+///
+/// # Safety
+/// `device` and `fd` must belong to one live logical device that enabled the DMA-BUF,
+/// external-memory and DRM-modifier extensions. `max_extent` must come from
+/// [`importable`] for the buffer's format and modifier on that device's adapter.
+unsafe fn import_image(
+    device: &ash::Device,
+    fd: &khr::external_memory_fd::Device,
+    max_extent: [u32; 2],
+    buffer: &ClientBuffer<'_>,
+) -> io::Result<Imported> {
+    let (_, vk_format, alpha) = FORMATS
+        .iter()
+        .copied()
+        .find(|(code, ..)| *code == buffer.format.fourcc)
+        .ok_or_else(|| unsupported("unsupported client DMA-BUF format"))?;
+    let [max_width, max_height] = max_extent;
+    if !(1..=max_width).contains(&buffer.width) || !(1..=max_height).contains(&buffer.height) {
+        return Err(invalid("client DMA-BUF extent exceeds hosted bounds"));
+    }
+    let size = dmabuf_size(buffer.plane.fd)?;
+    let offset = u64::from(buffer.plane.offset);
+    let stride = u64::from(buffer.plane.stride);
+    let row = u64::from(buffer.width) * 4;
+    if size > MAX_CLIENT_BYTES || offset >= size || stride == 0 {
+        return Err(invalid("client DMA-BUF plane exceeds its allocation"));
+    }
+    if buffer.format.modifier == LINEAR {
+        let end = stride
+            .checked_mul(u64::from(buffer.height - 1))
+            .and_then(|bytes| bytes.checked_add(row))
+            .and_then(|bytes| bytes.checked_add(offset));
+        if stride < row || end.is_none_or(|end| end > size) {
+            return Err(invalid("client DMA-BUF plane exceeds its allocation"));
+        }
+    }
+    let layout = [vk::SubresourceLayout::default()
+        .offset(offset)
+        .row_pitch(stride)];
+    let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+        .drm_format_modifier(buffer.format.modifier)
+        .plane_layouts(&layout);
+    let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(DMA_BUF);
+    let create = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk_format)
+        .extent(vk::Extent3D {
+            width: buffer.width,
+            height: buffer.height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .push_next(&mut external)
+        .push_next(&mut explicit);
+    // SAFETY: the format/modifier pair was probed for DMA-BUF import and transfer.
+    let image = unsafe { device.create_image(&create, None) }.map_err(vk_error)?;
+    let destroy = |memory: vk::DeviceMemory| {
+        // SAFETY: neither handle has been used by any submission.
+        unsafe {
+            device.destroy_image(image, None);
+            if memory != vk::DeviceMemory::null() {
+                device.free_memory(memory, None);
+            }
+        }
+    };
+    // SAFETY: the image is live on this device.
+    let requirements = unsafe { device.get_image_memory_requirements(image) };
+    if requirements.size == 0 || requirements.size > size {
+        destroy(vk::DeviceMemory::null());
+        return Err(invalid("client DMA-BUF is smaller than its declared image"));
+    }
+    let mut properties = vk::MemoryFdPropertiesKHR::default();
+    // SAFETY: the borrowed descriptor stays open for this synchronous query.
+    if let Err(error) = unsafe {
+        fd.get_memory_fd_properties(DMA_BUF, buffer.plane.fd.as_raw_fd(), &mut properties)
+    } {
+        destroy(vk::DeviceMemory::null());
+        return Err(vk_error(error));
+    }
+    let types = requirements.memory_type_bits & properties.memory_type_bits;
+    let Some(index) = (0..32).find(|bit| types & (1 << bit) != 0) else {
+        destroy(vk::DeviceMemory::null());
+        return Err(unsupported("incompatible client DMA-BUF memory"));
+    };
+    let owned = match buffer.plane.fd.try_clone_to_owned() {
+        Ok(owned) => owned,
+        Err(error) => {
+            destroy(vk::DeviceMemory::null());
+            return Err(error);
+        }
+    };
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let mut import = vk::ImportMemoryFdInfoKHR::default()
+        .handle_type(DMA_BUF)
+        .fd(owned.as_raw_fd());
+    let allocate = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size)
+        .memory_type_index(index)
+        .push_next(&mut dedicated)
+        .push_next(&mut import);
+    // SAFETY: the image parameters were validated against this descriptor. Vulkan
+    // owns the duplicate only on success; on failure `owned` still closes it.
+    let memory = match unsafe { device.allocate_memory(&allocate, None) } {
+        Ok(memory) => {
+            let _ = owned.into_raw_fd();
+            memory
+        }
+        Err(error) => {
+            destroy(vk::DeviceMemory::null());
+            return Err(vk_error(error));
+        }
+    };
+    // SAFETY: a dedicated compatible allocation for this image.
+    if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
+        destroy(memory);
+        return Err(vk_error(error));
+    }
+    Ok(Imported {
+        image,
+        memory,
+        alpha,
+        format: vk_format,
+        bytes: size,
+    })
+}
+
+/// Returns the largest importable extent of a single-plane transfer source.
+///
+/// # Safety
+/// `physical` must belong to the live Vulkan 1.1 `instance` and support the DRM
+/// format modifier and external memory queries.
+unsafe fn importable(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    format: vk::Format,
+    modifier: u64,
+) -> Option<[u32; 2]> {
+    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(DMA_BUF);
+    let mut drm = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+        .drm_format_modifier(modifier)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let query = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(format)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+        .push_next(&mut external)
+        .push_next(&mut drm);
+    let mut handles = vk::ExternalImageFormatProperties::default();
+    let mut result = vk::ImageFormatProperties2::default().push_next(&mut handles);
+    // SAFETY: valid input/output chains for a Vulkan 1.1 physical device.
+    unsafe { instance.get_physical_device_image_format_properties2(physical, &query, &mut result) }
+        .ok()?;
+    let limits = result.image_format_properties.max_extent;
+    let memory = handles.external_memory_properties;
+    (memory
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+        && memory.compatible_handle_types.contains(DMA_BUF))
+    .then_some([
+        limits.width.min(MAX_CLIENT_DIMENSION),
+        limits.height.min(MAX_CLIENT_DIMENSION),
+    ])
+}
+
+/// Keeps one idle Vulkan instance alive for the rest of the process.
+///
+/// The loader unloads drivers when the last instance is destroyed. The NVIDIA
+/// 580 driver stopped enumerating its devices after 16 such unload and reload
+/// cycles in one process, so a display opened after 16 others had closed found
+/// no adapter. Importers still create their own instance and device.
+pub(super) fn keep_drivers_loaded() {
+    // Statics are never dropped, so the instance is never destroyed.
+    static RESIDENT: std::sync::OnceLock<Option<(ash::Entry, ash::Instance)>> =
+        std::sync::OnceLock::new();
+    RESIDENT.get_or_init(|| {
+        // SAFETY: the loader stays resident with the instance created from it.
+        let entry = unsafe { ash::Entry::load() }.ok()?;
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
+        let create = vk::InstanceCreateInfo::default().application_info(&app);
+        // SAFETY: valid creation info; the instance is intentionally never destroyed.
+        let instance = unsafe { entry.create_instance(&create, None) }.ok()?;
+        Some((entry, instance))
+    });
+}
+
 impl Importer {
     /// Opens a dedicated device on the adapter whose DRM render node matches
     /// `render_node`, or on the first adapter exposing one.
@@ -234,6 +738,7 @@ impl Importer {
     /// # Errors
     /// Returns `Unsupported` when no adapter can import any accepted format.
     pub fn open(render_node: Option<u64>) -> io::Result<Self> {
+        keep_drivers_loaded();
         // SAFETY: the loader is retained by the context for the instance lifetime.
         let entry = unsafe { ash::Entry::load() }.map_err(|_| unsupported("Vulkan unavailable"))?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
@@ -452,37 +957,8 @@ impl Importer {
     }
 
     fn importable(&self, format: vk::Format, modifier: u64) -> Option<[u32; 2]> {
-        let mut external =
-            vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(DMA_BUF);
-        let mut drm = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
-            .drm_format_modifier(modifier)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let query = vk::PhysicalDeviceImageFormatInfo2::default()
-            .format(format)
-            .ty(vk::ImageType::TYPE_2D)
-            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-            .usage(vk::ImageUsageFlags::TRANSFER_SRC)
-            .push_next(&mut external)
-            .push_next(&mut drm);
-        let mut handles = vk::ExternalImageFormatProperties::default();
-        let mut result = vk::ImageFormatProperties2::default().push_next(&mut handles);
-        // SAFETY: valid input/output chains for a Vulkan 1.1 physical device.
-        unsafe {
-            self.context
-                .instance
-                .get_physical_device_image_format_properties2(self.physical, &query, &mut result)
-        }
-        .ok()?;
-        let limits = result.image_format_properties.max_extent;
-        let memory = handles.external_memory_properties;
-        (memory
-            .external_memory_features
-            .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
-            && memory.compatible_handle_types.contains(DMA_BUF))
-        .then_some([
-            limits.width.min(MAX_CLIENT_DIMENSION),
-            limits.height.min(MAX_CLIENT_DIMENSION),
-        ])
+        // SAFETY: the adapter belongs to this importer's live instance.
+        unsafe { importable(&self.context.instance, self.physical, format, modifier) }
     }
 
     /// DRM render node (`dev_t`) of the importing adapter, for linux-dmabuf feedback.
@@ -493,6 +969,29 @@ impl Importer {
     /// Format/modifier pairs this device can import and read.
     pub fn formats(&self) -> &[ClientFormat] {
         &self.formats
+    }
+
+    /// Marks the device lost without touching the GPU. Test support only.
+    #[cfg(feature = "test-util")]
+    pub fn simulate_device_loss(&mut self) {
+        self.lost = true;
+    }
+
+    /// Reopens the import device on the same render node after device loss.
+    ///
+    /// Images imported on the lost device stay bound to it and must be
+    /// re-imported; this importer forgets its staging and in-flight copy.
+    /// A healthy importer is left unchanged.
+    ///
+    /// # Errors
+    /// Returns the reopen failure when no replacement device can import.
+    pub fn recover(&mut self) -> io::Result<()> {
+        if !self.lost {
+            return Ok(());
+        }
+        let replacement = Self::open(Some(self.render_node))?;
+        *self = replacement;
+        Ok(())
     }
 
     /// Whether the device was lost. A lost importer refuses all further work.
@@ -509,133 +1008,23 @@ impl Importer {
         if self.lost {
             return Err(io::Error::other("client DMA-BUF device lost"));
         }
-        let (_, vk_format, alpha) = FORMATS
-            .iter()
-            .copied()
-            .find(|(code, ..)| *code == buffer.format.fourcc)
-            .ok_or_else(|| unsupported("unsupported client DMA-BUF format"))?;
-        let [max_width, max_height] = self
+        let max_extent = self
             .max_extent
             .iter()
             .find(|(format, _)| *format == buffer.format)
             .map(|(_, extent)| *extent)
             .ok_or_else(|| unsupported("unsupported client DMA-BUF modifier"))?;
-        if !(1..=max_width).contains(&buffer.width) || !(1..=max_height).contains(&buffer.height) {
-            return Err(invalid("client DMA-BUF extent exceeds hosted bounds"));
-        }
-        let size = dmabuf_size(buffer.plane.fd)?;
-        let offset = u64::from(buffer.plane.offset);
-        let stride = u64::from(buffer.plane.stride);
-        let row = u64::from(buffer.width) * 4;
-        if size > MAX_CLIENT_BYTES || offset >= size || stride == 0 {
-            return Err(invalid("client DMA-BUF plane exceeds its allocation"));
-        }
-        if buffer.format.modifier == LINEAR {
-            let end = stride
-                .checked_mul(u64::from(buffer.height - 1))
-                .and_then(|bytes| bytes.checked_add(row))
-                .and_then(|bytes| bytes.checked_add(offset));
-            if stride < row || end.is_none_or(|end| end > size) {
-                return Err(invalid("client DMA-BUF plane exceeds its allocation"));
-            }
-        }
-        let device = &self.context.device;
-        let layout = [vk::SubresourceLayout::default()
-            .offset(offset)
-            .row_pitch(stride)];
-        let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
-            .drm_format_modifier(buffer.format.modifier)
-            .plane_layouts(&layout);
-        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(DMA_BUF);
-        let create = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(vk_format)
-            .extent(vk::Extent3D {
-                width: buffer.width,
-                height: buffer.height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-            .usage(vk::ImageUsageFlags::TRANSFER_SRC)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .push_next(&mut external)
-            .push_next(&mut explicit);
-        // SAFETY: the format/modifier pair was probed for DMA-BUF import and transfer.
-        let image = unsafe { device.create_image(&create, None) }.map_err(vk_error)?;
-        let destroy = |memory: vk::DeviceMemory| {
-            // SAFETY: neither handle has been used by any submission.
-            unsafe {
-                device.destroy_image(image, None);
-                if memory != vk::DeviceMemory::null() {
-                    device.free_memory(memory, None);
-                }
-            }
-        };
-        // SAFETY: the image is live on this device.
-        let requirements = unsafe { device.get_image_memory_requirements(image) };
-        if requirements.size == 0 || requirements.size > size {
-            destroy(vk::DeviceMemory::null());
-            return Err(invalid("client DMA-BUF is smaller than its declared image"));
-        }
-        let mut properties = vk::MemoryFdPropertiesKHR::default();
-        // SAFETY: the borrowed descriptor stays open for this synchronous query.
-        if let Err(error) = unsafe {
-            self.fd
-                .get_memory_fd_properties(DMA_BUF, buffer.plane.fd.as_raw_fd(), &mut properties)
-        } {
-            destroy(vk::DeviceMemory::null());
-            return Err(vk_error(error));
-        }
-        let types = requirements.memory_type_bits & properties.memory_type_bits;
-        let Some(index) = (0..32).find(|bit| types & (1 << bit) != 0) else {
-            destroy(vk::DeviceMemory::null());
-            return Err(unsupported("incompatible client DMA-BUF memory"));
-        };
-        let owned = match buffer.plane.fd.try_clone_to_owned() {
-            Ok(owned) => owned,
-            Err(error) => {
-                destroy(vk::DeviceMemory::null());
-                return Err(error);
-            }
-        };
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-        let mut import = vk::ImportMemoryFdInfoKHR::default()
-            .handle_type(DMA_BUF)
-            .fd(owned.as_raw_fd());
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(index)
-            .push_next(&mut dedicated)
-            .push_next(&mut import);
-        // SAFETY: the image parameters were validated against this descriptor. Vulkan
-        // owns the duplicate only on success; on failure `owned` still closes it.
-        let memory = match unsafe { device.allocate_memory(&allocate, None) } {
-            Ok(memory) => {
-                let _ = owned.into_raw_fd();
-                memory
-            }
-            Err(error) => {
-                destroy(vk::DeviceMemory::null());
-                return Err(vk_error(error));
-            }
-        };
-        // SAFETY: a dedicated compatible allocation for this image.
-        if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
-            destroy(memory);
-            return Err(vk_error(error));
-        }
+        // SAFETY: the device enabled the client extensions; the extent was probed on it.
+        let imported = unsafe { import_image(&self.context.device, &self.fd, max_extent, buffer) }?;
         Ok(ClientImage(Arc::new(ImageInner {
             context: self.context.clone(),
-            image,
-            memory,
+            image: imported.image,
+            memory: imported.memory,
             width: buffer.width,
             height: buffer.height,
-            opaque: !alpha,
-            swap_rb: vk_format == vk::Format::B8G8R8A8_UNORM,
-            bytes: size,
+            opaque: !imported.alpha,
+            swap_rb: imported.format == vk::Format::B8G8R8A8_UNORM,
+            bytes: imported.bytes,
         })))
     }
 
@@ -937,9 +1326,9 @@ fn convert(pixels: &mut [u8], swap_rb: bool, opaque: bool) {
 
 impl Drop for Importer {
     fn drop(&mut self) {
-        // Retire any in-flight copy before releasing its resources. A wedged queue
-        // waits for idle; a lost device can destroy its objects immediately.
-        if self.in_flight.is_some() && !self.lost {
+        // Retire any in-flight copy before releasing its resources. A lost device
+        // reports that promptly, and one marked lost by recovery may still run.
+        if self.in_flight.is_some() {
             // SAFETY: the queue belongs to this device and this importer is its only user.
             let _ = unsafe { self.context.device.queue_wait_idle(self.queue) };
         }

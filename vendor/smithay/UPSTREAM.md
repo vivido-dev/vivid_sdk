@@ -8,7 +8,9 @@ The upstream MIT license, authorship and `Cargo.toml.orig` are retained unchange
 The normalized manifest directs its eight Wayland dependencies to the SDK's
 private `../wayland` bundle; its lockfile records that intentional source change.
 
-The SDK enables only `wayland_frontend` and `renderer_pixman`. It uses this path
+The SDK enables `wayland_frontend`, `renderer_pixman` and `backend_drm`. The last
+provides the DRM device handle that `linux-drm-syncobj-v1` imports client timelines
+on; it uses the pure-Rust `drm` crate and links no system DRM library. It uses this path
 dependency directly so a consumer workspace cannot silently resolve an unpatched
 registry release. There is deliberately no registry version fallback. Publishing
 the SDK's new GUI features requires distributing the patched dependency (or moving
@@ -104,6 +106,20 @@ extracted GUI crates requires a release arrangement.
   A backend that hides the core object instead receives a client-kill request
   carrying the same scoped protocol reason. A two-client regression runs on both
   the Rust and system server backends; the surviving client still completes sync.
+- Add opt-in `DmabufState::with_plane_limit`. Each global it creates admits a
+  bounded number of pending planes: client descriptors added to params objects
+  that have not yet created a buffer. The charge is taken before the descriptor
+  is retained and returned when `create`/`create_immed` drains the planes or the
+  params object is destroyed. The plane over the limit closes its descriptor and
+  terminates only that client through the core no-memory helper.
+  `DmabufState::pending_planes` reports the charge. Without the limit, upstream
+  retains up to four descriptors per params object for as many objects as the
+  client's ID space allows.
+- Add opt-in `DrmSyncobjState::with_timeline_limit`, bounding live imported
+  timelines (kernel syncobj handles on the import device) across the global's
+  clients, with the same exact-client rejection. `live_timelines` reports the
+  count. The SDK's two-owner regressions show the peer display keeps its budget,
+  imports and explicit synchronization.
 - Return immediately after rejecting a nonpositive pool resize. A zero resize
   previously reached an unconditional `NonZeroUsize` conversion and panicked;
   negative values could reach an enormous remap attempt after client rejection.
@@ -117,7 +133,8 @@ extracted GUI crates requires a release arrangement.
   equivalent buffer defaults, use integer `abs_diff`, and simplify a barrier queue
   loop. The two frontend-only examples use tracing instead of macros forbidden by
   upstream's own Clippy configuration; the geometry benchmark uses the supported
-  Rand 0.9 method names. The backport keeps
+  Rand 0.9 method names. With `backend_drm` enabled, the atomic DRM surface's
+  test module moves to the end of its file for `items_after_test_module`. The backport keeps
   Smithay's declared Rust 1.80.1 API floor.
 - Apply current rustfmt import ordering in the EGL FFI module; its behavior is
   unchanged. This keeps the vendored crate's formatting check clean.

@@ -165,6 +165,7 @@ impl Producer {
     /// # Errors
     /// Returns `Unsupported` without a matching export-capable adapter.
     pub fn open(render_node: u64) -> io::Result<Self> {
+        keep_drivers_loaded();
         // SAFETY: the loader is retained by the context.
         let entry = unsafe { ash::Entry::load() }.map_err(|_| unsupported("Vulkan unavailable"))?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);

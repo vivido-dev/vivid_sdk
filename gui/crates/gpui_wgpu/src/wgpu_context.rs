@@ -48,7 +48,9 @@ pub(crate) fn open_dmabuf_device(
     .ok()?;
     drop(native);
     // SAFETY: this exact adapter and descriptor were used to open the HAL device.
-    unsafe { adapter.create_device_from_hal::<Vulkan>(opened, descriptor) }.ok()
+    let opened = unsafe { adapter.create_device_from_hal::<Vulkan>(opened, descriptor) }.ok()?;
+    crate::client_surface::record_render_node(adapter);
+    Some(opened)
 }
 
 #[derive(Clone)]

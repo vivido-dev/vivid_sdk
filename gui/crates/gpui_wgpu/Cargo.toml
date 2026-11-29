@@ -57,6 +57,9 @@ wgpu = { workspace = true, default-features = true }
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
 wgpu = { workspace = true, features = ["webgl"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+vivid_gpu_share = { path = "../../../gpu-share", features = ["test-util"] }
+
 [dev-dependencies]
 criterion.workspace = true
 gpui = { workspace = true, features = ["bench-support"] }

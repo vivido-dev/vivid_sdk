@@ -74,6 +74,7 @@ where
                         formats: data.formats.clone(),
                         modifier: Mutex::new(None),
                         planes: Mutex::new(Vec::with_capacity(MAX_PLANES)),
+                        budget: data.planes.clone(),
                     },
                 );
             }
@@ -188,6 +189,7 @@ where
             id: global_data.id,
             default_feedback: global_data.default_feedback.clone(),
             known_default_feedbacks: global_data.known_default_feedbacks.clone(),
+            planes: global_data.planes.clone(),
         };
 
         let zwp_dmabuf = data_init.init(resource, data);
@@ -228,7 +230,7 @@ where
 {
     fn request(
         state: &mut D,
-        _client: &Client,
+        client: &Client,
         params: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
         request: zwp_linux_buffer_params_v1::Request,
         data: &DmabufParamsData,
@@ -266,6 +268,17 @@ where
                     params.post_error(
                         zwp_linux_buffer_params_v1::Error::PlaneSet,
                         format!("Plane index {} is already set.", plane_idx),
+                    );
+                    return;
+                }
+
+                // Charge the descriptor before retaining it; a refused one closes here.
+                if data.budget.as_ref().is_some_and(|budget| !budget.charge()) {
+                    drop(fd);
+                    crate::wayland::resource_quota_exceeded(
+                        client,
+                        dh,
+                        "DMA-BUF pending plane limit exceeded",
                     );
                     return;
                 }

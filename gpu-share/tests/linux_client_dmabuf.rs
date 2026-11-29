@@ -214,3 +214,17 @@ fn a_buffer_from_another_adapter_is_refused_or_read_exactly() {
     let pixels = read(&mut importer, &buffer.describe(), full(16, 8));
     assert_eq!(&pixels[..4], [1, 2, 3, 255]);
 }
+
+#[test]
+#[ignore = "requires a Vulkan adapter with DRM render-node identity and DMA-BUF import"]
+fn sequential_importers_keep_their_adapter_enumerable() {
+    // Each display opens and drops its own importer. The NVIDIA 580 driver stopped
+    // enumerating its devices after 16 instance teardowns in one process.
+    let node = Importer::open(None).unwrap().render_node();
+    for attempt in 0..40 {
+        let importer = Importer::open(Some(node))
+            .unwrap_or_else(|error| panic!("importer {attempt} failed: {error}"));
+        assert_eq!(importer.render_node(), node);
+        assert!(!importer.formats().is_empty());
+    }
+}

@@ -1,6 +1,10 @@
+#[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+mod client_surface;
 mod cosmic_text_system;
 #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
 mod dmabuf_surface;
+#[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
+pub use client_surface::{ClientDmabufSurface, ClientTextures, gui_render_node};
 #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
 pub use dmabuf_surface::DmabufSurface;
 mod wgpu_atlas;

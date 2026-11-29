@@ -9,6 +9,7 @@
 mod clipboard;
 mod cursor;
 mod damage;
+mod direct;
 mod dispatch;
 mod dmabuf;
 mod popups;
@@ -116,7 +117,16 @@ pub struct Frame {
     /// Surface-local aspect and dimensions for painting and pointer coordinates.
     pub logical_size: [u32; 2],
     /// Packed premultiplied RGBA pixels.
+    ///
+    /// When [`Frame::direct`] is set these are zeros and must not be shown.
     pub rgba: Arc<[u8]>,
+    /// The root's client DMA-BUF, when direct presentation is enabled and the
+    /// root is the only surface, mapped one-to-one. Damage is then full.
+    ///
+    /// Render it by copying it on the GPU, then drop every reference once that
+    /// copy has retired. The host releases the client's buffer only after a newer
+    /// commit replaced it and no delivery references it any longer.
+    pub direct: Option<Arc<vivid_gpu_share::dmabuf::client::OwnedClientBuffer>>,
 }
 impl Frame {
     /// Returns physical RGBA damage relative to an exact previous delivery.
@@ -274,6 +284,7 @@ impl WaylandHost {
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         let display = Display::new().map_err(io::Error::other)?;
         let state = state::State::new(&display.handle(), width, height)?;
+        let origin = state.origin;
         Ok(Self {
             display,
             listener,
@@ -295,7 +306,7 @@ impl WaylandHost {
             presented: None,
             pending: None,
             last_delivery: None,
-            origin: Instant::now(),
+            origin,
         })
     }
 
@@ -317,6 +328,46 @@ impl WaylandHost {
         let node = dmabufs.render_node();
         self.state.dmabufs = Some(dmabufs);
         Ok(node)
+    }
+
+    /// Presents a lone DMA-BUF root through [`Frame::direct`] instead of host pixels.
+    ///
+    /// Requires [`Self::enable_dmabuf`]. Disabling reads any held buffer back
+    /// into the ordinary poster first and retires an unacknowledged delivery,
+    /// answering its frame callbacks. Returns whether direct presentation is on.
+    ///
+    /// # Errors
+    /// Returns the readback failure when disabling cannot read the held buffer.
+    pub fn set_direct_presentation(&mut self, enabled: bool) -> io::Result<bool> {
+        let enabled = enabled && self.state.dmabufs.is_some();
+        if !enabled && self.state.direct.enabled {
+            self.state.materialize_direct()?;
+            // An embedder that could not render a direct delivery never
+            // acknowledges it. Retire it so the read-back poster follows at once.
+            if let Some((_, _, callbacks)) = self.pending.take() {
+                let time = self.origin.elapsed().as_millis() as u32;
+                for callback in callbacks {
+                    callback.done(time);
+                }
+            }
+        }
+        self.state.direct.enabled = enabled;
+        self.state.dirty = true;
+        Ok(enabled)
+    }
+
+    /// Simulates loss of the DMA-BUF import device for recovery tests.
+    ///
+    /// The next DMA-BUF commit reopens the device and re-imports its buffer.
+    #[cfg(feature = "gpu-share-testing")]
+    pub fn simulate_dmabuf_device_loss(&mut self) -> bool {
+        match &mut self.state.dmabufs {
+            Some(dmabufs) => {
+                dmabufs.simulate_device_loss();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Returns the absolute socket path for the child's `WAYLAND_DISPLAY`.
@@ -497,6 +548,7 @@ impl WaylandHost {
             &self.display.handle(),
             self.clients.iter().map(|c| &c.client),
         );
+        self.state.direct.poll();
         self.state.refresh();
         self.state.check_window_gesture();
         self.display.flush_clients().map_err(io::Error::other)?;

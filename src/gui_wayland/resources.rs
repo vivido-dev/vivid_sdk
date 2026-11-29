@@ -50,6 +50,10 @@ pub struct ResourceUsage {
     pub dmabuf_pending_acquires: usize,
     /// Cumulative DMA-BUF imports refused for limits, layout or device support.
     pub dmabuf_refusals: u64,
+    /// Client plane descriptors retained by buffer params that have not created a buffer.
+    pub dmabuf_pending_planes: usize,
+    /// Live explicit-sync timelines imported through `linux-drm-syncobj-v1`.
+    pub syncobj_timelines: usize,
     /// Bytes Linux reports queued for receipt on these server-side sockets.
     pub kernel_receive_bytes: u64,
     /// Incoming SCM_RIGHTS descriptors queued on these sockets, when procfs reports all of them.
