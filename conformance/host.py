@@ -34,6 +34,8 @@ def run(host, command):
             env["VIVID_CONFORMANCE_JS_ENTRY"] = entry
         env.update(XDG_RUNTIME_DIR=str(folder), XDG_STATE_HOME=str(folder), XDG_CONFIG_HOME=str(folder),
                    XDG_DATA_HOME=str(folder), AGENT_MESH_WATCH="off", VIVID_CONFORMANCE_READY=str(ready))
+        if sys.platform == "win32":
+            env["VIVIDO_RUNTIME_DIR"] = str(folder)
         command[0] = os.path.abspath(shutil.which(command[0]) or command[0])
         with (folder / "startup").open("w") as startup:
             pane = subprocess.Popen([host, "--headless", "--foreground", "--session", "conformance",
@@ -41,15 +43,20 @@ def run(host, command):
                                     env=env, stdout=startup, stderr=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 25
-            while not ready.exists() and not (folder / "failure").exists() and pane.poll() is None and time.monotonic() < deadline:
+            match = None
+            while not (folder / "failure").exists() and pane.poll() is None and time.monotonic() < deadline:
+                if ready.exists():
+                    match = re.search(r"^VIVIDO_SOCKET=(.+?); export VIVIDO_SOCKET$",
+                                      (folder / "startup").read_text(), re.M)
+                    if match:
+                        break
                 time.sleep(0.02)
-            if ready.exists():
-                match = re.search(r"^VIVIDO_SOCKET=(.+?); export VIVIDO_SOCKET$", (folder / "startup").read_text(), re.M)
-                if not match:
-                    raise RuntimeError("test pane did not publish its automation endpoint")
+            if match:
                 # The client deliberately cancels, so drop-file itself reports unsuccessful delivery.
                 subprocess.run([host, "msg", "-s", match.group(1), "drop-file", str(source), "--timeout", "6s"],
                                env=env, capture_output=True, timeout=8)
+            elif ready.exists() and not (folder / "failure").exists():
+                raise RuntimeError("test pane did not publish its automation endpoint")
             while not (folder / "report").exists() and not (folder / "failure").exists() and pane.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.02)
             if (folder / "failure").exists():
