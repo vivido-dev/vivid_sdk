@@ -575,6 +575,15 @@ mod platform {
             Ok(pid)
         }
 
+        /// Process ID of the owner-checked named-pipe client.
+        ///
+        /// # Errors
+        ///
+        /// Returns an I/O error if this pipe cannot identify its client.
+        pub fn client_process_id(&self) -> io::Result<u32> {
+            pipe_client_process_id(self.handle.raw())
+        }
+
         /// Shut down both directions of the connection.
         ///
         /// # Errors
@@ -983,13 +992,17 @@ mod platform {
         }
     }
 
-    fn require_pipe_client_owner(handle: HANDLE) -> io::Result<()> {
+    fn pipe_client_process_id(handle: HANDLE) -> io::Result<u32> {
         let mut pid = 0;
         // SAFETY: The connected pipe handle is live and the PID output is an initialized writable local.
         if unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        require_process_owner(pid)
+        Ok(pid)
+    }
+
+    fn require_pipe_client_owner(handle: HANDLE) -> io::Result<()> {
+        require_process_owner(pipe_client_process_id(handle)?)
     }
 
     fn require_pipe_server_owner(handle: HANDLE) -> io::Result<()> {
