@@ -328,12 +328,50 @@ impl Session {
     }
 
     fn open_interactive_lane(&self, lane_generation: u64, overlay: bool) -> io::Result<InputLane> {
-        self.lifecycle.ensure_active()?;
         let profile = if overlay {
             OVERLAY_INPUT
         } else {
             DESKTOP_INPUT
         };
+        let (connection, offline, _) =
+            self.open_interactive_connection(lane_generation, profile)?;
+        let shared = Arc::new(PendingInput {
+            overlay_receipts: Mutex::new(HashMap::new()),
+            requests: Mutex::new(HashMap::new()),
+            events: Mutex::new(VecDeque::new()),
+            events_ready: Condvar::new(),
+            closed: AtomicBool::new(false),
+        });
+        self.lifecycle.register_input_lane(&shared)?;
+        let writer = if offline {
+            connection.writer()
+        } else {
+            let (reader, writer) = connection.split()?;
+            spawn_interactive_reader(
+                reader,
+                writer.clone(),
+                shared.clone(),
+                overlay,
+                self.supports(vivid_protocol::registry::OVERLAY_EDITOR),
+            )?;
+            writer
+        };
+        Ok(InputLane {
+            writer,
+            shared,
+            lifecycle: self.lifecycle.clone(),
+            lane_generation,
+            next_request_id: AtomicU64::new(2),
+            offline,
+        })
+    }
+
+    pub(crate) fn open_interactive_connection(
+        &self,
+        lane_generation: u64,
+        profile: &str,
+    ) -> io::Result<(Connection, bool, u32)> {
+        self.lifecycle.ensure_active()?;
         if !self.supports(profile) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -408,35 +446,7 @@ impl Session {
         if !offline {
             connection.set_receive_body_limit(maximum_body)?;
         }
-        let shared = Arc::new(PendingInput {
-            overlay_receipts: Mutex::new(HashMap::new()),
-            requests: Mutex::new(HashMap::new()),
-            events: Mutex::new(VecDeque::new()),
-            events_ready: Condvar::new(),
-            closed: AtomicBool::new(false),
-        });
-        self.lifecycle.register_input_lane(&shared)?;
-        let writer = if offline {
-            connection.writer()
-        } else {
-            let (reader, writer) = connection.split()?;
-            spawn_interactive_reader(
-                reader,
-                writer.clone(),
-                shared.clone(),
-                overlay,
-                self.supports(vivid_protocol::registry::OVERLAY_EDITOR),
-            )?;
-            writer
-        };
-        Ok(InputLane {
-            writer,
-            shared,
-            lifecycle: self.lifecycle.clone(),
-            lane_generation,
-            next_request_id: AtomicU64::new(2),
-            offline,
-        })
+        Ok((connection, offline, maximum_body))
     }
 }
 
@@ -463,6 +473,9 @@ fn spawn_interactive_reader(
                 let mut viewport_revision = 0;
                 loop {
                     let record = reader.read_record()?;
+                    if vivid_protocol::terminal_input::is_record(record.record_type) {
+                        return Err(invalid_data("terminal input requires its own lane profile"));
+                    }
                     if record.flags & !vivid_protocol::wire::RECORD_OPTIONAL != 0 {
                         return Err(invalid_data("unknown interactive record flags"));
                     }

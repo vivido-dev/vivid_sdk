@@ -83,6 +83,8 @@ mod resume;
 mod scene;
 mod session;
 mod surface;
+#[cfg(unix)]
+mod terminal_input_lane;
 #[cfg(feature = "vector-render")]
 pub mod vector_renderer;
 
@@ -163,9 +165,17 @@ pub use session::{
     SessionInfo,
 };
 pub use surface::{Surface, SurfaceStatus};
+#[cfg(unix)]
+pub use terminal_input_lane::{TerminalInputEvent, TerminalInputLane};
+#[cfg(feature = "terminal-input-carrier")]
+pub mod terminal_input_carrier;
 pub use track::{
     Track, TrackQueryHandle, TrackStatus, TrackSupport, TrackWaitCondition, TrackWaitSatisfied,
 };
+/// Low-level codecs and grant admission for hosts implementing terminal input.
+#[doc(inline)]
+pub use vivid_protocol::terminal_input;
+
 pub use vivid_protocol::audio_input::InputPacket;
 pub use vivid_protocol::timed::{HeldPosition, PlayOptions, PlaybackHold, StartPolicy};
 

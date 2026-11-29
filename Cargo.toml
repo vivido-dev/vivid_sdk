@@ -117,6 +117,8 @@ presenter = ["dep:mio", "dep:log", "dep:serde", "dep:sha2", "dep:vivid_local_con
 # overlay window/focus/revision bookkeeping is shared with the real terminating presenter, so a
 # producer-side regression against this fake and against a live host agree on the same state.
 testing = ["presenter", "vivid_audio_output?/testing"]
+# Private native pipe framing shared by PTY helpers and their launchers.
+terminal-input-carrier = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 url = { version = "2.5", optional = true }

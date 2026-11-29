@@ -120,6 +120,10 @@ impl Reader {
             .read_exact(&mut bytes)
             .map_err(|error| contextual(error, "record header"))?;
         let header = RecordHeader::decode(bytes);
+        // The generic presenter has no host-owned PTY arbiter.
+        if vivid_protocol::terminal_input::is_record(header.record_type) {
+            return Err(invalid("terminal input profile is unavailable"));
+        }
         if header.flags & !RECORD_KNOWN_FLAGS != 0 {
             return Err(invalid("Vivid record has nonzero reserved flags"));
         }

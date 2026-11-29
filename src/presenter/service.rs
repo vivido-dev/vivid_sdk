@@ -1549,6 +1549,16 @@ impl VirtualVivid {
                 "terminating file drops require a live relay",
             ));
         }
+        if config
+            .supported_profiles
+            .iter()
+            .any(|p| p == registry::TERMINAL_INPUT)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "terminal input requires a live PTY owner",
+            ));
+        }
         config.supported_profiles.sort();
         config.supported_profiles.dedup();
         if !config.overlay

@@ -1370,6 +1370,11 @@ pub(crate) fn spawn_control_reader(
             let result = (|| -> io::Result<()> {
                 loop {
                     let record = reader.read_record()?;
+                    if vivid_protocol::terminal_input::is_record(record.record_type) {
+                        return Err(invalid_data(
+                            "terminal input is forbidden on the control connection",
+                        ));
+                    }
                     if !supported_control_record(record.record_type) {
                         if record.flags & vivid_protocol::wire::RECORD_OPTIONAL != 0 {
                             continue;
