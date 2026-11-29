@@ -262,6 +262,8 @@ pub struct WgpuRenderer {
     // Retained across failed recovery attempts, when the shared context is empty.
     #[cfg(not(target_family = "wasm"))]
     recover_with_software: bool,
+    #[cfg(target_os = "linux")]
+    instance: wgpu::Instance,
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
@@ -561,6 +563,8 @@ impl WgpuRenderer {
             device_errors: Arc::clone(context.errors()),
             #[cfg(not(target_family = "wasm"))]
             recover_with_software: context.adapter.get_info().device_type == wgpu::DeviceType::Cpu,
+            #[cfg(target_os = "linux")]
+            instance: context.instance.clone(),
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
@@ -2383,6 +2387,11 @@ impl WgpuRenderer {
 
             // The platform paces retries between frames. Hardware windows wait for
             // hardware; a window already running on software may use it again.
+            // Retain the Vulkan Wayland instance across device loss: destroying a
+            // WSI instance can invalidate NVIDIA's process-wide Wayland dispatch.
+            #[cfg(target_os = "linux")]
+            let instance = self.instance.clone();
+            #[cfg(not(target_os = "linux"))]
             let instance = WgpuContext::instance(Some(Box::new(window.clone())));
             let surface = create_surface(&instance, window_handle.as_raw())?;
             let create = if self.recover_with_software {

@@ -20,8 +20,11 @@ use std::{
 
 pub mod client;
 mod sync;
+mod workers;
 #[doc(inline)]
 pub use sync::{Completion, Pending};
+#[doc(inline)]
+pub use workers::{spawn_worker, wait_for_workers};
 
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 2048;

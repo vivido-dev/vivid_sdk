@@ -250,31 +250,29 @@ impl Retirement {
         let (work, rx) = mpsc::channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let remaining = pending.clone();
-        std::thread::Builder::new()
-            .name("terminal-gpu-retire".into())
-            .spawn(move || {
-                loop {
-                    let job = if remaining.load(Ordering::Acquire) == 0 {
-                        rx.recv().ok()
-                    } else {
-                        // Never hold the shared wgpu device lock while waiting.
-                        let _ = device.poll(wgpu::PollType::Poll);
-                        match rx.recv_timeout(Duration::from_millis(2)) {
-                            Ok(work) => Some(work),
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => None,
-                        }
-                    };
-                    match job {
-                        Some(RetirementWork::Poll) => (),
-                        Some(RetirementWork::Complete(cleanup)) => {
-                            cleanup();
-                            remaining.fetch_sub(1, Ordering::Release);
-                        }
-                        None => break,
+        dmabuf::spawn_worker("terminal-gpu-retire", move || {
+            loop {
+                let job = if remaining.load(Ordering::Acquire) == 0 {
+                    rx.recv().ok()
+                } else {
+                    // Never hold the shared wgpu device lock while waiting.
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    match rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(work) => Some(work),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
                     }
+                };
+                match job {
+                    Some(RetirementWork::Poll) => (),
+                    Some(RetirementWork::Complete(cleanup)) => {
+                        cleanup();
+                        remaining.fetch_sub(1, Ordering::Release);
+                    }
+                    None => break,
                 }
-            })?;
+            }
+        })?;
         Ok(Self { work, pending })
     }
     pub(crate) fn after_submission(
