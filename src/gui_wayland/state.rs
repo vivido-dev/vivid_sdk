@@ -146,6 +146,11 @@ pub(super) struct State {
     renderer: PixmanRenderer,
     pub(super) dmabufs: Option<super::dmabuf::Dmabufs>,
     pub(super) direct: super::direct::Direct,
+    /// Source of this display's active client drag, readable by another display.
+    pub(super) drag_source:
+        Option<smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource>,
+    /// A drag carried into this display from another.
+    pub(super) foreign: super::foreign_drag::Foreign,
     output: Output,
 }
 
@@ -275,6 +280,8 @@ impl State {
         Ok(Self {
             origin: Instant::now(),
             direct: Default::default(),
+            drag_source: None,
+            foreign: Default::default(),
             cursor: super::cursor::Cursor::default(),
             scales: super::scale::Scales::default(),
             readback_stats: ReadbackStats::default(),

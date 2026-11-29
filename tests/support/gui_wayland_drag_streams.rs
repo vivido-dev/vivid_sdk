@@ -17,6 +17,7 @@ pub(super) struct FixtureDrag {
     filler: Vec<usize>,
     source_writes: u8,
     regular: Option<File>,
+    refused_sockets: Vec<OwnedFd>,
 }
 
 impl FixtureDrag {
@@ -29,6 +30,31 @@ impl FixtureDrag {
         self.regular = Some(regular);
         let (read_only, _writer) = std::io::pipe().unwrap();
         offer.receive(MIME.to_owned(), read_only.as_fd());
+        // Neither a device, an eventfd, a memfd nor a message socket is a byte stream.
+        let null = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        offer.receive(MIME.to_owned(), null.as_fd());
+        let event = rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC).unwrap();
+        offer.receive(MIME.to_owned(), event.as_fd());
+        let memfd =
+            rustix::fs::memfd_create("drag-receiver", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        offer.receive(MIME.to_owned(), memfd.as_fd());
+        for kind in [
+            rustix::net::SocketType::DGRAM,
+            rustix::net::SocketType::SEQPACKET,
+        ] {
+            let (reader, writer) = rustix::net::socketpair(
+                rustix::net::AddressFamily::UNIX,
+                kind,
+                rustix::net::SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            offer.receive(MIME.to_owned(), writer.as_fd());
+            self.refused_sockets.push(reader);
+        }
         for index in 0..5 {
             if index == 0 && !self.blocked {
                 let (reader, writer) = std::io::pipe().unwrap();
@@ -129,6 +155,13 @@ impl Fixture {
     pub(super) fn check_drag_streams(&mut self, connection: &Connection, qh: &QueueHandle<Self>) {
         let drag = &mut self.clipboard.drag;
         assert_eq!(drag.regular.take().unwrap().metadata().unwrap().len(), 0);
+        for socket in drag.refused_sockets.drain(..) {
+            // The host closed the refused writer without sending anything.
+            match rustix::net::recv(&socket, &mut [0; 64], rustix::net::RecvFlags::DONTWAIT) {
+                Ok((0, _)) | Err(rustix::io::Errno::AGAIN) => (),
+                other => panic!("a message socket received drag data: {other:?}"),
+            }
+        }
         assert_eq!(drag.writers.len(), 4);
         for mut writer in drag.writers.drain(..) {
             assert_eq!(

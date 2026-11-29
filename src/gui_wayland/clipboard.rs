@@ -595,14 +595,15 @@ impl Clipboard {
         }
     }
 }
-fn nonblocking_writer(fd: OwnedFd) -> io::Result<File> {
+pub(super) fn nonblocking_writer(fd: OwnedFd) -> io::Result<File> {
     use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
     let stat = fstat(&fd)?;
-    if !matches!(
-        FileType::from_raw_mode(stat.st_mode),
-        FileType::Fifo | FileType::Socket
-    ) {
-        return Err(invalid("selection output must be a pipe or socket"));
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Fifo => (),
+        // Datagram and sequenced-packet sockets would split the byte stream.
+        FileType::Socket
+            if rustix::net::sockopt::socket_type(&fd)? == rustix::net::SocketType::STREAM => {}
+        _ => return Err(invalid("selection output must be a pipe or stream socket")),
     }
     let flags = fcntl_getfl(&fd)?;
     if !matches!(flags & OFlags::ACCMODE, OFlags::WRONLY | OFlags::RDWR) {
@@ -718,7 +719,8 @@ impl smithay::wayland::selection::data_device::DataDeviceHandler for state::Stat
     }
 }
 impl smithay::wayland::selection::data_device::ClientDndGrabHandler for state::State {
-    fn started(&mut self, _: Option<WlDataSource>, icon: Option<WlSurface>, _: Seat<Self>) {
+    fn started(&mut self, source: Option<WlDataSource>, icon: Option<WlSurface>, _: Seat<Self>) {
+        self.drag_started(source);
         self.dragging = true;
         self.dirty = true;
         if self.cursor.drag_icon(icon).is_err() {
@@ -745,6 +747,7 @@ impl smithay::wayland::selection::data_device::ClientDndGrabHandler for state::S
         }
     }
     fn dropped(&mut self, _: Option<WlSurface>, _: bool, _: Seat<Self>) {
+        self.drag_source = None;
         self.dragging = false;
         self.dirty = true;
         if self.cursor.drag_icon(None).is_err() {
@@ -752,7 +755,6 @@ impl smithay::wayland::selection::data_device::ClientDndGrabHandler for state::S
         }
     }
 }
-impl smithay::wayland::selection::data_device::ServerDndGrabHandler for state::State {}
 impl smithay::wayland::selection::primary_selection::PrimarySelectionHandler for state::State {
     fn primary_selection_state(&self) -> &PrimarySelectionState {
         self.clipboard

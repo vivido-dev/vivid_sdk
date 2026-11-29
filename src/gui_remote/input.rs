@@ -163,6 +163,8 @@ pub(super) struct Translator {
     held: [bool; 232],
     buttons: [bool; 5],
     position: gui::Point<gui::Pixels>,
+    /// Canvas position of the window receiving input, subtracted from pointer reports.
+    origin: gui::Point<gui::Pixels>,
     reset: u64,
     binding: Option<crate::InputTuple>,
     repeat: keyboard::Repeating,
@@ -180,6 +182,7 @@ impl Default for Translator {
             held: [false; 232],
             buttons: [false; 5],
             position: point(px(0.), px(0.)),
+            origin: point(px(0.), px(0.)),
             reset: 0,
             binding: None,
             repeat: Default::default(),
@@ -264,7 +267,13 @@ impl Translator {
             window.dispatch_keystroke_with_repeat(keystroke, repeated, cx);
         }
     }
-    fn release(&mut self, window: &mut Window, cx: &mut App) {
+    /// Places pointer reports in the coordinates of a window drawn at `origin`.
+    pub(super) fn set_origin(&mut self, origin: gui::Point<gui::Pixels>) {
+        self.origin = origin;
+    }
+
+    /// Releases held keys and buttons on `window`, as for revocation.
+    pub(super) fn release(&mut self, window: &mut Window, cx: &mut App) {
         for usage in 4..224 {
             if self.held[usage]
                 && let Some(keystroke) = self.key(usage as u16)
@@ -441,7 +450,7 @@ impl Translator {
                     self.position = point(
                         px((x as f64 / 4_294_967_296.) as f32),
                         px((y as f64 / 4_294_967_296.) as f32),
-                    );
+                    ) - self.origin;
                     window.dispatch_event(
                         PlatformInput::MouseMove(gui::MouseMoveEvent {
                             position: self.position,
@@ -461,7 +470,7 @@ impl Translator {
                     self.position = point(
                         px((x as f64 / 4_294_967_296.) as f32),
                         px((y as f64 / 4_294_967_296.) as f32),
-                    );
+                    ) - self.origin;
                     if self.buttons[usize::from(index)] == pressed {
                         continue;
                     }
@@ -494,7 +503,7 @@ impl Translator {
                     self.position = point(
                         px((x as f64 / 4_294_967_296.) as f32),
                         px((y as f64 / 4_294_967_296.) as f32),
-                    );
+                    ) - self.origin;
                     window.dispatch_event(
                         PlatformInput::Scroll(gui::ScrollEvent {
                             position: self.position,

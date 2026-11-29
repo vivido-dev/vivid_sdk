@@ -224,7 +224,13 @@ starting GUI or transport workers. Remote GUI pacing can make observed intervals
 The local-process clipboard and native composition bridges are described below.
 In a native text field, character insertion comes from the host's input method;
 producer physical repeats do not synthesize duplicate text. Native text repeat
-still follows the input method/OS policy. The one-canvas remote backend still lacks popups and multiple windows. Raster accessibility supports inspection, control actions and directed selection
+still follows the input method/OS policy. Windows the remote application opens after its first, such as dialogs and popup
+menus, are drawn over the one published canvas in opening order: centered,
+cascading 24 logical pixels, resized to fit and clipped. The newest receives all
+input, with pointer positions translated into its own coordinates, and closing it
+returns input to the window beneath. Changing the input window releases held keys
+and buttons on the old one. At most eight such windows are composed. No Vivid wire
+record changes; accessibility and IME remain bound to the first window. Raster accessibility supports inspection, control actions and directed selection
 in opted-in text editors under the current input grant.
 Linked/native applications retain their native platform services.
 
@@ -935,8 +941,11 @@ procfs mounts that omit the field. Sampling consumes no messages, requires no
 desktop access, and does not read another display's sockets. Concurrent client
 writes may change the totals between socket samples.
 
-These bounds do not yet provide complete quotas for other protocol payloads,
-kernel-queued descriptors or the cost of individual callbacks. They do
+Descriptors a client sends are received in batches of at most 28 and buffered up
+to 64 per connection; more disconnect that connection and close every descriptor
+it sent. Descriptors still queued in the kernel are charged to the sending user,
+not to the host's descriptor table. These bounds do not yet provide complete
+quotas for other protocol payloads or the cost of individual callbacks. They do
 not constrain storage the child allocates outside the server's SHM mappings.
 
 The compositor's `wayland-app` factory shares its eight-runtime budget with SDK
@@ -1000,7 +1009,9 @@ forward another owner's native offers. The same application can drag between
 surfaces on its private display. The source needs the exact serial and origin
 of a delivered pointer press on the presented application. Native data-device
 peers negotiate their own MIME types. For each admitted receive request the
-host relays bytes from a source socket to the receiver's pipe or socket. Each
+host relays bytes from a source socket to the receiver's pipe or stream socket.
+Devices, eventfds, memfds, regular files, read-only pipes and datagram or
+sequenced-packet sockets are refused without taking a writer slot. Each
 display allows four issued drag writers independently of its selection jobs.
 Each relay stages at most 16 KiB and stops after one second without progress.
 A completed drop can drain while another drag starts in the same focus scope.
@@ -1011,7 +1022,19 @@ reports outstanding jobs, issued endpoints, host I/O descriptors, staged bytes
 and capacity refusals.
 The host presents the SHM drag icon with the cursor's 256-pixel and hotspot
 bounds. Losing the active pane cancels the grab and its pending offer.
-Cross-pane and OS drag-and-drop are unavailable. Data-control globals are absent.
+An embedder can carry a client drag into another display. While this display's
+client drags, `drag_mime_types` reports its types, at most 16 of up to 256 bytes.
+The other display's `drop_target` names its presented root even when unfocused,
+and `begin_foreign_drag` presents a host drag there offering those types as a
+copy. Carried motion and the left-button release are admitted without focus;
+nothing else is. `foreign_drag` reports the accepted type, the drop and its end.
+Before the source's drag ends, `read_drag` and `poll_drag_read` read the accepted
+type from the source, at most 1 MiB within one second. `supply_foreign_drag` then
+serves those bytes to at most four of the target client's receivers, each with
+the same descriptor admission and a one-second deadline. `cancel_foreign_drag`
+withdraws an undropped offer, as does revocation. The source sees its drag
+cancelled, so it never deletes data because of a carried drop. OS drag-and-drop
+is unavailable. Data-control globals are absent.
 
 A provider created with `gui_host::clipboard::Host::with_file_lists` can bridge
 `text/uri-list` on the ordinary clipboard. Primary selection remains text-only.
@@ -1099,7 +1122,7 @@ deadline as text. Both directions cap PNG bytes at 1 MiB. Up to two background
 workers normalize copies using the 8192-pixel dimension and 32 MiB decoded
 image limits. Primary selection remains text-only.
 
-Cross-pane and OS drag-and-drop, full protocol-object/resource quotas, physical desktop acceptance, and a direct
+OS drag-and-drop, full protocol-object/resource quotas, physical desktop acceptance, and a direct
 seat/display backend remain later milestones.
 
 ## Trusted linked applications

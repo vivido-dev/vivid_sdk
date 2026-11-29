@@ -15,6 +15,7 @@ pub use crate::gui_process as state;
 #[cfg(test)]
 mod tests;
 mod transport;
+mod windows;
 #[doc(inline)]
 pub use input::hid_usage;
 #[doc(inline)]
@@ -313,84 +314,153 @@ pub fn run<V: Render + 'static>(
             let mut last_pixels = None;
             let mut render_revision = 0;
             let mut input = input::Translator::new(repeat, ime.enabled(), layout);
+            let mut windows = windows::Windows::default();
+            let mut target = handle;
+            let mut main_raster: Option<windows::Raster> = None;
             while !app_state.stopped.load(Ordering::Acquire) {
                 cx.background_executor().timer(FRAME_INTERVAL).await;
                 let requested = *app_state.geometry.lock().expect("geometry mutex");
                 let changed = geometry != requested;
-                let result = handle.update(cx, |_, window, cx| -> io::Result<()> {
-                    window.advance_offscreen_frame(cx);
-                    {
-                        // Serialize final dispatch with revocation and target changes.
-                        // A blocked application callback stalls this app process only.
+                windows.refresh(handle, cx);
+                let (next, origin) = windows.target(handle);
+                if next != target {
+                    // Held keys and buttons belong to the window that received them.
+                    let _ = target.update(cx, |_, window, cx| input.release(window, cx));
+                    target = next;
+                }
+                input.set_origin(origin);
+                if target != handle {
+                    let routed = target.update(cx, |_, window, cx| -> io::Result<()> {
                         let mut injection = app_state.injection.lock().expect("input mutex");
                         if changed {
                             injection.revoke();
                         }
                         input.apply(&mut injection, Some(&ime), window, cx)?;
-                        ime.pump(&injection, window, cx)?;
+                        ime.pump(&injection, window, cx)
+                    });
+                    if !matches!(routed, Ok(Ok(()))) {
+                        app_state.stop(Some("Remote GUI input failed".into()));
+                        continue;
                     }
-                    let Some(requested) = requested else {
-                        geometry = None;
-                        last_pixels = None;
-                        render_revision = 0;
-                        return Ok(());
-                    };
-                    if changed {
-                        let requested_size = gui::size(
-                            gui::px(requested.width as f32),
-                            gui::px(requested.height as f32),
-                        );
-                        window.resize(requested_size);
-                        window.bounds_changed(cx);
-                        // Windows applies native resize on a later GUI turn.
-                        // Do not label pixels from the old canvas with the new geometry.
-                        let actual = window.viewport_size();
-                        let scale = window.scale_factor();
-                        if (f32::from(actual.width - requested_size.width) * scale).abs() > 1.0
-                            || (f32::from(actual.height - requested_size.height) * scale).abs()
-                                > 1.0
+                }
+                let result =
+                    handle.update(cx, |_, window, cx| -> io::Result<Option<windows::Raster>> {
+                        window.advance_offscreen_frame(cx);
                         {
-                            return Ok(());
+                            // Serialize final dispatch with revocation and target changes.
+                            // A blocked application callback stalls this app process only.
+                            let mut injection = app_state.injection.lock().expect("input mutex");
+                            if changed {
+                                injection.revoke();
+                            }
+                            if target == handle {
+                                input.apply(&mut injection, Some(&ime), window, cx)?;
+                                ime.pump(&injection, window, cx)?;
+                            }
                         }
-                        geometry = Some(requested);
-                    }
-                    let arena = window.needs_draw().then(|| window.draw(cx));
-                    if !changed && render_revision == window.render_revision() {
+                        let Some(requested) = requested else {
+                            geometry = None;
+                            last_pixels = None;
+                            render_revision = 0;
+                            return Ok(None);
+                        };
+                        if changed {
+                            let requested_size = gui::size(
+                                gui::px(requested.width as f32),
+                                gui::px(requested.height as f32),
+                            );
+                            window.resize(requested_size);
+                            window.bounds_changed(cx);
+                            // Windows applies native resize on a later GUI turn.
+                            // Do not label pixels from the old canvas with the new geometry.
+                            let actual = window.viewport_size();
+                            let scale = window.scale_factor();
+                            if (f32::from(actual.width - requested_size.width) * scale).abs() > 1.0
+                                || (f32::from(actual.height - requested_size.height) * scale).abs()
+                                    > 1.0
+                            {
+                                return Ok(None);
+                            }
+                            geometry = Some(requested);
+                        }
+                        let arena = window.needs_draw().then(|| window.draw(cx));
+                        if !changed && render_revision == window.render_revision() {
+                            if let Some(arena) = arena {
+                                arena.clear(cx);
+                            }
+                            return Ok(None);
+                        }
+                        let image = window.render_to_image();
                         if let Some(arena) = arena {
                             arena.clear(cx);
                         }
-                        return Ok(());
-                    }
-                    let image = window.render_to_image();
-                    if let Some(arena) = arena {
-                        arena.clear(cx);
-                    }
-                    render_revision = window.render_revision();
-                    let image = image.map_err(io::Error::other)?;
-                    if image.width() > MAX_PHYSICAL_DIMENSION
-                        || image.height() > MAX_PHYSICAL_DIMENSION
-                    {
-                        return Err(io::Error::other("remote GUI frame exceeds physical bounds"));
-                    }
-                    if !changed
-                        && last_pixels
-                            .as_ref()
-                            .is_some_and(|old: &Vec<u8>| old == image.as_raw())
-                    {
-                        return Ok(());
-                    }
-                    last_pixels = Some(image.as_raw().clone());
-                    *app_state.frame.lock().expect("frame mutex") = Some(Frame {
-                        geometry: requested,
-                        width: image.width(),
-                        height: image.height(),
-                        rgba: image.into_raw(),
+                        render_revision = window.render_revision();
+                        let image = image.map_err(io::Error::other)?;
+                        if image.width() > MAX_PHYSICAL_DIMENSION
+                            || image.height() > MAX_PHYSICAL_DIMENSION
+                        {
+                            return Err(io::Error::other(
+                                "remote GUI frame exceeds physical bounds",
+                            ));
+                        }
+                        Ok(Some(windows::Raster {
+                            width: image.width(),
+                            height: image.height(),
+                            rgba: image.into_raw(),
+                        }))
                     });
-                    Ok(())
-                });
-                if !matches!(result, Ok(Ok(()))) {
-                    app_state.stop(Some("Remote GUI rendering failed".into()));
+                let fresh = match result {
+                    Ok(Ok(fresh)) => fresh,
+                    _ => {
+                        app_state.stop(Some("Remote GUI rendering failed".into()));
+                        continue;
+                    }
+                };
+                let Some(applied) = geometry.filter(|_| geometry == requested) else {
+                    main_raster = None;
+                    continue;
+                };
+                let updated = fresh.is_some();
+                if let Some(fresh) = fresh {
+                    main_raster = Some(fresh);
                 }
+                let Some(main) = &main_raster else {
+                    continue;
+                };
+                if !updated && !changed && windows.is_empty() {
+                    continue;
+                }
+                let mut canvas = windows::Raster {
+                    width: main.width,
+                    height: main.height,
+                    rgba: main.rgba.clone(),
+                };
+                if !windows.is_empty()
+                    && windows
+                        .compose(
+                            &mut canvas,
+                            [applied.width as f32, applied.height as f32],
+                            cx,
+                        )
+                        .is_err()
+                {
+                    app_state.stop(Some("Remote GUI rendering failed".into()));
+                    continue;
+                }
+                if !changed
+                    && last_pixels
+                        .as_ref()
+                        .is_some_and(|old: &Vec<u8>| *old == canvas.rgba)
+                {
+                    continue;
+                }
+                last_pixels = Some(canvas.rgba.clone());
+                *app_state.frame.lock().expect("frame mutex") = Some(Frame {
+                    geometry: applied,
+                    width: canvas.width,
+                    height: canvas.height,
+                    rgba: canvas.rgba,
+                });
             }
             // Release the old target's held state before ending the native loop.
             let _ = handle.update(cx, |_, window, cx| {
