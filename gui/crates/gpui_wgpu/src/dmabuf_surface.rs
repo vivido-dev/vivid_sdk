@@ -241,12 +241,12 @@ enum RetirementWork {
 /// The owner admits one copy at a time, then one final texture charge at drop.
 /// Only those two operations can enqueue a poll and a completion here.
 #[derive(Debug)]
-struct Retirement {
+pub(crate) struct Retirement {
     work: mpsc::Sender<RetirementWork>,
     pending: Arc<AtomicUsize>,
 }
 impl Retirement {
-    fn new(device: wgpu::Device) -> io::Result<Self> {
+    pub(crate) fn new(device: wgpu::Device) -> io::Result<Self> {
         let (work, rx) = mpsc::channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let remaining = pending.clone();
@@ -277,7 +277,11 @@ impl Retirement {
             })?;
         Ok(Self { work, pending })
     }
-    fn after_submission(&self, queue: &wgpu::Queue, retire: impl FnOnce() + Send + 'static) {
+    pub(crate) fn after_submission(
+        &self,
+        queue: &wgpu::Queue,
+        retire: impl FnOnce() + Send + 'static,
+    ) {
         self.pending.fetch_add(1, Ordering::Relaxed);
         let work = self.work.clone();
         // The wgpu callback can run inline on the GUI thread. Native destruction

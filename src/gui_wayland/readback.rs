@@ -315,6 +315,8 @@ pub struct ReadbackStats {
     pub pixel_bytes: u64,
     /// Full or partial reads that copied a client DMA-BUF on the import device.
     pub dmabuf_reads: u64,
+    /// Composed frames delivered as a client DMA-BUF without host pixels.
+    pub direct_frames: u64,
 }
 
 #[cfg(test)]

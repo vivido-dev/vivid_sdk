@@ -41,6 +41,7 @@
 
 use std::{
     cell::RefCell,
+    num::NonZeroUsize,
     os::unix::io::AsFd,
     sync::{Arc, Weak},
 };
@@ -123,6 +124,7 @@ pub struct DrmSyncobjState {
     global: GlobalId,
     import_device: DrmDeviceFd,
     known_timelines: Vec<Weak<DrmTimelineInner>>,
+    timeline_limit: Option<NonZeroUsize>,
 }
 
 impl DrmSyncobjState {
@@ -157,7 +159,27 @@ impl DrmSyncobjState {
             global,
             import_device,
             known_timelines: Vec::new(),
+            timeline_limit: None,
         }
+    }
+
+    /// Admits at most `max` live imported timelines across this global's clients.
+    ///
+    /// Each timeline retains a kernel syncobj handle on the import device. An
+    /// import that would exceed the limit closes its descriptor and terminates
+    /// that client with `wl_display.error.no_memory`. Without a limit the global
+    /// keeps the unbounded upstream behavior.
+    pub fn with_timeline_limit(mut self, max: NonZeroUsize) -> Self {
+        self.timeline_limit = Some(max);
+        self
+    }
+
+    /// Returns the number of live imported timelines.
+    pub fn live_timelines(&self) -> usize {
+        self.known_timelines
+            .iter()
+            .filter(|timeline| timeline.strong_count() > 0)
+            .count()
     }
 
     /// Sets a new `import_device` to import the syncobj fds and wait on them.
@@ -285,11 +307,11 @@ where
 {
     fn request(
         state: &mut D,
-        _client: &Client,
+        client: &Client,
         resource: &WpLinuxDrmSyncobjManagerV1,
         request: wp_linux_drm_syncobj_manager_v1::Request,
         _data: &(),
-        _dh: &DisplayHandle,
+        dh: &DisplayHandle,
         data_init: &mut DataInit<'_, D>,
     ) {
         match request {
@@ -327,6 +349,17 @@ where
             }
             wp_linux_drm_syncobj_manager_v1::Request::ImportTimeline { id, fd } => {
                 if let Some(state) = state.drm_syncobj_state() {
+                    state
+                        .known_timelines
+                        .retain(|timeline| timeline.strong_count() > 0);
+                    if state
+                        .timeline_limit
+                        .is_some_and(|max| state.known_timelines.len() >= max.get())
+                    {
+                        drop(fd);
+                        super::resource_quota_exceeded(client, dh, "DRM syncobj timeline limit exceeded");
+                        return;
+                    }
                     match DrmTimeline::new(&state.import_device, fd) {
                         Ok(timeline) => {
                             state.known_timelines.push(Arc::downgrade(&timeline.0));

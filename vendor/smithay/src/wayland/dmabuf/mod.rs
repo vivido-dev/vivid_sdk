@@ -189,10 +189,11 @@ mod dispatch;
 
 use std::{
     collections::HashMap,
+    num::NonZeroUsize,
     ops::Sub,
     os::unix::io::AsFd,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -571,6 +572,7 @@ struct DmabufGlobalState {
     default_feedback: Option<Arc<Mutex<DmabufFeedback>>>,
     known_default_feedbacks:
         Arc<Mutex<Vec<wayland_server::Weak<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1>>>>,
+    planes: Option<Arc<PlaneBudget>>,
 }
 
 /// Delegate type for all dmabuf globals.
@@ -580,6 +582,34 @@ struct DmabufGlobalState {
 pub struct DmabufState {
     /// Globals managed by the dmabuf handler.
     globals: HashMap<usize, DmabufGlobalState>,
+    plane_limit: Option<NonZeroUsize>,
+}
+
+/// Client descriptors retained by params objects that have not created a buffer.
+///
+/// Each global created by a limited [`DmabufState`] has its own budget, shared by
+/// every client bound to it. A plane is charged when it is added and released
+/// when the params object creates its buffer or is destroyed.
+#[derive(Debug)]
+pub(crate) struct PlaneBudget {
+    used: AtomicUsize,
+    max: usize,
+}
+
+impl PlaneBudget {
+    fn charge(&self) -> bool {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                (used < self.max).then_some(used + 1)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, count: usize) {
+        if count != 0 {
+            self.used.fetch_sub(count, Ordering::AcqRel);
+        }
+    }
 }
 
 impl DmabufState {
@@ -588,7 +618,30 @@ impl DmabufState {
     pub fn new() -> DmabufState {
         DmabufState {
             globals: HashMap::new(),
+            plane_limit: None,
         }
+    }
+
+    /// Creates a delegate whose globals each admit at most `max` pending planes.
+    ///
+    /// A pending plane is a client descriptor added to a params object that has
+    /// not yet created its buffer. The plane that would exceed the limit closes its
+    /// descriptor and terminates that client with `wl_display.error.no_memory`.
+    /// [`DmabufState::new`] keeps the unbounded upstream behavior.
+    pub fn with_plane_limit(max: NonZeroUsize) -> DmabufState {
+        DmabufState {
+            globals: HashMap::new(),
+            plane_limit: Some(max),
+        }
+    }
+
+    /// Returns the pending planes charged to `global`, when it is limited.
+    pub fn pending_planes(&self, global: &DmabufGlobal) -> Option<usize> {
+        self.globals
+            .get(&global.id)?
+            .planes
+            .as_ref()
+            .map(|budget| budget.used.load(Ordering::Acquire))
     }
 
     /// Creates a dmabuf global with the specified supported formats.
@@ -721,6 +774,12 @@ impl DmabufState {
 
         let known_default_feedbacks = Arc::new(Mutex::new(Vec::new()));
         let default_feedback = default_feedback.map(|f| Arc::new(Mutex::new(f.clone())));
+        let planes = self.plane_limit.map(|max| {
+            Arc::new(PlaneBudget {
+                used: AtomicUsize::new(0),
+                max: max.get(),
+            })
+        });
 
         let data = DmabufGlobalData {
             filter: Box::new(filter),
@@ -728,6 +787,7 @@ impl DmabufState {
             default_feedback: default_feedback.clone(),
             known_default_feedbacks: known_default_feedbacks.clone(),
             id,
+            planes: planes.clone(),
         };
 
         let global = display.create_global::<D, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _>(version, data);
@@ -737,6 +797,7 @@ impl DmabufState {
                 id: global,
                 default_feedback,
                 known_default_feedbacks,
+                planes,
             },
         );
 
@@ -801,6 +862,7 @@ pub struct DmabufGlobalData {
     known_default_feedbacks:
         Arc<Mutex<Vec<wayland_server::Weak<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1>>>>,
     id: usize,
+    planes: Option<Arc<PlaneBudget>>,
 }
 
 /// Data associated with a dmabuf global protocol object.
@@ -808,6 +870,7 @@ pub struct DmabufGlobalData {
 pub struct DmabufData {
     formats: Arc<IndexMap<Fourcc, IndexSet<Modifier>>>,
     id: usize,
+    planes: Option<Arc<PlaneBudget>>,
 
     default_feedback: Option<Arc<Mutex<DmabufFeedback>>>,
     known_default_feedbacks:
@@ -836,6 +899,21 @@ pub struct DmabufParamsData {
     /// Pending planes for the params.
     modifier: Mutex<Option<Modifier>>,
     planes: Mutex<Vec<Plane>>,
+
+    /// The global's pending-plane budget, charged once per plane in `planes`.
+    budget: Option<Arc<PlaneBudget>>,
+}
+
+impl Drop for DmabufParamsData {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            let planes = match self.planes.get_mut() {
+                Ok(planes) => planes.len(),
+                Err(poisoned) => poisoned.into_inner().len(),
+            };
+            budget.release(planes);
+        }
+    }
 }
 
 /// A handle to a registered dmabuf global.
@@ -1206,6 +1284,9 @@ impl DmabufParamsData {
             DmabufFlags::from_bits_truncate(flags.into()),
         );
 
+        if let Some(budget) = &self.budget {
+            budget.release(planes.len());
+        }
         for (i, plane) in planes.drain(..).enumerate() {
             let offset = plane.offset;
             let stride = plane.stride;

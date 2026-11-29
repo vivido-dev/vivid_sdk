@@ -58,6 +58,10 @@ pub(super) struct Scene {
     retained: usize,
 }
 impl Scene {
+    /// Whether the last composition, if any, drew at most one surface.
+    pub(super) fn single_layer(&self) -> bool {
+        self.layers.len() <= 1
+    }
     pub(super) fn decoded_bytes(&self) -> usize {
         self.retained
     }

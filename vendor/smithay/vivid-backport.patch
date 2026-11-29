@@ -445,6 +445,81 @@
      }
  }
  
+--- a/src/backend/drm/surface/atomic.rs
++++ b/src/backend/drm/surface/atomic.rs
+@@ -1077,37 +1077,6 @@
+     }
+ }
+ 
+-#[cfg(test)]
+-mod test {
+-    use crate::{
+-        backend::drm::surface::atomic::to_fixed,
+-        utils::{Physical, Rectangle},
+-    };
+-
+-    use super::AtomicDrmSurface;
+-
+-    fn is_send<S: Send>() {}
+-
+-    #[test]
+-    fn surface_is_send() {
+-        is_send::<AtomicDrmSurface>();
+-    }
+-
+-    #[test]
+-    fn test_fixed_point() {
+-        let geometry: Rectangle<f64, Physical> = Rectangle::from_size((1920.0, 1080.0).into());
+-        let fixed = to_fixed(geometry.size.w) as u64;
+-        assert_eq!(125829120, fixed);
+-    }
+-
+-    #[test]
+-    fn test_fractional_fixed_point() {
+-        let geometry: Rectangle<f64, Physical> = Rectangle::from_size((1920.1, 1080.0).into());
+-        let fixed = to_fixed(geometry.size.w) as u64;
+-        assert_eq!(125835674, fixed);
+-    }
+-}
+-
+ #[cfg(debug_assertions)]
+ struct AtomicRequest<'a> {
+     mapping: &'a PropMapping,
+@@ -1649,3 +1618,34 @@
+         Ok(req)
+     }
+ }
++
++#[cfg(test)]
++mod test {
++    use crate::{
++        backend::drm::surface::atomic::to_fixed,
++        utils::{Physical, Rectangle},
++    };
++
++    use super::AtomicDrmSurface;
++
++    fn is_send<S: Send>() {}
++
++    #[test]
++    fn surface_is_send() {
++        is_send::<AtomicDrmSurface>();
++    }
++
++    #[test]
++    fn test_fixed_point() {
++        let geometry: Rectangle<f64, Physical> = Rectangle::from_size((1920.0, 1080.0).into());
++        let fixed = to_fixed(geometry.size.w) as u64;
++        assert_eq!(125829120, fixed);
++    }
++
++    #[test]
++    fn test_fractional_fixed_point() {
++        let geometry: Rectangle<f64, Physical> = Rectangle::from_size((1920.1, 1080.0).into());
++        let fixed = to_fixed(geometry.size.w) as u64;
++        assert_eq!(125835674, fixed);
++    }
++}
 --- a/src/backend/egl/ffi.rs
 +++ b/src/backend/egl/ffi.rs
 @@ -234,7 +234,7 @@
@@ -1502,6 +1577,299 @@
              }
              ShapeRequest::Destroy => {}
              _ => unreachable!(),
+--- a/src/wayland/dmabuf/dispatch.rs
++++ b/src/wayland/dmabuf/dispatch.rs
+@@ -74,6 +74,7 @@
+                         formats: data.formats.clone(),
+                         modifier: Mutex::new(None),
+                         planes: Mutex::new(Vec::with_capacity(MAX_PLANES)),
++                        budget: data.planes.clone(),
+                     },
+                 );
+             }
+@@ -188,6 +189,7 @@
+             id: global_data.id,
+             default_feedback: global_data.default_feedback.clone(),
+             known_default_feedbacks: global_data.known_default_feedbacks.clone(),
++            planes: global_data.planes.clone(),
+         };
+ 
+         let zwp_dmabuf = data_init.init(resource, data);
+@@ -228,7 +230,7 @@
+ {
+     fn request(
+         state: &mut D,
+-        _client: &Client,
++        client: &Client,
+         params: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+         request: zwp_linux_buffer_params_v1::Request,
+         data: &DmabufParamsData,
+@@ -269,6 +271,17 @@
+                     );
+                     return;
+                 }
++
++                // Charge the descriptor before retaining it; a refused one closes here.
++                if data.budget.as_ref().is_some_and(|budget| !budget.charge()) {
++                    drop(fd);
++                    crate::wayland::resource_quota_exceeded(
++                        client,
++                        dh,
++                        "DMA-BUF pending plane limit exceeded",
++                    );
++                    return;
++                }
+ 
+                 planes.push(Plane {
+                     fd,
+--- a/src/wayland/dmabuf/mod.rs
++++ b/src/wayland/dmabuf/mod.rs
+@@ -189,10 +189,11 @@
+ 
+ use std::{
+     collections::HashMap,
++    num::NonZeroUsize,
+     ops::Sub,
+     os::unix::io::AsFd,
+     sync::{
+-        atomic::{AtomicBool, Ordering},
++        atomic::{AtomicBool, AtomicUsize, Ordering},
+         Arc, Mutex,
+     },
+ };
+@@ -571,6 +572,7 @@
+     default_feedback: Option<Arc<Mutex<DmabufFeedback>>>,
+     known_default_feedbacks:
+         Arc<Mutex<Vec<wayland_server::Weak<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1>>>>,
++    planes: Option<Arc<PlaneBudget>>,
+ }
+ 
+ /// Delegate type for all dmabuf globals.
+@@ -580,6 +582,34 @@
+ pub struct DmabufState {
+     /// Globals managed by the dmabuf handler.
+     globals: HashMap<usize, DmabufGlobalState>,
++    plane_limit: Option<NonZeroUsize>,
++}
++
++/// Client descriptors retained by params objects that have not created a buffer.
++///
++/// Each global created by a limited [`DmabufState`] has its own budget, shared by
++/// every client bound to it. A plane is charged when it is added and released
++/// when the params object creates its buffer or is destroyed.
++#[derive(Debug)]
++pub(crate) struct PlaneBudget {
++    used: AtomicUsize,
++    max: usize,
++}
++
++impl PlaneBudget {
++    fn charge(&self) -> bool {
++        self.used
++            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
++                (used < self.max).then_some(used + 1)
++            })
++            .is_ok()
++    }
++
++    fn release(&self, count: usize) {
++        if count != 0 {
++            self.used.fetch_sub(count, Ordering::AcqRel);
++        }
++    }
+ }
+ 
+ impl DmabufState {
+@@ -588,9 +618,32 @@
+     pub fn new() -> DmabufState {
+         DmabufState {
+             globals: HashMap::new(),
++            plane_limit: None,
++        }
++    }
++
++    /// Creates a delegate whose globals each admit at most `max` pending planes.
++    ///
++    /// A pending plane is a client descriptor added to a params object that has
++    /// not yet created its buffer. The plane that would exceed the limit closes its
++    /// descriptor and terminates that client with `wl_display.error.no_memory`.
++    /// [`DmabufState::new`] keeps the unbounded upstream behavior.
++    pub fn with_plane_limit(max: NonZeroUsize) -> DmabufState {
++        DmabufState {
++            globals: HashMap::new(),
++            plane_limit: Some(max),
+         }
+     }
+ 
++    /// Returns the pending planes charged to `global`, when it is limited.
++    pub fn pending_planes(&self, global: &DmabufGlobal) -> Option<usize> {
++        self.globals
++            .get(&global.id)?
++            .planes
++            .as_ref()
++            .map(|budget| budget.used.load(Ordering::Acquire))
++    }
++
+     /// Creates a dmabuf global with the specified supported formats.
+     ///
+     /// Note: This function will create a version 3 dmabuf global and thus not call [`DmabufHandler::new_surface_feedback`],
+@@ -721,6 +774,12 @@
+ 
+         let known_default_feedbacks = Arc::new(Mutex::new(Vec::new()));
+         let default_feedback = default_feedback.map(|f| Arc::new(Mutex::new(f.clone())));
++        let planes = self.plane_limit.map(|max| {
++            Arc::new(PlaneBudget {
++                used: AtomicUsize::new(0),
++                max: max.get(),
++            })
++        });
+ 
+         let data = DmabufGlobalData {
+             filter: Box::new(filter),
+@@ -728,6 +787,7 @@
+             default_feedback: default_feedback.clone(),
+             known_default_feedbacks: known_default_feedbacks.clone(),
+             id,
++            planes: planes.clone(),
+         };
+ 
+         let global = display.create_global::<D, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _>(version, data);
+@@ -737,6 +797,7 @@
+                 id: global,
+                 default_feedback,
+                 known_default_feedbacks,
++                planes,
+             },
+         );
+ 
+@@ -801,6 +862,7 @@
+     known_default_feedbacks:
+         Arc<Mutex<Vec<wayland_server::Weak<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1>>>>,
+     id: usize,
++    planes: Option<Arc<PlaneBudget>>,
+ }
+ 
+ /// Data associated with a dmabuf global protocol object.
+@@ -808,6 +870,7 @@
+ pub struct DmabufData {
+     formats: Arc<IndexMap<Fourcc, IndexSet<Modifier>>>,
+     id: usize,
++    planes: Option<Arc<PlaneBudget>>,
+ 
+     default_feedback: Option<Arc<Mutex<DmabufFeedback>>>,
+     known_default_feedbacks:
+@@ -836,6 +899,21 @@
+     /// Pending planes for the params.
+     modifier: Mutex<Option<Modifier>>,
+     planes: Mutex<Vec<Plane>>,
++
++    /// The global's pending-plane budget, charged once per plane in `planes`.
++    budget: Option<Arc<PlaneBudget>>,
++}
++
++impl Drop for DmabufParamsData {
++    fn drop(&mut self) {
++        if let Some(budget) = &self.budget {
++            let planes = match self.planes.get_mut() {
++                Ok(planes) => planes.len(),
++                Err(poisoned) => poisoned.into_inner().len(),
++            };
++            budget.release(planes);
++        }
++    }
+ }
+ 
+ /// A handle to a registered dmabuf global.
+@@ -1206,6 +1284,9 @@
+             DmabufFlags::from_bits_truncate(flags.into()),
+         );
+ 
++        if let Some(budget) = &self.budget {
++            budget.release(planes.len());
++        }
+         for (i, plane) in planes.drain(..).enumerate() {
+             let offset = plane.offset;
+             let stride = plane.stride;
+--- a/src/wayland/drm_syncobj/mod.rs
++++ b/src/wayland/drm_syncobj/mod.rs
+@@ -41,6 +41,7 @@
+ 
+ use std::{
+     cell::RefCell,
++    num::NonZeroUsize,
+     os::unix::io::AsFd,
+     sync::{Arc, Weak},
+ };
+@@ -123,6 +124,7 @@
+     global: GlobalId,
+     import_device: DrmDeviceFd,
+     known_timelines: Vec<Weak<DrmTimelineInner>>,
++    timeline_limit: Option<NonZeroUsize>,
+ }
+ 
+ impl DrmSyncobjState {
+@@ -157,9 +159,29 @@
+             global,
+             import_device,
+             known_timelines: Vec::new(),
++            timeline_limit: None,
+         }
+     }
+ 
++    /// Admits at most `max` live imported timelines across this global's clients.
++    ///
++    /// Each timeline retains a kernel syncobj handle on the import device. An
++    /// import that would exceed the limit closes its descriptor and terminates
++    /// that client with `wl_display.error.no_memory`. Without a limit the global
++    /// keeps the unbounded upstream behavior.
++    pub fn with_timeline_limit(mut self, max: NonZeroUsize) -> Self {
++        self.timeline_limit = Some(max);
++        self
++    }
++
++    /// Returns the number of live imported timelines.
++    pub fn live_timelines(&self) -> usize {
++        self.known_timelines
++            .iter()
++            .filter(|timeline| timeline.strong_count() > 0)
++            .count()
++    }
++
+     /// Sets a new `import_device` to import the syncobj fds and wait on them.
+     ///
+     /// Note: This will not update already existing timeline objects,
+@@ -285,11 +307,11 @@
+ {
+     fn request(
+         state: &mut D,
+-        _client: &Client,
++        client: &Client,
+         resource: &WpLinuxDrmSyncobjManagerV1,
+         request: wp_linux_drm_syncobj_manager_v1::Request,
+         _data: &(),
+-        _dh: &DisplayHandle,
++        dh: &DisplayHandle,
+         data_init: &mut DataInit<'_, D>,
+     ) {
+         match request {
+@@ -327,6 +349,17 @@
+             }
+             wp_linux_drm_syncobj_manager_v1::Request::ImportTimeline { id, fd } => {
+                 if let Some(state) = state.drm_syncobj_state() {
++                    state
++                        .known_timelines
++                        .retain(|timeline| timeline.strong_count() > 0);
++                    if state
++                        .timeline_limit
++                        .is_some_and(|max| state.known_timelines.len() >= max.get())
++                    {
++                        drop(fd);
++                        super::resource_quota_exceeded(client, dh, "DRM syncobj timeline limit exceeded");
++                        return;
++                    }
+                     match DrmTimeline::new(&state.import_device, fd) {
+                         Ok(timeline) => {
+                             state.known_timelines.push(Arc::downgrade(&timeline.0));
 --- a/src/wayland/mod.rs
 +++ b/src/wayland/mod.rs
 @@ -89,3 +89,37 @@

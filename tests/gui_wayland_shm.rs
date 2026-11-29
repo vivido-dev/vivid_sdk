@@ -205,3 +205,66 @@ fn resource_usage_observes_a_real_shm_descriptor_without_receiving_it() {
     );
     assert_eq!(other.resource_usage().unwrap(), untouched);
 }
+
+/// Counts this process's open descriptors.
+fn open_descriptors() -> usize {
+    std::fs::read_dir("/proc/self/fd").unwrap().count()
+}
+
+#[test]
+fn descriptors_beyond_the_receive_buffer_disconnect_only_their_connection() {
+    use std::{
+        io::IoSlice,
+        mem::MaybeUninit,
+        os::fd::AsFd as _,
+        time::{Duration, Instant},
+    };
+    use vivid_sdk::gui_wayland::MAX_BUFFERED_DESCRIPTORS;
+    let mut host = WaylandHost::new(8, 8).unwrap();
+    let mut other = WaylandHost::new(8, 8).unwrap();
+    let peer = Peer::new(&other);
+    peer.apply(&mut other, Operation::Pool(4)).unwrap();
+    let baseline = open_descriptors();
+    let stream = std::os::unix::net::UnixStream::connect(host.socket_path()).unwrap();
+    let null = std::fs::File::open("/dev/null").unwrap();
+    // wl_display.sync requests take no descriptor, so every attached one stays
+    // buffered. The kernel caps one batch at 28; send batches past the buffer.
+    let batch = [null.as_fd(); 28];
+    let batches = MAX_BUFFERED_DESCRIPTORS / batch.len() + 2;
+    for index in 0..batches {
+        let callback = 2 + index as u32;
+        let mut message = Vec::with_capacity(12);
+        message.extend_from_slice(&1u32.to_ne_bytes());
+        message.extend_from_slice(&(12u32 << 16).to_ne_bytes());
+        message.extend_from_slice(&callback.to_ne_bytes());
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(28))];
+        let mut ancillary = rustix::net::SendAncillaryBuffer::new(&mut space);
+        assert!(ancillary.push(rustix::net::SendAncillaryMessage::ScmRights(&batch)));
+        // The host may already have disconnected the flooding client.
+        let _ = rustix::net::sendmsg(
+            &stream,
+            &[IoSlice::new(&message)],
+            &mut ancillary,
+            rustix::net::SendFlags::NOSIGNAL,
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = host.dispatch_without_frame();
+        if host.resource_usage().unwrap().connections == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "flooding connection survived");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop((stream, null));
+    // The host closed every received descriptor with the connection.
+    assert!(
+        open_descriptors() <= baseline,
+        "received descriptors outlived their connection"
+    );
+    // The other display and its connection are unaffected.
+    peer.apply(&mut other, Operation::Pool(4)).unwrap();
+    let usage = other.resource_usage().unwrap();
+    assert_eq!((usage.connections, usage.shm_pools), (1, 2));
+}

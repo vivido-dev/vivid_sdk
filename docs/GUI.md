@@ -224,7 +224,13 @@ starting GUI or transport workers. Remote GUI pacing can make observed intervals
 The local-process clipboard and native composition bridges are described below.
 In a native text field, character insertion comes from the host's input method;
 producer physical repeats do not synthesize duplicate text. Native text repeat
-still follows the input method/OS policy. The one-canvas remote backend still lacks popups and multiple windows. Raster accessibility supports inspection, control actions and directed selection
+still follows the input method/OS policy. Windows the remote application opens after its first, such as dialogs and popup
+menus, are drawn over the one published canvas in opening order: centered,
+cascading 24 logical pixels, resized to fit and clipped. The newest receives all
+input, with pointer positions translated into its own coordinates, and closing it
+returns input to the window beneath. Changing the input window releases held keys
+and buttons on the old one. At most eight such windows are composed. No Vivid wire
+record changes; accessibility and IME remain bound to the first window. Raster accessibility supports inspection, control actions and directed selection
 in opted-in text editors under the current input grant.
 Linked/native applications retain their native platform services.
 
@@ -737,6 +743,11 @@ most 32 MiB. Linear planes also have their stride and last row checked. The
 display imports at most 16 client buffers, counting helper connections. A
 refused import emits `failed` or the protocol's `invalid_wl_buffer` error. A
 buffer from another adapter is refused when its memory is incompatible.
+Buffer params hold at most 16 pending planes per display: client descriptors
+added to a params object that has not yet created its buffer. The plane over
+that limit closes its descriptor and disconnects only its client with
+`wl_display.error.no_memory`; creating or destroying the params returns the
+charge.
 
 A commit that attaches a DMA-BUF with unsignaled implicit write fences is held
 by a Smithay transaction blocker. The DMA-BUF becomes readable once its writers
@@ -753,12 +764,52 @@ waits up to one second for that copy, then releases the `wl_buffer`. A timed-out
 copy keeps its image alive until the queue retires it. `ReadbackStats` counts
 these copies in `full_reads`, `partial_reads` and `pixel_bytes`, and separately in
 `dmabuf_reads`. `ResourceUsage` reports imported buffers, their backing bytes,
-held commits and refusals. Destroying a buffer or disconnecting its client
+held commits, refusals, pending params planes and live explicit-sync timelines. Destroying a buffer or disconnecting its client
 releases its import without affecting another display that reuses the same IDs.
 
-The importer does not advertise `linux-drm-syncobj-v1` or
-`zwp_linux_explicit_synchronization_v1`. A lost import device fails later DMA-BUF
-commits on that display. GPU sampling without a host copy is not implemented.
+When the render node can arm an eventfd for a DRM syncobj point, the display
+also advertises `linux-drm-syncobj-v1`. A commit's explicit acquire point then
+replaces the buffer's implicit fence: the commit is held, with the same
+eight-commit limit, until that point signals. After the copy retires and the
+`wl_buffer` is released, the host signals the commit's release point once. Each
+display admits 64 live imported timelines; the one over the limit disconnects
+only its client with `wl_display.error.no_memory`. NVIDIA's EGL client library
+(egl-wayland 1.1.21) selects explicit synchronization automatically.
+`zwp_linux_explicit_synchronization_v1` is not offered.
+
+A commit can arrive while a configure is outstanding, for example one that was
+held on its acquire point when the host resized. Its content is discarded, and
+its frame callbacks are answered at once. A client that waits for those
+callbacks before drawing can then draw the frame that acknowledges the new size.
+
+If the import device reports loss, the next DMA-BUF commit on that display
+reopens a device on the same render node. Buffers are re-imported from their
+retained parameters and live timelines move to the new DRM handle. If no
+replacement device opens, DMA-BUF commits on that display keep failing. Every
+import device is opened from its own Vulkan instance. One idle instance stays
+alive for the life of the process, because the NVIDIA 580 driver stops
+enumerating its GPUs after 16 driver unload and reload cycles.
+
+`WaylandHost::set_direct_presentation(true)` skips host readback for a lone
+DMA-BUF root. When the root is the only composed surface and its buffer maps
+one-to-one onto the canvas, the delivered `Frame` carries the client buffer in
+`Frame::direct`, with full damage and zeroed `rgba`. The host keeps that
+`wl_buffer`, and signals its explicit release point, only after a newer commit
+replaced it and every delivered reference is dropped. A tree with subsurfaces,
+popups, secondary windows, a viewport or a transform reads the held buffer back
+into the ordinary poster first, and such trees keep partial readback.
+`ReadbackStats::direct_frames` counts direct deliveries. Disabling direct
+presentation reads the held buffer back and retires an unacknowledged delivery.
+
+On the GPUI side, `gui_platform::ClientDmabufSurface` imports a delivered buffer
+on the GUI's own Vulkan device. It copies the buffer into a texture that the
+pane's `ClientTextures` reuse while the extent and format stay the same. X
+formats get their alpha forced to one, and the reference is dropped once the
+copy retires. The pixels never pass through host memory. If the GUI device
+cannot import, `failed()` reports it and the embedder should disable direct
+presentation. `gui_platform::gui_render_node()` names the GUI adapter's render
+node so the display can import on the same adapter. The compositor enables this
+for `gpu_buffers` panes.
 [Native results](../../docs/plans/2026-11-26-vivid-stack/h01-wayland-buffers.md)
 
 This backend supports required ARGB/XRGB SHM formats, integer buffer scale,
@@ -890,8 +941,11 @@ procfs mounts that omit the field. Sampling consumes no messages, requires no
 desktop access, and does not read another display's sockets. Concurrent client
 writes may change the totals between socket samples.
 
-These bounds do not yet provide complete quotas for other protocol payloads,
-kernel-queued descriptors or the cost of individual callbacks. They do
+Descriptors a client sends are received in batches of at most 28 and buffered up
+to 64 per connection; more disconnect that connection and close every descriptor
+it sent. Descriptors still queued in the kernel are charged to the sending user,
+not to the host's descriptor table. These bounds do not yet provide complete
+quotas for other protocol payloads or the cost of individual callbacks. They do
 not constrain storage the child allocates outside the server's SHM mappings.
 
 The compositor's `wayland-app` factory shares its eight-runtime budget with SDK
@@ -955,7 +1009,9 @@ forward another owner's native offers. The same application can drag between
 surfaces on its private display. The source needs the exact serial and origin
 of a delivered pointer press on the presented application. Native data-device
 peers negotiate their own MIME types. For each admitted receive request the
-host relays bytes from a source socket to the receiver's pipe or socket. Each
+host relays bytes from a source socket to the receiver's pipe or stream socket.
+Devices, eventfds, memfds, regular files, read-only pipes and datagram or
+sequenced-packet sockets are refused without taking a writer slot. Each
 display allows four issued drag writers independently of its selection jobs.
 Each relay stages at most 16 KiB and stops after one second without progress.
 A completed drop can drain while another drag starts in the same focus scope.
@@ -966,7 +1022,19 @@ reports outstanding jobs, issued endpoints, host I/O descriptors, staged bytes
 and capacity refusals.
 The host presents the SHM drag icon with the cursor's 256-pixel and hotspot
 bounds. Losing the active pane cancels the grab and its pending offer.
-Cross-pane and OS drag-and-drop are unavailable. Data-control globals are absent.
+An embedder can carry a client drag into another display. While this display's
+client drags, `drag_mime_types` reports its types, at most 16 of up to 256 bytes.
+The other display's `drop_target` names its presented root even when unfocused,
+and `begin_foreign_drag` presents a host drag there offering those types as a
+copy. Carried motion and the left-button release are admitted without focus;
+nothing else is. `foreign_drag` reports the accepted type, the drop and its end.
+Before the source's drag ends, `read_drag` and `poll_drag_read` read the accepted
+type from the source, at most 1 MiB within one second. `supply_foreign_drag` then
+serves those bytes to at most four of the target client's receivers, each with
+the same descriptor admission and a one-second deadline. `cancel_foreign_drag`
+withdraws an undropped offer, as does revocation. The source sees its drag
+cancelled, so it never deletes data because of a carried drop. OS drag-and-drop
+is unavailable. Data-control globals are absent.
 
 A provider created with `gui_host::clipboard::Host::with_file_lists` can bridge
 `text/uri-list` on the ordinary clipboard. Primary selection remains text-only.
@@ -1054,8 +1122,7 @@ deadline as text. Both directions cap PNG bytes at 1 MiB. Up to two background
 workers normalize copies using the 8192-pixel dimension and 32 MiB decoded
 image limits. Primary selection remains text-only.
 
-Cross-pane and OS drag-and-drop, explicit DMA-BUF synchronization, full
-protocol-object/resource quotas, physical desktop acceptance, and a direct
+OS drag-and-drop, full protocol-object/resource quotas, physical desktop acceptance, and a direct
 seat/display backend remain later milestones.
 
 ## Trusted linked applications

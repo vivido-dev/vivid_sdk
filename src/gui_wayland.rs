@@ -9,8 +9,10 @@
 mod clipboard;
 mod cursor;
 mod damage;
+mod direct;
 mod dispatch;
 mod dmabuf;
+mod foreign_drag;
 mod popups;
 mod readback;
 mod resources;
@@ -27,6 +29,8 @@ pub use cursor::{CursorImage, CursorSurface, MAX_CURSOR_DIMENSION, MAX_CURSOR_HO
 pub use damage::FrameDamage;
 #[doc(inline)]
 pub use dispatch::DispatchControl;
+#[doc(inline)]
+pub use foreign_drag::{ForeignDrag, MAX_DRAG_BYTES, MAX_DRAG_TYPES};
 #[doc(inline)]
 pub use readback::ReadbackStats;
 #[doc(inline)]
@@ -116,7 +120,16 @@ pub struct Frame {
     /// Surface-local aspect and dimensions for painting and pointer coordinates.
     pub logical_size: [u32; 2],
     /// Packed premultiplied RGBA pixels.
+    ///
+    /// When [`Frame::direct`] is set these are zeros and must not be shown.
     pub rgba: Arc<[u8]>,
+    /// The root's client DMA-BUF, when direct presentation is enabled and the
+    /// root is the only surface, mapped one-to-one. Damage is then full.
+    ///
+    /// Render it by copying it on the GPU, then drop every reference once that
+    /// copy has retired. The host releases the client's buffer only after a newer
+    /// commit replaced it and no delivery references it any longer.
+    pub direct: Option<Arc<vivid_gpu_share::dmabuf::client::OwnedClientBuffer>>,
 }
 impl Frame {
     /// Returns physical RGBA damage relative to an exact previous delivery.
@@ -184,6 +197,7 @@ pub struct WaylandHost {
     )>,
     last_delivery: Option<(Target, u64)>,
     origin: Instant,
+    drag_read: Option<foreign_drag::Read>,
 }
 
 impl fmt::Debug for WaylandHost {
@@ -274,6 +288,7 @@ impl WaylandHost {
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         let display = Display::new().map_err(io::Error::other)?;
         let state = state::State::new(&display.handle(), width, height)?;
+        let origin = state.origin;
         Ok(Self {
             display,
             listener,
@@ -295,7 +310,8 @@ impl WaylandHost {
             presented: None,
             pending: None,
             last_delivery: None,
-            origin: Instant::now(),
+            origin,
+            drag_read: None,
         })
     }
 
@@ -317,6 +333,46 @@ impl WaylandHost {
         let node = dmabufs.render_node();
         self.state.dmabufs = Some(dmabufs);
         Ok(node)
+    }
+
+    /// Presents a lone DMA-BUF root through [`Frame::direct`] instead of host pixels.
+    ///
+    /// Requires [`Self::enable_dmabuf`]. Disabling reads any held buffer back
+    /// into the ordinary poster first and retires an unacknowledged delivery,
+    /// answering its frame callbacks. Returns whether direct presentation is on.
+    ///
+    /// # Errors
+    /// Returns the readback failure when disabling cannot read the held buffer.
+    pub fn set_direct_presentation(&mut self, enabled: bool) -> io::Result<bool> {
+        let enabled = enabled && self.state.dmabufs.is_some();
+        if !enabled && self.state.direct.enabled {
+            self.state.materialize_direct()?;
+            // An embedder that could not render a direct delivery never
+            // acknowledges it. Retire it so the read-back poster follows at once.
+            if let Some((_, _, callbacks)) = self.pending.take() {
+                let time = self.origin.elapsed().as_millis() as u32;
+                for callback in callbacks {
+                    callback.done(time);
+                }
+            }
+        }
+        self.state.direct.enabled = enabled;
+        self.state.dirty = true;
+        Ok(enabled)
+    }
+
+    /// Simulates loss of the DMA-BUF import device for recovery tests.
+    ///
+    /// The next DMA-BUF commit reopens the device and re-imports its buffer.
+    #[cfg(feature = "gpu-share-testing")]
+    pub fn simulate_dmabuf_device_loss(&mut self) -> bool {
+        match &mut self.state.dmabufs {
+            Some(dmabufs) => {
+                dmabufs.simulate_device_loss();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Returns the absolute socket path for the child's `WAYLAND_DISPLAY`.
@@ -497,6 +553,8 @@ impl WaylandHost {
             &self.display.handle(),
             self.clients.iter().map(|c| &c.client),
         );
+        self.state.direct.poll();
+        self.state.foreign.poll();
         self.state.refresh();
         self.state.check_window_gesture();
         self.display.flush_clients().map_err(io::Error::other)?;
@@ -626,7 +684,17 @@ impl WaylandHost {
     /// # Errors
     /// Returns an error for malformed key codes, geometry, or scroll magnitude.
     pub fn input(&mut self, target: Target, event: Input) -> io::Result<bool> {
-        if !self.active || self.cancelled() {
+        // A drag carried in from another display moves and drops without focus.
+        let carried = self.state.foreign.active()
+            && matches!(
+                event,
+                Input::Motion { .. }
+                    | Input::Button {
+                        code: 0x110,
+                        pressed: false
+                    }
+            );
+        if (!self.active && !carried) || self.cancelled() {
             return Ok(false);
         }
         let current = self.presented == Some(target) && self.state.target() == Some(target);
@@ -838,6 +906,8 @@ impl WaylandHost {
         pointer.frame(&mut self.state);
     }
     fn revoke(&mut self) {
+        // Losing input withdraws a carried drag instead of dropping it.
+        self.cancel_foreign_drag();
         self.state.windows.press = None;
         let time = self.origin.elapsed().as_millis() as u32;
         let pointer = self.state.seat.get_pointer().expect("pointer");

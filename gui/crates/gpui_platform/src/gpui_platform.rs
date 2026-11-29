@@ -3,7 +3,7 @@
 
 pub use gpui::Platform;
 #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
-pub use gpui_linux::DmabufSurface;
+pub use gpui_linux::{ClientDmabufSurface, ClientTextures, DmabufSurface, gui_render_node};
 
 #[cfg(target_family = "wasm")]
 pub use gpui_web::WebBackendPreference;

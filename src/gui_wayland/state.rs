@@ -4,8 +4,8 @@
 use super::*;
 use smithay::{
     backend::renderer::pixman::PixmanRenderer,
-    delegate_compositor, delegate_dmabuf, delegate_output, delegate_seat, delegate_shm,
-    delegate_viewporter, delegate_xdg_shell,
+    delegate_compositor, delegate_dmabuf, delegate_drm_syncobj, delegate_output, delegate_seat,
+    delegate_shm, delegate_viewporter, delegate_xdg_shell,
     input::{Seat, SeatHandler, SeatState, pointer::CursorImageStatus},
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::wayland_server::{
@@ -24,6 +24,7 @@ use smithay::{
             CompositorState, SurfaceAttributes, with_states,
         },
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        drm_syncobj::{DrmSyncobjHandler, DrmSyncobjState},
         output::OutputHandler,
         shell::xdg::{
             Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler,
@@ -109,6 +110,8 @@ impl ClientData for ClientState {
 }
 
 pub(super) struct State {
+    /// Clock shared with the host for frame callback timestamps.
+    pub(super) origin: Instant,
     pub(super) cursor: super::cursor::Cursor,
     pub(super) scales: super::scale::Scales,
     pub(super) readback_stats: ReadbackStats,
@@ -142,6 +145,12 @@ pub(super) struct State {
     surfaces: usize,
     renderer: PixmanRenderer,
     pub(super) dmabufs: Option<super::dmabuf::Dmabufs>,
+    pub(super) direct: super::direct::Direct,
+    /// Source of this display's active client drag, readable by another display.
+    pub(super) drag_source:
+        Option<smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource>,
+    /// A drag carried into this display from another.
+    pub(super) foreign: super::foreign_drag::Foreign,
     output: Output,
 }
 
@@ -269,6 +278,10 @@ impl State {
         ViewporterState::new::<Self>(display);
         super::scale::Scales::register(display);
         Ok(Self {
+            origin: Instant::now(),
+            direct: Default::default(),
+            drag_source: None,
+            foreign: Default::default(),
             cursor: super::cursor::Cursor::default(),
             scales: super::scale::Scales::default(),
             readback_stats: ReadbackStats::default(),
@@ -388,16 +401,23 @@ impl State {
             .last_frame
             .take()
             .filter(|frame| frame.target == target);
-        let composed = self
-            .windows
-            .layouts(root.wl_surface(), &self.scene)
-            .and_then(|windows| {
-                self.popups
-                    .reconcile(&self.scene, root.wl_surface(), &windows)?;
-                self.popups
-                    .layouts(&self.scene, root.wl_surface(), &windows)
+        let root = root.clone();
+        let mut composed = self.compose(root.wl_surface(), previous);
+        // A held root buffer is presented directly only when composition reused
+        // its placeholder unchanged. Anything else needs the client's pixels.
+        if self.direct.holds(root.wl_surface())
+            && !composed.as_ref().is_ok_and(|composed| {
+                composed.as_ref().is_some_and(|(frame, _)| {
+                    self.scene
+                        .frame(root.wl_surface())
+                        .is_some_and(|base| Arc::ptr_eq(&base.rgba, &frame.rgba))
+                })
             })
-            .and_then(|layers| self.scene.compose(root.wl_surface(), &layers, previous));
+        {
+            composed = self
+                .materialize_direct()
+                .and_then(|()| self.compose(root.wl_surface(), None));
+        }
         match composed {
             Ok(Some((mut frame, changed))) => {
                 if changed {
@@ -414,6 +434,13 @@ impl State {
                 };
                 self.logical_size = frame.logical_size;
                 self.last_frame = Some(frame.clone());
+                // Only the delivery references the client buffer, so dropping it
+                // lets the host release the buffer once it is superseded.
+                if self.direct.holds(root.wl_surface()) {
+                    frame.direct = self.direct.delivery();
+                    self.readback_stats.direct_frames =
+                        self.readback_stats.direct_frames.saturating_add(1);
+                }
                 // Multiple dispatches can compose while the last delivery awaits
                 // presentation. The next delivery includes every intervening change.
                 if let Some((target, damage)) = pending {
@@ -440,6 +467,19 @@ impl State {
                 self.scene.clear_rendered();
             }
         }
+    }
+    fn compose(
+        &mut self,
+        root: &WlSurface,
+        previous: Option<Frame>,
+    ) -> io::Result<Option<(Frame, bool)>> {
+        self.windows
+            .layouts(root, &self.scene)
+            .and_then(|windows| {
+                self.popups.reconcile(&self.scene, root, &windows)?;
+                self.popups.layouts(&self.scene, root, &windows)
+            })
+            .and_then(|layers| self.scene.compose(root, &layers, previous))
     }
     pub(super) fn resize(&mut self, width: u32, height: u32, scale_120: u32) -> io::Result<()> {
         let physical = super::scale::physical(width, height, scale_120)?;
@@ -478,7 +518,32 @@ impl State {
         }
         Ok(())
     }
-    fn read_buffer(
+    /// Answers the frame callbacks of a commit whose content was discarded.
+    ///
+    /// A client that waits for these before drawing again would otherwise
+    /// never draw the frame that acknowledges the outstanding configure.
+    fn discard_callbacks(&self, callbacks: Vec<wl_callback::WlCallback>) {
+        let time = self.origin.elapsed().as_millis() as u32;
+        for callback in callbacks {
+            callback.done(time);
+        }
+    }
+    /// Releases a buffer and signals its explicit release point, if any.
+    fn release_buffer(&mut self, surface: &WlSurface, buffer: &wl_buffer::WlBuffer) {
+        buffer.release();
+        if let Some(dmabufs) = &self.dmabufs {
+            dmabufs.signal_release(surface);
+        }
+    }
+    /// The target identity of the current root and geometry.
+    pub(super) fn current_target(&self) -> Target {
+        Target {
+            host: self.identity,
+            root: self.root_serial,
+            geometry: self.geometry,
+        }
+    }
+    pub(super) fn read_buffer(
         &mut self,
         surface: &WlSurface,
         buffer: &wl_buffer::WlBuffer,
@@ -489,7 +554,7 @@ impl State {
     ) -> io::Result<(Frame, super::readback::Layout)> {
         let dmabuf = self
             .dmabufs
-            .as_ref()
+            .as_mut()
             .and_then(|dmabufs| dmabufs.size(buffer));
         let is_dmabuf = dmabuf.is_some();
         let layout = match dmabuf {
@@ -568,6 +633,7 @@ impl State {
                 height: layout.height,
                 logical_size: layout.mapping.logical,
                 rgba,
+                direct: None,
             },
             layout,
         ))
@@ -576,6 +642,7 @@ impl State {
 
 impl BufferHandler for State {
     fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
+        self.direct_buffer_destroyed(buffer);
         if let Some(dmabufs) = &mut self.dmabufs {
             dmabufs.destroyed(buffer);
         }
@@ -600,6 +667,11 @@ impl DmabufHandler for State {
             Some(dmabufs) => dmabufs.imported(&dmabuf, notifier),
             None => notifier.failed(),
         }
+    }
+}
+impl DrmSyncobjHandler for State {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.dmabufs.as_mut()?.syncobj.as_mut()
     }
 }
 impl ShmHandler for State {
@@ -669,6 +741,7 @@ impl CompositorHandler for State {
             self.cursor_image(&self.seat.clone(), CursorImageStatus::default_named());
         }
         self.surfaces = self.surfaces.saturating_sub(1);
+        self.leave_direct(surface);
         let rendered = self.scene.has_tree(surface);
         self.scene.remove(surface);
         self.dirty |= rendered;
@@ -706,8 +779,9 @@ impl CompositorHandler for State {
             )
         {
             if let Some(BufferAssignment::NewBuffer(buffer)) = buffer {
-                buffer.release();
+                self.release_buffer(surface, &buffer);
             }
+            self.discard_callbacks(callbacks);
             self.dirty = true;
             return;
         }
@@ -715,8 +789,9 @@ impl CompositorHandler for State {
         let secondary = window.is_some();
         if (root && !self.configured || window.is_some_and(|w| !w.configured)) && !removed {
             if let Some(BufferAssignment::NewBuffer(buffer)) = buffer {
-                buffer.release();
+                self.release_buffer(surface, &buffer);
             }
+            self.discard_callbacks(callbacks);
             return;
         }
         if self.scene.callbacks(surface, callbacks).is_err() {
@@ -737,26 +812,56 @@ impl CompositorHandler for State {
         });
         match buffer {
             Some(BufferAssignment::NewBuffer(buffer)) => {
-                let frame = if offset_ok {
-                    self.read_buffer(surface, &buffer, scale, transform, &damage, single_commit)
+                let direct = if root && offset_ok {
+                    self.direct_poster(surface, &buffer, scale, transform)
                 } else {
-                    Err(invalid("unsupported hosted surface offset"))
+                    Ok(None)
                 };
-                buffer.release();
-                match frame {
-                    Ok((frame, layout)) => {
-                        if secondary && self.scene.frame(surface).is_none() {
-                            self.windows.activate(surface.clone());
-                        }
+                match direct {
+                    Ok(Some((frame, layout, owned))) => {
+                        self.hold_direct(surface, buffer, owned, scale, transform);
                         self.scene.update(surface, Some(frame), Some(layout));
                     }
-                    Err(_) => surface.post_error(
-                        wl_surface::Error::InvalidSize,
-                        "unsupported or oversized hosted SHM buffer",
-                    ),
+                    Ok(None) => {
+                        self.leave_direct(surface);
+                        let frame = if offset_ok {
+                            self.read_buffer(
+                                surface,
+                                &buffer,
+                                scale,
+                                transform,
+                                &damage,
+                                single_commit,
+                            )
+                        } else {
+                            Err(invalid("unsupported hosted surface offset"))
+                        };
+                        self.release_buffer(surface, &buffer);
+                        match frame {
+                            Ok((frame, layout)) => {
+                                if secondary && self.scene.frame(surface).is_none() {
+                                    self.windows.activate(surface.clone());
+                                }
+                                self.scene.update(surface, Some(frame), Some(layout));
+                            }
+                            Err(_) => surface.post_error(
+                                wl_surface::Error::InvalidSize,
+                                "unsupported or oversized hosted SHM buffer",
+                            ),
+                        }
+                    }
+                    Err(_) => {
+                        self.leave_direct(surface);
+                        self.release_buffer(surface, &buffer);
+                        surface.post_error(
+                            wl_surface::Error::InvalidSize,
+                            "unsupported or oversized hosted DMA-BUF",
+                        );
+                    }
                 }
             }
             Some(BufferAssignment::Removed) => {
+                self.leave_direct(surface);
                 self.retire_window_gesture(surface);
                 self.scene.update(surface, None, None);
                 if root {
@@ -792,6 +897,13 @@ impl CompositorHandler for State {
                 }
             }
             None => {
+                // A remap of a directly presented root applies to its real pixels.
+                if self.direct.holds(surface) && self.materialize_direct().is_err() {
+                    surface.post_error(
+                        wl_surface::Error::InvalidSize,
+                        "unsupported or oversized hosted DMA-BUF",
+                    );
+                }
                 if !offset_ok || self.scene.remap(surface, scale, transform.into()).is_err() {
                     surface.post_error(
                         wl_surface::Error::InvalidSize,
@@ -1007,6 +1119,7 @@ delegate_compositor!(State);
 delegate_viewporter!(State);
 delegate_shm!(State);
 delegate_dmabuf!(State);
+delegate_drm_syncobj!(State);
 delegate_xdg_shell!(State);
 delegate_seat!(State);
 impl OutputHandler for State {}
