@@ -20,6 +20,7 @@ pub(crate) struct Playback {
     held: bool,
     started: bool,
     synchronized: bool,
+    positioned_paused: bool,
     ever_played: bool,
     stopped: bool,
     drain_ceiling: Option<i64>,
@@ -47,6 +48,7 @@ impl Playback {
             held: false,
             started: false,
             synchronized: false,
+            positioned_paused: false,
             ever_played: false,
             stopped: false,
             drain_ceiling: None,
@@ -61,6 +63,9 @@ impl Playback {
         }
     }
     pub fn clock(&self, now: Instant) -> i64 {
+        if self.positioned_paused {
+            return self.start;
+        }
         #[cfg(feature = "vector-audio")]
         if let Some(master) = self.master {
             return master.pts;
@@ -83,8 +88,13 @@ impl Playback {
         self.frozen = self.start;
         self.minimum = request.minimum_buffer_us;
         self.synchronized = request.start_policy == 2;
+        self.positioned_paused = request.start_policy == 3;
+        #[cfg(feature = "vector-audio")]
+        if self.positioned_paused {
+            self.master = None;
+        }
         self.running = None;
-        self.requested = true;
+        self.requested = !self.positioned_paused;
         self.started = false;
         self.ever_played = true;
         self.stopped = false;
@@ -182,6 +192,9 @@ impl Playback {
     }
     #[cfg(feature = "vector-audio")]
     fn update_master(&mut self, clock: Option<native_audio::Clock>, now: Instant) {
+        if self.positioned_paused {
+            return;
+        }
         if let Some(clock) = clock.filter(|c| !c.ended) {
             self.started |= clock.started;
             self.master = Some(clock);
@@ -265,7 +278,10 @@ impl Playback {
         self.ever_played
     }
     pub fn prime_allowed(&self) -> bool {
-        self.synchronized && !self.requested && !self.started && !self.stopped
+        (self.synchronized || self.positioned_paused)
+            && !self.requested
+            && !self.started
+            && !self.stopped
     }
 }
 
@@ -277,7 +293,7 @@ pub(crate) fn validate_play(track: &TrackEntry, request: PlayRequest) -> io::Res
         return Err(invalid("PLAY requires a timed video track"));
     }
     if track.video_playback.is_some()
-        && (!matches!(request.start_policy, 1 | 2)
+        && (!matches!(request.start_policy, 1..=3)
             || (request.hold_serial.is_some() && request.start_policy != 2)
             || request.maximum_latency_us > track.configuration.maximum_latency_us
             || request.start_pts_us == i64::MIN
@@ -613,7 +629,8 @@ pub(crate) fn tick(state: &mut State) {
             track.native_video = Some(frame);
             changed = true;
         }
-        let end = drained
+        let end = !p.positioned_paused
+            && drained
             && p.queue.is_empty()
             && p.last_end
                 .is_none_or(|end| p.ever_played && p.clock(now) >= end)

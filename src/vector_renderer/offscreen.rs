@@ -74,6 +74,8 @@ pub struct Offscreen {
     cache: Cache,
     failed: Arc<AtomicBool>,
     pending: Option<Readback>,
+    // Only a completed, unmapped buffer from this renderer can be reused.
+    readback_buffer: Option<wgpu::Buffer>,
     rendering: Option<Rendering>,
     retained_metrics: RenderMetrics,
     ready: Option<Pixels>,
@@ -102,6 +104,7 @@ impl Offscreen {
             renderer: Some(renderer),
             cache: Cache::default(),
             pending: None,
+            readback_buffer: None,
             rendering: None,
             retained_metrics: RenderMetrics::default(),
             ready: None,
@@ -165,6 +168,7 @@ impl Offscreen {
             cache: Cache::default(),
             failed,
             pending: None,
+            readback_buffer: None,
             rendering: None,
             retained_metrics: RenderMetrics::default(),
             ready: None,
@@ -302,12 +306,18 @@ impl Offscreen {
             .target
             .as_ref()
             .ok_or_else(|| io::Error::other("native vector target is absent"))?;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vivid.vector.readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let buffer = self
+            .readback_buffer
+            .take()
+            .filter(|buffer| buffer.size() == size)
+            .unwrap_or_else(|| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("vivid.vector.readback"),
+                    size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            });
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -460,6 +470,8 @@ impl Offscreen {
         readback.buffer.unmap();
         if result.is_err() {
             self.failed.store(true, Ordering::Release);
+        } else {
+            self.readback_buffer = Some(readback.buffer);
         }
         result.map(Some)
     }
@@ -655,8 +667,16 @@ mod tests {
             extra_bytes: 0,
         });
         drawing.submission.revision = 2;
-        assert!(gpu.render(&[drawing], 64, 64).unwrap());
+        assert!(gpu.render(std::slice::from_ref(&drawing), 64, 64).unwrap());
         check(&read(&mut gpu), [48, 96, 144, 255]);
+
+        // A resize crosses the row-alignment boundary and must replace the
+        // completed buffer while still returning the same scene pixels.
+        assert!(gpu.render(&[drawing], 96, 64).unwrap());
+        let resized = read(&mut gpu);
+        assert_eq!((resized.width, resized.height), (96, 64));
+        check(&resized, [48, 96, 144, 255]);
+        assert_eq!(&resized.rgba[70 * 4..71 * 4], &[0; 4]);
     }
 
     #[test]

@@ -125,6 +125,10 @@ static TABLE: &[(&str, ConstantValue)] = &[
     ("PROFILE_LIVE_MEDIA", Text(LIVE_MEDIA)),
     ("PROFILE_TIMED_MEDIA", Text(TIMED_MEDIA)),
     (
+        "PROFILE_TIMED_MEDIA_PAUSED",
+        Text(vivid_protocol::registry::TIMED_MEDIA_PAUSED),
+    ),
+    (
         "PROFILE_TIMED_MEDIA_SYNC",
         Text(vivid_protocol::registry::TIMED_MEDIA_SYNC),
     ),

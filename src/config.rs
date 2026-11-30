@@ -289,6 +289,7 @@ impl Default for ProducerConfig {
             optional_profiles: vec![
                 LIVE_MEDIA.into(),
                 OBSERVABILITY.into(),
+                vivid_protocol::registry::TIMED_MEDIA_PAUSED.into(),
                 vivid_protocol::registry::TIMED_MEDIA_SYNC.into(),
                 TIMED_MEDIA.into(),
             ],

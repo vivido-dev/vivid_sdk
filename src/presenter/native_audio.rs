@@ -326,7 +326,7 @@ fn validate_play(track: &TrackEntry, request: PlayRequest) -> io::Result<()> {
     }
     if track.state.lost
         || track.configuration.mode != TrackMode::Timed
-        || !matches!(request.start_policy, 1 | 2)
+        || !matches!(request.start_policy, 1..=3)
         || (request.hold_serial.is_some() && request.start_policy != 2)
         || request.start_pts_us == i64::MIN
         || request.minimum_buffer_us > RING_DURATION_US
@@ -341,6 +341,9 @@ fn validate_play(track: &TrackEntry, request: PlayRequest) -> io::Result<()> {
     if let Some(binding) = &track.native_audio
         && let Some(output) = lock(&binding.control.output).as_ref()
     {
+        if request.start_policy == 3 && output.paused_clock().is_none() {
+            return Err(invalid("native audio must be paused before positioning"));
+        }
         output.validate_timed_queue(request.start_pts_us, request.minimum_buffer_us)?;
     }
     Ok(())

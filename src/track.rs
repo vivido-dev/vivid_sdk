@@ -806,6 +806,14 @@ impl Session {
                 "timed-media-sync-v1 was not accepted; update the presenter",
             ));
         }
+        if options.start_policy == StartPolicy::Paused
+            && !self.supports(vivid_protocol::registry::TIMED_MEDIA_PAUSED)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "timed-media-paused-v1 was not accepted",
+            ));
+        }
         let state = lock(&track.inner, "track")?.clone();
         ensure_live_track(&state)?;
         if state.configuration.mode != TrackMode::Timed {

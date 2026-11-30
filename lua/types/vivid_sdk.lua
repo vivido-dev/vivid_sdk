@@ -27,6 +27,7 @@
 ---@field PROFILE_CANVAS_SURFACE string
 ---@field PROFILE_LIVE_MEDIA string
 ---@field PROFILE_TIMED_MEDIA string
+---@field PROFILE_TIMED_MEDIA_PAUSED string
 ---@field PROFILE_TIMED_MEDIA_SYNC string
 ---@field PROFILE_AUDIO_GAIN string
 ---@field PROFILE_AUDIO_INPUT string

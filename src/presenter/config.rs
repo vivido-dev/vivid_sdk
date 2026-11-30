@@ -217,6 +217,7 @@ impl PresenterConfig {
                 registry::LIVE_MEDIA.into(),
                 registry::OBSERVABILITY.into(),
                 registry::TERMINAL_SURFACE.into(),
+                registry::TIMED_MEDIA_PAUSED.into(),
                 registry::TIMED_MEDIA_SYNC.into(),
                 registry::TIMED_MEDIA.into(),
             ],

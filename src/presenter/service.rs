@@ -6542,6 +6542,11 @@ fn dispatch_control_for_connection(
                     .accepted_profiles
                     .contains(registry::TIMED_MEDIA_SYNC)
             });
+            let paused_supported = state.sessions.get(&session_id).is_some_and(|session| {
+                session
+                    .accepted_profiles
+                    .contains(registry::TIMED_MEDIA_PAUSED)
+            });
             let mut linked_play = None;
             let mut linked_pause = false;
             let mut retire_deliveries = false;
@@ -6574,17 +6579,40 @@ fn dispatch_control_for_connection(
                             .optional_u64(11)
                             .map_err(|_| ControlError::bad("invalid hold serial"))?,
                     };
+                    let positioned_paused = request.start_policy == 3;
                     if request.minimum_buffer_us > request.maximum_latency_us
                         || request.rate_32_32 != 1_i64 << 32
                         || request.late_policy != 1
                         || request.loop_count != 0
                         || !(request.start_policy == 1
-                            || (sync_supported && request.start_policy == 2))
+                            || (sync_supported && request.start_policy == 2)
+                            || (paused_supported
+                                && positioned_paused
+                                && request.minimum_buffer_us == 0
+                                && request.start_pts_us != i64::MIN))
                         || request.hold_serial == Some(0)
                         || (request.hold_serial.is_some() && request.start_policy != 2)
                         || required_u64(&map, 10)? != track.state.channel_generation.get()
                     {
                         return Err(ControlError::state("PLAY policy or generation is invalid"));
+                    }
+                    if positioned_paused {
+                        let slots = &state.surfaces[&key.surface].active_slots;
+                        if track.configuration.mode != TrackMode::Timed
+                            || track.state.lost
+                            || !slots.values().any(|id| *id == key.track)
+                            || slots.values().any(|id| {
+                                state
+                                    .tracks
+                                    .get(&TrackKey {
+                                        surface: key.surface,
+                                        track: *id,
+                                    })
+                                    .is_some_and(|member| member.playing)
+                            })
+                        {
+                            return Err(ControlError::state("PLAY needs a paused timed group"));
+                        }
                     }
                     #[cfg(any(feature = "vector-audio", feature = "vector-video"))]
                     native_hold::validate_play(&state, key.surface, request).map_err(|_| {
@@ -6602,7 +6630,7 @@ fn dispatch_control_for_connection(
                     })?;
                     let track = state.tracks.get_mut(&key).expect("validated PLAY target");
                     track.outer_position = None;
-                    track.playing = true;
+                    track.playing = !positioned_paused;
                     track.play_request = request;
                     track.hold_pause_decoder = None;
                     let clock_started = request.start_policy == 1;
@@ -6678,6 +6706,7 @@ fn dispatch_control_for_connection(
                 }
                 _ => unreachable!(),
             }
+            let positioning_paused = linked_play.is_some_and(|request| request.start_policy == 3);
             if linked_play.is_some() || linked_pause {
                 let active_tracks = state
                     .surfaces
@@ -6694,8 +6723,20 @@ fn dispatch_control_for_connection(
                     };
                     track.outer_position = None;
                     if let Some(request) = linked_play {
-                        track.playing = true;
+                        track.playing = !positioning_paused;
                         track.play_request = request;
+                        if positioning_paused {
+                            track.outer_position = Some(super::BridgePositionSnapshot {
+                                decoder_reset_serial: track.decoder_reset_serial,
+                                playing: false,
+                                start_pts_us: request.start_pts_us,
+                                state: 3,
+                                clock_pts_us: Some(request.start_pts_us),
+                                decoded_pts_us: 0,
+                                presented_pts_us: 0,
+                                presentation_id: 0,
+                            });
+                        }
                         let clock_started = request.start_policy == 1;
                         #[cfg(feature = "vector-audio")]
                         let clock_started = clock_started && track.audio_reservation.is_none();
@@ -6715,7 +6756,7 @@ fn dispatch_control_for_connection(
                 && !native_hold::intent(
                     &mut state,
                     key.surface,
-                    linked_play.is_some(),
+                    linked_play.is_some() && !positioning_paused,
                     linked_play.is_some(),
                 )
             {
@@ -6729,7 +6770,7 @@ fn dispatch_control_for_connection(
             native_video::control(&mut state, key, record.record_type, linked_play)
                 .map_err(|_| ControlError::state("native video playback control failed"))?;
             #[cfg(any(feature = "vector-audio", feature = "vector-video"))]
-            if linked_play.is_some() {
+            if linked_play.is_some() && !positioning_paused {
                 native_hold::arm_play(&mut state, key.surface);
             }
             if retire_deliveries {
@@ -6742,7 +6783,7 @@ fn dispatch_control_for_connection(
                     .and_then(|surface| surface.hold.as_mut())
             {
                 if linked_play.is_some() {
-                    hold.playing_intent = true;
+                    hold.playing_intent = !positioning_paused;
                     // An explicit reposition wins over feedback from the old pause operation.
                     if hold.held {
                         hold.position = None;
