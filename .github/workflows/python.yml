@@ -16,11 +16,11 @@ jobs:
         with:
           submodules: recursive
           path: vivid_sdk
-      # The SDK uses borrowed raster encoding and file-drop withdrawal from this revision.
+      # The SDK uses the typed terminal input records from this protocol revision.
       - uses: actions/checkout@v4
         with:
           repository: vivido-dev/vivid_protocol
-          ref: c5e967364aa964396905a2e2651442ef2adc6e04
+          ref: 79103a5aa0d3d3b64176e0a34a3ee33bcef65c91
           path: vivid_protocol
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -65,7 +65,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vivido-dev/vivid_protocol
-          ref: c5e967364aa964396905a2e2651442ef2adc6e04
+          ref: 79103a5aa0d3d3b64176e0a34a3ee33bcef65c91
           path: vivid_protocol
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v6
@@ -148,7 +148,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vivido-dev/vivid_protocol
-          ref: c5e967364aa964396905a2e2651442ef2adc6e04
+          ref: 79103a5aa0d3d3b64176e0a34a3ee33bcef65c91
           path: vivid_protocol
       - name: Build all three wheels at the published libc floor
         run: |
