@@ -31,7 +31,7 @@ fn invalid(message: &'static str) -> io::Error {
 
 fn reserve(count: &AtomicUsize, limit: usize) -> io::Result<()> {
     count
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < limit).then_some(n + 1)
         })
         .map(|_| ())

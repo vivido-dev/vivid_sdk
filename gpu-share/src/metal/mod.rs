@@ -80,7 +80,7 @@ impl Budget {
     fn acquire(&self) -> io::Result<SharedPermit> {
         self.0
             .allocated
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 (used < self.0.limit).then_some(used + 1)
             })
             .map_err(|_| {
@@ -252,7 +252,7 @@ impl Pool {
             let aggregate = self.budget.acquire()?;
             self.local
                 .allocated
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     (used < self.local.limit).then_some(used + 1)
                 })
                 .map_err(|_| {
@@ -426,7 +426,7 @@ impl Pool {
         let id = self
             .local
             .serial
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
             .map_err(|_| invalid("shared frame identity exhausted"))?;
         let raw = CVMetalTextureGetTexture(&storage.allocation().texture)
             .ok_or_else(|| invalid("shared Metal texture unavailable"))?;

@@ -354,7 +354,7 @@ impl Capacity {
 
     fn reserve(self: &Arc<Self>) -> io::Result<Permit> {
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < self.limit).then_some(n + 1)
             })
             .map_err(|_| {
