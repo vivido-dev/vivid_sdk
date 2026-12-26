@@ -56,6 +56,10 @@ impl Drop for Permit {
 }
 
 struct Reading {
+    // Flush submits CopyResource but does not finish it. Keep the opened
+    // D3D11 source alive through the copy fence, even after ticket retirement.
+    // A destination's own final-draw fence has no imported source.
+    _source: Option<ID3D11Texture2D>,
     until: u64,
     fence: ID3D11Fence,
     device: ID3D11Device,
@@ -462,6 +466,7 @@ impl Dx12FramePool {
                 .lock()
                 .expect("GPU retirement mutex")
                 .push(Reading {
+                    _source: Some(source.clone()),
                     until: 1,
                     fence: done.clone(),
                     device: device.clone(),

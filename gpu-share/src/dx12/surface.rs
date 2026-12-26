@@ -51,6 +51,7 @@ impl Destination {
                 context: device.GetImmediateContext()?.cast()?,
                 budget: pool.budget.clone(),
                 retirement: Some(Reading {
+                    _source: None,
                     fence: fence.ok_or_else(|| io::Error::other("missing GUI draw fence"))?,
                     until: 0,
                     device: device.clone(),

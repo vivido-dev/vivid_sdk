@@ -135,8 +135,12 @@ fn verify_pixels(
                 .iter()
                 .all(|p| *p == pixel)
         });
+        let first = *mapped.pData.cast::<[u8; 4]>();
         context.Unmap(&staging, 0);
-        assert!(matches, "consumer sampled the wrong producer or revision");
+        assert!(
+            matches,
+            "wrong pixels for size {size}, expected {pixel:?}, first {first:?}"
+        );
     }
     Ok(())
 }
@@ -369,6 +373,35 @@ fn gui_draw_retires_old_destination_and_falls_back_only_for_replaced_device()
         std::thread::yield_now();
     }
     assert_eq!(budget.allocated(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows DX12 and D3D11.4 on one adapter"]
+fn late_gui_import_preserves_resized_pixels_after_producer_poll()
+-> Result<(), Box<dyn std::error::Error>> {
+    let instance = dx12_instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let gui = gui_device(&adapter)?;
+    let budget = Dx12FrameBudget::new(4)?;
+    let mut owner = Dx12FramePool::new(2, budget.clone())?;
+    let peer = Dx12FramePool::new(2, budget)?;
+    for i in 0..24 {
+        let size = if i % 2 == 0 { 800 } else { 920 };
+        let pixel = [40, 220, i, 255];
+        let src = source(&device, &queue, size, pixel);
+        owner = owner.next_generation();
+        let mut pending = owner.begin_copy(&device, &queue, &src)?;
+        let other = [220, 40, i, 255];
+        let mut live = peer.begin_copy(&device, &queue, &source(&device, &queue, 7, other))?;
+        device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(GPU_TIMEOUT),
+        })?;
+        verify_pixels(&gui, &import(&peer, &mut live, &gui)?, 7, other)?;
+        verify_pixels(&gui, &import(&owner, &mut pending, &gui)?, size, pixel)?;
+    }
     Ok(())
 }
 
