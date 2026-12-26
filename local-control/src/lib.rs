@@ -318,7 +318,7 @@ mod platform {
     use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
+        CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA,
         ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
         ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
         WAIT_TIMEOUT,
@@ -416,12 +416,19 @@ mod platform {
                             if let Err(error) =
                                 complete_io(connected.raw(), &overlapped, &mut transferred, timeout)
                             {
-                                // SAFETY: The connect operation has retired; reset
-                                // this owned handle before the next attempt.
-                                unsafe { DisconnectNamedPipe(connected.raw()) };
+                                // A client can connect after cancellation completes.
+                                // Preserve it for the next ConnectNamedPipe, which
+                                // reports ERROR_PIPE_CONNECTED in that case.
                                 *slot = Some(connected);
                                 return Err(error);
                             }
+                        }
+                        ERROR_NO_DATA => {
+                            // SAFETY: The previous client already closed before
+                            // accept. No new client can attach until this reset.
+                            unsafe { DisconnectNamedPipe(connected.raw()) };
+                            *slot = Some(connected);
+                            return Err(io::ErrorKind::Interrupted.into());
                         }
                         _ => {
                             *slot = Some(connected);

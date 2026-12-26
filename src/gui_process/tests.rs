@@ -87,7 +87,6 @@ fn captured_state_roundtrips_its_validated_envelope() {
 }
 
 #[test]
-#[cfg(unix)]
 fn final_reply_remains_readable_after_peer_eof() {
     let (mut writer, mut reader) = LocalStream::pair().unwrap();
     write_message(
@@ -133,7 +132,6 @@ fn connect_methods(host: &Host, methods: Vec<Method<String>>) -> LocalStream {
 }
 
 #[test]
-#[cfg(unix)]
 fn oversized_and_slow_fragmented_frames_fail_with_bounded_work() {
     let (mut writer, mut reader) = LocalStream::pair().unwrap();
     writer
@@ -344,7 +342,6 @@ fn invalid_method_registrations_do_not_become_ready() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn expired_grant_cannot_run_at_a_later_model_turn() {
     let (mut host, stream) = LocalStream::pair().unwrap();

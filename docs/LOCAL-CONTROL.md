@@ -47,5 +47,9 @@ lease, media channel or display receipt.
 The native crate's real-stream tests cover accepted ownership, byte transfer,
 private socket mode, existing-endpoint refusal, reusable timed accepts, read
 timeout and clone shutdown. Run them from `local-control/` with the normal
-format/test/Clippy checks. Windows-specific code and tests also cross-compile;
-native Windows execution remains required before claiming platform acceptance.
+format/test/Clippy checks. The Windows x64 suite also races a zero-timeout
+accept loop against successive clients. A cancelled accept leaves a late
+connection available to the next poll. If the client already closed, the
+listener resets the pipe instance and reports an interrupted accept.
+The native suite passed on Windows x64 with same-user clients. Cross-user
+and remote-client acceptance still require separate client identities.

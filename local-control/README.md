@@ -10,5 +10,5 @@ pairs. Applications own their framing, request limits, lifecycle and endpoint
 cleanup. See the SDK's [local-control guide](../docs/LOCAL-CONTROL.md).
 
 Run `cargo fmt --all --check`, `cargo test --all-targets` and strict Clippy from
-this directory. Windows-specific code and tests can also be checked with
-`--target x86_64-pc-windows-msvc`; execution on native Windows is a separate gate.
+this directory. Run the polling and cancellation tests on native Windows.
+The [local-control guide](../docs/LOCAL-CONTROL.md) describes the x64 coverage.
