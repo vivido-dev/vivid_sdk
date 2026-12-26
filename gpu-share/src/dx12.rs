@@ -121,6 +121,9 @@ pub struct Dx12FramePool {
 
 /// An immutable resource and a private one-shot producer fence. Neither NT handle leaves the crate.
 pub struct Dx12PendingFrame {
+    /// Optional fixture marker and timing sink for the successful GUI import.
+    #[cfg(feature = "test-util")]
+    pub import_probe: Option<(u16, fn(u16))>,
     generation: Arc<()>,
     texture: OwnedHandle,
     fence: OwnedHandle,
@@ -338,6 +341,8 @@ impl Dx12FramePool {
         // at the ExecuteCommandLists boundary, ready for the next D3D11 reader.
         unsafe { native_queue.Signal(&producer_fence, 1)? };
         Ok(Dx12PendingFrame {
+            #[cfg(feature = "test-util")]
+            import_probe: None,
             generation: self.generation.clone(),
             texture,
             fence,

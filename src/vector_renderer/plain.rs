@@ -120,12 +120,18 @@ impl MarkPlan {
         transform: Affine,
         offset: usize,
         center: f32,
-        baseline: f32,
+        line: &parley::layout::LineMetrics,
         color: Color,
     ) {
         if let Some(repair) = self.marks.get(&offset) {
             for (group, brush) in &repair.groups {
-                group.paint(scene, transform, center, baseline, brush.unwrap_or(color));
+                group.paint(
+                    scene,
+                    transform,
+                    center,
+                    group.line_baseline(line),
+                    brush.unwrap_or(color),
+                );
             }
         }
     }
@@ -206,7 +212,7 @@ impl Plain {
                         transform,
                         cluster.text_range().start,
                         x + cluster.advance() / 2.,
-                        line.metrics().baseline,
+                        line.metrics(),
                         color,
                     );
                     x += cluster.advance();
@@ -278,7 +284,7 @@ fn is_selector(ch: char) -> bool {
     CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(ch) && is_mark(ch)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", windows)))]
 mod tests {
     use super::*;
     use crate::vector_renderer::{compile, text::FontSystem};

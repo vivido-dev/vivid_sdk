@@ -276,6 +276,10 @@ impl Dx12Surface {
             if let Some(ticket) = &mut state.pending {
                 // SAFETY: exclusively using this GUI device's immediate context.
                 if unsafe { self.pool.try_import(ticket, &dest.texture)? } {
+                    #[cfg(feature = "test-util")]
+                    if let Some((id, record)) = ticket.import_probe.take() {
+                        record(id);
+                    }
                     state.pending = None;
                     dest.ready = true;
                 }

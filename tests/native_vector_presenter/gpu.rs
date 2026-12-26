@@ -268,20 +268,20 @@ fn native_gpu_preserves_reserved_pixels_and_same_id_peer_after_owner_retirement(
 }
 
 #[test]
-#[cfg(target_os = "macos")]
-#[ignore = "requires native Mac fonts and Metal readback"]
+#[cfg(any(target_os = "macos", windows))]
+#[ignore = "requires native emoji and fallback fonts and GPU readback"]
 fn plain_vector_emoji_renders_both_fallback_marks_without_moving_following_text() {
     check_vector_marks(false);
 }
 
 #[test]
-#[cfg(target_os = "macos")]
-#[ignore = "requires native Mac fonts and Metal readback"]
+#[cfg(any(target_os = "macos", windows))]
+#[ignore = "requires native emoji and fallback fonts and GPU readback"]
 fn retained_vector_marks_preserve_split_span_colors_and_following_text() {
     check_vector_marks(true);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn check_vector_marks(retained: bool) {
     use vivid_protocol::overlay::wire::text::styled::{StyledText, TextRun, TextStyle};
     use vivid_sdk::OverlayWindowOptions;

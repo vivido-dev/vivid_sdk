@@ -139,7 +139,7 @@ pub(super) fn paint_prepared(
                             Affine::IDENTITY,
                             offset,
                             x + cluster.advance() / 2.,
-                            line.metrics().baseline,
+                            line.metrics(),
                             color(style.style.color),
                         );
                     }

@@ -454,7 +454,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn styled_marks_keep_source_ranges_wrap_and_ellipsis_style() {
         use vivid_protocol::overlay::wire::text::styled::TextRun;

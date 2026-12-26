@@ -18,6 +18,7 @@ pub struct MarkLayout {
     size: f32,
     coords: Vec<i16>,
     glyphs: Vec<Glyph>,
+    vertical_ink: Option<(f32, f32)>,
 }
 
 /// Resolves all missing marks in a cluster using the caller's font policy.
@@ -131,16 +132,23 @@ fn shape_marks<B: parley::Brush, L: Borrow<Layout<B>>>(
         LocationRef::new(bytemuck::cast_slice(run.run().normalized_coords())),
     );
     let ink = glyphs.iter().try_fold(
-        (f32::INFINITY, f32::NEG_INFINITY),
-        |(left, right), glyph| {
+        (
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ),
+        |(left, right, top, bottom), glyph| {
             let bounds = metrics.bounds(GlyphId::new(glyph.id))?;
             Some((
                 left.min(glyph.x + bounds.x_min),
                 right.max(glyph.x + bounds.x_max),
+                top.min(glyph.y - bounds.y_max),
+                bottom.max(glyph.y - bounds.y_min),
             ))
         },
     );
-    if let Some((left, right)) = ink {
+    if let Some((left, right, ..)) = ink {
         let center = (left + right) / 2.0;
         if center.abs() > anchor.advance / 2.0 {
             for glyph in &mut glyphs {
@@ -153,10 +161,24 @@ fn shape_marks<B: parley::Brush, L: Borrow<Layout<B>>>(
         size: run.run().font_size(),
         coords: bytemuck::cast_slice(run.run().normalized_coords()).to_vec(),
         glyphs,
+        vertical_ink: ink.map(|(_, _, top, bottom)| (top, bottom)),
     })
 }
 
 impl MarkLayout {
+    // A fallback face's anchor can put an entire accent above the measured
+    // line. Keep the group together inside the clip without moving the base.
+    pub(super) fn line_baseline(&self, line: &parley::layout::LineMetrics) -> f32 {
+        if let Some((top, bottom)) = self.vertical_ink {
+            let min = line.block_min_coord - top;
+            let max = line.block_max_coord - bottom;
+            if min <= max {
+                return line.baseline.clamp(min, max);
+            }
+        }
+        line.baseline
+    }
+
     /// Draws the marks at the supplied base center and baseline.
     pub fn paint(
         &self,
