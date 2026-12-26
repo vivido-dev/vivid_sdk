@@ -412,7 +412,7 @@ fn native_document_edits_require_the_original_editor_revision_and_remain_owner_s
 }
 
 #[test]
-fn document_edits_wait_for_repaint_context_and_cannot_cross_editor_or_visibility_replacement() {
+fn typed_text_follows_repaint_while_document_offsets_wait_for_the_displayed_context() {
     use vivid_sdk::presenter::VectorDocumentEdit;
     let (presenter, mut host) = fixture();
     let first = connect(&presenter);
@@ -432,9 +432,36 @@ fn document_edits_wait_for_repaint_context_and_cannot_cross_editor_or_visibility
     };
     assert_eq!(
         host.dispatch_document(&target, &edit).unwrap(),
-        Result::Deferred
+        Result::Delivered { text: true }
     );
-    assert!(!drain(&first).iter().any(|e| matches!(e, Event::Text(_))));
+    let followed = document_event(&first);
+    assert_eq!(followed.commit.as_deref(), Some("queued"));
+    assert_eq!(
+        followed.scene_revision, 2,
+        "text must name the displayed scene"
+    );
+    for absolute in [
+        VectorDocumentEdit {
+            replacement: Some(1..7),
+            ..edit.clone()
+        },
+        VectorDocumentEdit {
+            commit: None,
+            selection: Some((1, 1)),
+            ..edit.clone()
+        },
+        // Typing cannot overtake the selection it was typed after.
+        edit.clone(),
+    ] {
+        assert_eq!(
+            host.dispatch_document(&target, &absolute).unwrap(),
+            Result::Deferred
+        );
+    }
+    assert!(!matches!(
+        first.wait_event(Duration::from_millis(20)).unwrap(),
+        Some(OverlayLaneEvent::EditorEdit(_))
+    ));
     let mut next = document_context();
     next.editor = 2;
     set_context(&mut host, &a, 2, Some(next.clone())).unwrap();
@@ -454,6 +481,19 @@ fn document_edits_wait_for_repaint_context_and_cannot_cross_editor_or_visibility
         first.wait_event(Duration::from_millis(20)).unwrap(),
         Some(OverlayLaneEvent::EditorEdit(_))
     ));
+    // A replaced track is a new source, not a repaint of the same editor.
+    let submission = a.replace_track(scene(HitRole::Input)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while a.reconcile().unwrap().accepted_revision != submission.revision() {
+        assert!(Instant::now() < deadline, "replaced track was not accepted");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let replaced = display(&mut host, 1);
+    let replaced = host.text_target(&replaced).unwrap();
+    assert_eq!(
+        host.dispatch_document(&replaced, &current).unwrap(),
+        Result::Rejected
+    );
     host.set_visible(1, false).unwrap();
     host.set_visible(1, true).unwrap();
     display(&mut host, 1);
@@ -538,9 +578,13 @@ fn saturated_document_input_revokes_only_its_original_pane() {
         commit: Some("x".into()),
         ..Default::default()
     };
+    let waiting = VectorDocumentEdit {
+        replacement: Some(1..7),
+        ..edit.clone()
+    };
     for _ in 0..64 {
         assert_eq!(
-            host.dispatch_document(&target, &edit).unwrap(),
+            host.dispatch_document(&target, &waiting).unwrap(),
             Result::Deferred
         );
     }

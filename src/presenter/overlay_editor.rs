@@ -32,6 +32,13 @@ pub(crate) struct Stamp {
     lane: u64,
     editor: u64,
 }
+/// Reports whether an edit names no document offsets.
+///
+/// Such input follows a repaint of the same editor. A range or selection must
+/// wait for the context of the displayed scene.
+fn selection_relative(edit: &Edit) -> bool {
+    edit.replacement.is_none() && edit.selection.is_none()
+}
 impl Overlays {
     pub(crate) fn document_host_available(&self) -> bool {
         #[cfg(feature = "vector-render")]
@@ -158,8 +165,8 @@ impl Overlays {
             .ok()?;
         self.editor_context(id)?;
         let slot = self.editors.0.get(&id)?;
-        // Repaint preserves this editor authority. The edit's mapped scene is
-        // still checked against the current displayed submission at delivery.
+        // Repaint preserves this editor authority. An edit with document offsets
+        // is still checked against the displayed submission at delivery.
         Some(Stamp {
             address: slot.submission.address,
             track: slot.submission.track_id,
@@ -188,20 +195,22 @@ impl Overlays {
         let Some(context) = self.editor_context(id) else {
             return false;
         };
+        let (Some(slot), Some(displayed)) = (self.editors.0.get(&id), self.displayed.get(&id))
+        else {
+            return false;
+        };
+        let current =
+            displayed.revision == edit.scene_revision && slot.submission == displayed.submission;
         if !self.document_relay
             || edit.validate_context(&context).is_err()
-            || self.displayed.get(&id).is_none_or(|displayed| {
-                displayed.submission.address != edit.address
-                    || displayed.revision != edit.scene_revision
-                    || self
-                        .editors
-                        .0
-                        .get(&id)
-                        .is_none_or(|slot| slot.submission != displayed.submission)
-            })
+            || displayed.submission.address != edit.address
+            || edit.scene_revision > displayed.revision
+            || !(current || selection_relative(edit))
         {
             return false;
         }
+        let mut edit = edit.clone();
+        edit.scene_revision = displayed.revision;
         let Ok(payload) = edit.payload() else {
             return false;
         };
@@ -234,7 +243,9 @@ impl Overlays {
         }
         let slot = self.editors.0.get(&id)?;
         let displayed = self.displayed.get(&id)?;
-        if !self.native_window_ready(id) || slot.submission != displayed.submission {
+        if !self.native_window_ready(id)
+            || (slot.submission != displayed.submission && !selection_relative(&edit))
+        {
             return None;
         }
         edit.scene_revision = displayed.revision;

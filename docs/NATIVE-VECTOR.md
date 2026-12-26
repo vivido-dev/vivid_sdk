@@ -563,8 +563,9 @@ Re-enabling it or changing sensitivity requires a newer editor incarnation.
 Advance the nonzero `editor` incarnation on field switches and external document
 or selection changes. Ordered native edits retain it and advance `revision` when
 they change text/selection. An unchanged revision must publish identical context.
-Republish after each displayed repaint; queries retain the previous snapshot
-while edits wait for that scene's context. The presenter retains at most 64
+Republish after each displayed repaint; queries retain the previous snapshot.
+Typing and composition continue under it, and only edits with a replacement range
+or document selection wait for that scene's context. The presenter retains at most 64
 contexts separately from drawing/layout budgets.
 
 `VectorEditorState::document` exposes the bounded local snapshot under the same
