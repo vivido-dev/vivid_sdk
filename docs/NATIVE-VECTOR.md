@@ -691,6 +691,14 @@ total reservation sizes. Probes observe current budget
 availability; they do not reserve it. Native codec reference memory, transform
 tables and other library-internal allocations are additional memory.
 
+With `testing`, `VirtualVivid::timed_video_memory_for_test` reports counters
+for a presenter with exactly one timed video track. The track's reservation
+keeps its high-water marks across channel changes. Retained slots include the
+timed queue. The live count measures retained slots plus a returning decode
+batch before those pictures move into the queue. The presenter charge is a
+snapshot of all live native reservations. GPU allocations and process memory
+require separate measurements.
+
 Each channel performs native decode and color conversion on its own existing
 media worker, outside presenter/GUI locks. Its decoder uses one native thread,
 bounded reordered batches, no RGBA recycling and FFmpeg's native pixel bound.
@@ -781,15 +789,26 @@ Decoded timed pictures retain individual PTS and durations in a bounded queue.
 The first picture may serve as a pre-PLAY preview and establish output-ready.
 PLAY maps its exact start PTS to clock start when the minimum buffered horizon
 exists, or completed EOS drain proves that no more pre-roll can arrive. An
-initial future picture does not rebase the clock. Pre-target media is discarded;
-only due pictures become render candidates, and obsolete due pictures coalesce
-under the late policy. PAUSE freezes the clock and retains the current picture.
+initial future picture does not rebase the clock. Pre-target media is discarded.
+Ordinary `prepare` uses due pictures and obsolete due pictures coalesce under
+the late policy. PAUSE freezes the clock and retains the current picture.
 Resuming at that frozen position preserves its remaining duration. FLUSH clears
 the queue and decoder state, pauses, and requires a new-epoch key unit. Channel
 replacement, owner retirement and surface/reset changes fence queued output.
 A greater media epoch also clears queued and delayed codec output and returns
 timed playback to idle until another PLAY. Delayed pictures keep the surface
 generation of their original packet rather than that of a later decoding call.
+
+With both `vector-audio` and `vector-video`, a host displaying a single
+audio-clocked raster without overlays can use `next_video_raster` to warm a
+private renderer cache for the next queued picture within 50 ms. Never
+display this cache entry directly. Match its complete drawing and dimensions
+to a prepared frame. `prepare_for_display` accepts a display horizon of up to
+one 30 Hz interval (33,333 µs) so a host can submit the picture in time for
+that refresh. Neither operation consumes the queued picture. The active
+audio clock must actually select that picture before `presented` can accept
+the GUI callback. Skipping a picture leaves its forecast without a
+presentation ID. The two-frame reservation limit still applies.
 
 FLUSH replies independently of media-connection order. A structurally valid old
 packet still unread at that point is rejected with nonfatal `STALE_EPOCH` on its

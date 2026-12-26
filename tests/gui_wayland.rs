@@ -19,7 +19,6 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-#[cfg(feature = "gui-process")]
 /// Reads a `WAYLAND_DEBUG` trace in libwayland 1.23's `interface#id` form.
 ///
 /// libwayland 1.22 and earlier print `interface@id`; both are normalized.
@@ -36,6 +35,7 @@ fn read_trace(path: &std::path::Path) -> String {
     }
     out
 }
+#[cfg(feature = "gui-process")]
 #[path = "support/gui_wayland_model.rs"]
 mod model;
 #[path = "support/gui_wayland_reuse.rs"]

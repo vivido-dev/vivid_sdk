@@ -46,6 +46,8 @@ pub use service::native_vector::{
     VectorEditorState, VectorFrame, VectorImeEdit, VectorInputEvent, VectorInputResult,
     VectorInputTarget, VectorTextTarget,
 };
+#[cfg(all(feature = "testing", feature = "vector-video"))]
+pub use service::native_video::TimedVideoMemory;
 #[doc(inline)]
 pub use service::overlay_actions::{
     OverlayActionRequest, OverlayActionRoute, OverlayActionWindow, OverlayInputEpoch,

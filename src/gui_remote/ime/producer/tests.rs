@@ -166,6 +166,7 @@ fn producer(input: &Injection) -> Producer {
     state.bound.lock().unwrap().tag = input.guard.current_tag().map(binding);
     Producer {
         state,
+        region: windows::Region::FULL,
         configured: true,
         accessible_tree: None,
         target: None,
@@ -255,6 +256,32 @@ fn queue(producer: &Producer, edit: Edit, end: Instant) {
         end,
     });
 }
+#[test]
+fn secondary_editor_reports_caret_in_canvas_coordinates() {
+    use crate::gui::{Bounds, point, px, size};
+    let mut cx = TestAppContext::single();
+    let handle = cx.add_window(|window, cx| {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        Field {
+            focus,
+            reports: Default::default(),
+        }
+    });
+    let input = input();
+    let mut producer = producer(&input);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        let bounds = Bounds::new(point(px(20.), px(10.)), size(px(40.), px(20.)));
+        producer.set_region(windows::Region::new(bounds, [80., 80.]), window);
+        producer.pump(&input, window, cx).unwrap();
+        let bound = producer.state.bound.lock().unwrap();
+        let caret = bound.snapshot.as_ref().unwrap().0.caret.unwrap();
+        assert_eq!(caret, [0.25, 0.125, 0.5, 0.25]);
+    })
+    .unwrap();
+}
+
 #[test]
 fn queued_native_edits_recheck_revocation_and_expiry_without_cancelling_a_peer() {
     let mut cx = TestAppContext::single();

@@ -32,6 +32,8 @@ pub(crate) struct Playback {
     pub reported: Option<(u64, u64)>,
     #[cfg(feature = "vector-audio")]
     master: Option<native_audio::Clock>,
+    #[cfg(feature = "vector-audio")]
+    projection: Option<(u64, Arc<std::sync::OnceLock<u64>>)>,
 }
 impl Playback {
     pub fn new(capacity: usize) -> Self {
@@ -60,6 +62,8 @@ impl Playback {
             reported: None,
             #[cfg(feature = "vector-audio")]
             master: None,
+            #[cfg(feature = "vector-audio")]
+            projection: None,
         }
     }
     pub fn clock(&self, now: Instant) -> i64 {
@@ -83,6 +87,10 @@ impl Playback {
             .serial
             .checked_add(1)
             .ok_or_else(|| invalid("video playback serial exhausted"))?;
+        #[cfg(feature = "vector-audio")]
+        {
+            self.projection = None;
+        }
         self.start = request.start_pts_us;
         self.origin = self.start;
         self.frozen = self.start;
@@ -108,6 +116,10 @@ impl Playback {
         Ok(())
     }
     pub fn pause(&mut self, now: Instant) {
+        #[cfg(feature = "vector-audio")]
+        {
+            self.projection = None;
+        }
         self.frozen = self.clock(now);
         self.running = None;
         self.requested = false;
@@ -121,6 +133,10 @@ impl Playback {
         self.origin = self.frozen;
         self.running = None;
         self.held = held;
+        #[cfg(feature = "vector-audio")]
+        {
+            self.projection = None;
+        }
     }
     pub fn push(&mut self, frame: Frame) {
         self.decoded = Some(frame.pts);
@@ -201,6 +217,7 @@ impl Playback {
             return;
         }
         if let Some(old) = self.master.take() {
+            self.projection = None;
             // Loss or a shorter audio stream relinquishes clock authority.
             // Continue video from its last admitted audio position, never from
             // the original PLAY or the first queued picture.
@@ -230,6 +247,52 @@ impl Playback {
             }
         }
         latest
+    }
+    #[cfg(feature = "vector-audio")]
+    pub(super) fn next_for_cache(&self) -> Option<&Frame> {
+        self.running?;
+        let clock = self
+            .master
+            .filter(|c| c.started && c.playing && !c.paused && !c.ended)?;
+        let (_, next) = self.queue.first_key_value()?;
+        // Only warm a nearby successor. A paused/held master or a gap must
+        // not turn future media into an unbounded render workload.
+        let lead = next.pts.checked_sub(clock.pts)?;
+        (1..=50_000).contains(&lead).then_some(next)
+    }
+    #[cfg(feature = "vector-audio")]
+    pub(crate) fn project_next(
+        &mut self,
+        horizon: Duration,
+    ) -> Option<(Frame, Arc<std::sync::OnceLock<u64>>)> {
+        let next = self.next_for_cache()?;
+        let clock = self.master?.pts;
+        let lead = next.pts.checked_sub(clock)?;
+        if Duration::from_micros(lead.try_into().ok()?) > horizon.min(Duration::from_secs(1) / 30) {
+            return None;
+        }
+        let mut frame = next.clone();
+        frame.play = self.serial;
+        #[cfg(feature = "testing")]
+        {
+            frame.selected = Some((Instant::now(), clock));
+        }
+        if self
+            .projection
+            .as_ref()
+            .is_none_or(|(id, _)| *id != frame.id)
+        {
+            self.projection = Some((frame.id, Arc::default()));
+        }
+        Some((frame, self.projection.as_ref()?.1.clone()))
+    }
+    #[cfg(feature = "vector-audio")]
+    fn resolve_projection(&mut self, queued_id: u64, selected_id: u64) {
+        if let Some((queued, proof)) = self.projection.take()
+            && queued == queued_id
+        {
+            let _ = proof.set(selected_id);
+        }
     }
     pub fn pre_roll_full(&self) -> bool {
         self.requested
@@ -620,6 +683,10 @@ pub(crate) fn tick(state: &mut State) {
                 continue;
             };
             track.native_frame_serial = id;
+            // Only the picture actually chosen by the audio clock receives
+            // an ID. A skipped projection can never complete a receipt.
+            #[cfg(feature = "vector-audio")]
+            p.resolve_projection(frame.id, id);
             #[cfg(feature = "testing")]
             {
                 frame.selected = Some((now, p.clock(now)));
@@ -901,6 +968,95 @@ mod tests {
         assert_eq!(p.take_due(now).unwrap().pts, 40_000);
         assert_eq!(p.clock(now + Duration::from_secs(3600)), 45_000);
         assert!(p.take_due(now + Duration::from_secs(3600)).is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "vector-audio")]
+    fn warming_neither_consumes_a_picture_nor_advances_the_master() {
+        let now = Instant::now();
+        let mut p = Playback::new(3);
+        p.push(frame(0, 40_000, 1));
+        p.push(frame(40_000, 80_000, 2));
+        p.push(frame(160_000, 200_000, 3));
+        p.play(request(0, 0)).unwrap();
+        let mut clock = native_audio::Clock {
+            pts: 10_000,
+            started: true,
+            playing: true,
+            paused: false,
+            ended: false,
+        };
+        p.update_master(Some(clock), now);
+        assert!(p.start_if_ready(now, false, None));
+        assert!(p.next_for_cache().is_none(), "already due");
+        assert_eq!(p.take_due(now).unwrap().pts, 0);
+        let warmed = p.next_for_cache().unwrap().image.clone();
+        assert_eq!(p.queue.len(), 2);
+        assert_eq!(p.presentation_id, 0);
+        assert_eq!(p.clock(now), 10_000);
+        assert!(p.take_due(now).is_none());
+        p.set_held(true, now);
+        assert!(p.next_for_cache().is_none());
+        p.set_held(false, now);
+        assert!(p.start_if_ready(now, false, None));
+        clock.pts = 40_000;
+        p.update_master(Some(clock), now);
+        assert!(Arc::ptr_eq(&warmed, &p.take_due(now).unwrap().image));
+        assert!(p.next_for_cache().is_none(), "long gap");
+        clock.pts = 119_000;
+        p.update_master(Some(clock), now);
+        assert!(p.next_for_cache().is_some());
+        p.pause(now);
+        assert!(p.next_for_cache().is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "vector-audio")]
+    fn display_deadlines_require_selection_on_the_original_clock() {
+        let now = Instant::now();
+        let clock = |pts| {
+            Some(native_audio::Clock {
+                pts,
+                started: true,
+                playing: true,
+                paused: false,
+                ended: false,
+            })
+        };
+        let start = || {
+            let mut p = Playback::new(3);
+            p.push(frame(40_000, 80_000, 1));
+            p.push(frame(80_000, 120_000, 2));
+            p.play(request(0, 0)).unwrap();
+            p.update_master(clock(5_000), now);
+            assert!(p.start_if_ready(now, false, None));
+            assert!(p.project_next(Duration::MAX).is_none(), "lead is capped");
+            p.update_master(clock(10_000), now);
+            assert!(p.project_next(Duration::from_micros(29_999)).is_none());
+            p
+        };
+        let lead = Duration::from_millis(30);
+        let mut owner = start();
+        let mut peer = start();
+        let (_, old) = owner.project_next(lead).unwrap();
+        let (_, other) = peer.project_next(lead).unwrap();
+        assert!(!Arc::ptr_eq(&old, &other));
+        assert!(owner.take_due(now).is_none());
+        assert!(old.get().is_none());
+        assert!(Arc::ptr_eq(&other, &peer.project_next(lead).unwrap().1));
+        owner.pause(now);
+        owner.resolve_projection(1, 3);
+        assert!(old.get().is_none());
+        peer.update_master(clock(40_000), now);
+        let due = peer.take_due(now).unwrap();
+        peer.resolve_projection(due.id, 3);
+        assert_eq!(other.get(), Some(&3));
+        let mut late = start();
+        let (_, skipped) = late.project_next(lead).unwrap();
+        late.update_master(clock(80_000), now);
+        let newer = late.take_due(now).unwrap();
+        late.resolve_projection(newer.id, 4);
+        assert!(skipped.get().is_none());
     }
 
     #[test]

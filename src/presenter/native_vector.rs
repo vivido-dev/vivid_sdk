@@ -543,7 +543,24 @@ impl NativeVectorHost {
     /// panes whose metrics have not been installed. At most two frames per pane
     /// may remain outstanding; drop obsolete upload/presentation receipts.
     pub fn prepare(&mut self, pane: PaneId, scale: f64) -> io::Result<VectorFrame> {
-        self.prepare_inner(pane, scale, None)
+        self.prepare_inner(pane, scale, None, Duration::ZERO)
+    }
+
+    /// Prepares a single audio-clocked picture for an upcoming display refresh.
+    /// A forecast is limited to 33.333 ms. All other compositions use ordinary
+    /// preparation. The actual clock must select the picture before the host
+    /// can acknowledge it. An early or skipped receipt returns `false`.
+    ///
+    /// # Errors
+    /// Uses the same bounds and reservations as [Self::prepare].
+    #[cfg(all(feature = "vector-video", feature = "vector-audio"))]
+    pub fn prepare_for_display(
+        &mut self,
+        pane: PaneId,
+        scale: f64,
+        horizon: Duration,
+    ) -> io::Result<VectorFrame> {
+        self.prepare_inner(pane, scale, None, horizon)
     }
 
     fn prepare_inner(
@@ -551,6 +568,7 @@ impl NativeVectorHost {
         pane: PaneId,
         scale: f64,
         retained: Option<(&VectorFrame, &[SurfaceIdentity])>,
+        _horizon: Duration,
     ) -> io::Result<VectorFrame> {
         if !scale.is_finite() || scale <= 0. || scale > 8. {
             return Err(invalid("invalid native vector scale"));
@@ -696,7 +714,7 @@ impl NativeVectorHost {
             .checked_add(1)
             .ok_or_else(|| invalid("native frame serial exhausted"))?;
         let (raster_entries, rasters) = self.prepare_rasters(rasters, scale)?;
-        let frame = Arc::new(FrameData {
+        let frame = FrameData {
             presenter: identity,
             host: Arc::downgrade(&self.alive),
             pane,
@@ -712,7 +730,16 @@ impl NativeVectorHost {
             drawings,
             raster_entries,
             rasters,
-        });
+        };
+        #[cfg(all(feature = "vector-video", feature = "vector-audio"))]
+        let frame = if !_horizon.is_zero() {
+            let mut frame = frame;
+            raster::project_next(&mut lock(&self.presenter.state), &mut frame, _horizon);
+            frame
+        } else {
+            frame
+        };
+        let frame = Arc::new(frame);
         self.frames.push(Arc::downgrade(&frame));
         self.presented.entry(pane).or_default();
         Ok(VectorFrame(frame))
@@ -737,8 +764,15 @@ impl NativeVectorHost {
         {
             return Err(invalid("foreign native presentation receipt"));
         }
-        // Retire revoked holds before presentation resets cancellation markers.
+        #[cfg(all(feature = "vector-video", feature = "vector-audio"))]
+        if frame.raster_entries.iter().any(raster::Entry::projected) {
+            super::native_video::tick(&mut state);
+            if !frame.raster_entries.iter().all(|e| e.proven(&state)) {
+                return Ok(false);
+            }
+        }
         // Same-owner focus changes may already have delivered their Cancel.
+        // Retire revoked holds before presentation resets cancellation markers.
         for owner in self.input.prune(&mut state) {
             flush_overlay_lane(&mut state, owner);
         }

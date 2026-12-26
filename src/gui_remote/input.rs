@@ -159,6 +159,13 @@ fn button(index: usize) -> MouseButton {
     }
 }
 
+fn canvas_point(x: u64, y: u64) -> gui::Point<gui::Pixels> {
+    point(
+        px((x as f64 / 4_294_967_296.) as f32),
+        px((y as f64 / 4_294_967_296.) as f32),
+    )
+}
+
 pub(super) struct Translator {
     held: [bool; 232],
     buttons: [bool; 5],
@@ -297,15 +304,18 @@ impl Translator {
                 );
             }
         }
+        self.clear_held();
+        window.dispatch_cancelled_input(
+            PlatformInput::ModifiersChanged(gui::ModifiersChangedEvent::default()),
+            cx,
+        );
+    }
+    pub(super) fn clear_held(&mut self) {
         self.caps_lock = false;
         self.held.fill(false);
         self.buttons.fill(false);
         self.repeat = Default::default();
         self.host_policy = None;
-        window.dispatch_cancelled_input(
-            PlatformInput::ModifiersChanged(gui::ModifiersChangedEvent::default()),
-            cx,
-        );
     }
     pub(super) fn apply(
         &mut self,
@@ -313,6 +323,17 @@ impl Translator {
         ime: Option<&ime::Producer>,
         window: &mut Window,
         cx: &mut App,
+    ) -> io::Result<()> {
+        self.apply_routed(injection, ime, window, cx, |_| false)
+    }
+
+    pub(super) fn apply_routed(
+        &mut self,
+        injection: &mut Injection,
+        ime: Option<&ime::Producer>,
+        window: &mut Window,
+        cx: &mut App,
+        mut redirect: impl FnMut(gui::Point<gui::Pixels>) -> bool,
     ) -> io::Result<()> {
         if injection.guard.is_expired(injection.now())
             || (injection.guard.grant().is_some()
@@ -408,6 +429,20 @@ impl Translator {
             {
                 continue;
             }
+            // Only an admitted press can change windows. Keep a drag on
+            // its original target until all of its buttons are up.
+            if let InputEvent::PointerButton {
+                x,
+                y,
+                pressed: true,
+                ..
+            } = &event
+                && !self.buttons.contains(&true)
+                && redirect(canvas_point(*x, *y))
+            {
+                injection.events.push_front(event);
+                return Ok(());
+            }
             match event {
                 InputEvent::Key { usage, pressed, .. } => {
                     let held = &mut self.held[usize::from(usage)];
@@ -447,10 +482,7 @@ impl Translator {
                     }
                 }
                 InputEvent::PointerMotion { x, y, .. } => {
-                    self.position = point(
-                        px((x as f64 / 4_294_967_296.) as f32),
-                        px((y as f64 / 4_294_967_296.) as f32),
-                    ) - self.origin;
+                    self.position = canvas_point(x, y) - self.origin;
                     window.dispatch_event(
                         PlatformInput::MouseMove(gui::MouseMoveEvent {
                             position: self.position,
@@ -467,10 +499,7 @@ impl Translator {
                     y,
                     ..
                 } => {
-                    self.position = point(
-                        px((x as f64 / 4_294_967_296.) as f32),
-                        px((y as f64 / 4_294_967_296.) as f32),
-                    ) - self.origin;
+                    self.position = canvas_point(x, y) - self.origin;
                     if self.buttons[usize::from(index)] == pressed {
                         continue;
                     }
@@ -500,10 +529,7 @@ impl Translator {
                     y,
                     ..
                 } => {
-                    self.position = point(
-                        px((x as f64 / 4_294_967_296.) as f32),
-                        px((y as f64 / 4_294_967_296.) as f32),
-                    ) - self.origin;
+                    self.position = canvas_point(x, y) - self.origin;
                     window.dispatch_event(
                         PlatformInput::Scroll(gui::ScrollEvent {
                             position: self.position,

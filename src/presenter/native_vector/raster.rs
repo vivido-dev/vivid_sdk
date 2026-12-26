@@ -270,6 +270,8 @@ impl Scope {
     }
 }
 pub(super) struct Entry {
+    #[cfg(all(feature = "vector-video", feature = "vector-audio"))]
+    proof: Option<Arc<std::sync::OnceLock<u64>>>,
     node: NodeKey,
     config: ProtocolSceneNode,
     scope: Scope,
@@ -279,8 +281,9 @@ impl VectorFrame {
     /// Returns scheduler selection and media timestamps for a single timed video receipt.
     ///
     /// Fields are selection time, scheduler clock PTS, frame PTS, epoch and
-    /// presentation ID. PTS values use microseconds. Multiple video entries
-    /// make this diagnostic ambiguous and return `None`.
+    /// presentation ID. A forecast records preparation time and the then-current
+    /// audio clock. Its ID is zero until the actual scheduler selects it.
+    /// PTS values use microseconds. Multiple video entries return `None`.
     pub fn single_video_selection_for_test(&self) -> Option<(Instant, i64, i64, u32, u64)> {
         let mut videos =
             self.0
@@ -293,7 +296,10 @@ impl VectorFrame {
                         epoch,
                         frame,
                         ..
-                    } => Some(selected.map(|(at, clock)| (at, clock, pts, epoch, frame))),
+                    } => Some(
+                        selected
+                            .map(|(at, clock)| (at, clock, pts, epoch, entry.display_id(frame))),
+                    ),
                     _ => None,
                 });
         let first = videos.next()??;
@@ -301,9 +307,128 @@ impl VectorFrame {
     }
 }
 
+#[cfg(feature = "vector-video")]
+impl VectorFrame {
+    /// Whether this frame is a single timed video picture with no overlays.
+    pub fn is_timed_video_picture(&self) -> bool {
+        self.drawings().is_empty()
+            && matches!(self.0.raster_entries.as_slice(),
+            [entry] if matches!(entry.scope.content, Content::Video { play, .. } if play != 0))
+    }
+}
+
+#[cfg(all(feature = "vector-video", feature = "vector-audio"))]
+impl NativeVectorHost {
+    /// Predicts a single upcoming audio-clocked raster for private GPU cache warming.
+    ///
+    /// The returned drawing borrows the queued picture's resource charge. It
+    /// must never be displayed directly. Prepare the actual frame when due,
+    /// then reuse pixels only on a complete renderer cache hit. This neither
+    /// advances playback nor reserves a presentation ID.
+    pub fn next_video_raster(&self, frame: &VectorFrame) -> Option<RasterDrawing> {
+        let [entry] = frame.0.raster_entries.as_slice() else {
+            return None;
+        };
+        if !frame.is_timed_video_picture()
+            || !Weak::ptr_eq(&frame.0.host, &Arc::downgrade(&self.alive))
+        {
+            return None;
+        }
+        let state = lock(&self.presenter.state);
+        if state.native_pane_hidden(frame.0.pane)
+            || !entry.current(&state)
+            || !entry.scope.image_current(&state)
+        {
+            return None;
+        }
+        let mut drawing = frame.rasters().first()?.clone();
+        drawing.image = super::super::native_video::next_for_cache(&state, entry.scope.source)?;
+        Some(drawing)
+    }
+}
+
+#[cfg(all(feature = "vector-video", feature = "vector-audio"))]
+pub(super) fn project_next(state: &mut State, frame: &mut FrameData, horizon: Duration) {
+    let [entry] = frame.raster_entries.as_mut_slice() else {
+        return;
+    };
+    if !frame.drawings.is_empty()
+        || !entry.current(state)
+        || !entry.scope.content_current(state)
+        || state.native_pane_hidden(frame.pane)
+    {
+        return;
+    }
+    let key = entry.scope.source;
+    let Some(image) = super::super::native_video::next_for_cache(state, key) else {
+        return;
+    };
+    let Some((next, proof)) = state
+        .tracks
+        .get_mut(&key)
+        .and_then(|t| t.video_playback.as_mut())
+        .and_then(|p| p.project_next(horizon))
+    else {
+        return;
+    };
+    let (width, height) = image.dimensions();
+    entry.scope.content = Content::Video {
+        epoch: next.epoch,
+        frame: next.id,
+        pts: next.pts,
+        reset: next.reset,
+        play: next.play,
+        width,
+        height,
+        #[cfg(feature = "testing")]
+        selected: next.selected,
+    };
+    entry.proof = Some(proof);
+    entry.scope.body = Body::Video(Arc::downgrade(&image));
+    frame.rasters[0].image = image;
+}
+
 impl Entry {
+    #[cfg(all(feature = "vector-video", feature = "vector-audio"))]
+    pub(super) fn projected(&self) -> bool {
+        self.proof.is_some()
+    }
+    #[cfg(all(feature = "vector-video", feature = "vector-audio"))]
+    pub(super) fn proven(&self, state: &State) -> bool {
+        self.proof
+            .as_ref()
+            .is_some_and(|proof| proof.get().is_some())
+            && self.current(state)
+    }
+    fn display_id(&self, id: u64) -> u64 {
+        #[cfg(all(feature = "vector-video", feature = "vector-audio"))]
+        if let Some(proof) = &self.proof {
+            return proof.get().copied().unwrap_or(0);
+        }
+        id
+    }
     pub(super) fn same(&self, other: &Self) -> bool {
-        self.node == other.node && self.config == other.config && self.scope.same(&other.scope)
+        if self.node != other.node || self.config != other.config {
+            return false;
+        }
+        #[cfg(all(feature = "vector-audio", feature = "vector-video"))]
+        if self.projected() || other.projected() {
+            // Compare a forecast and the later ordinary snapshot using the
+            // scheduler's actual presentation ID, independent of probe times.
+            let normalize = |entry: &Entry| {
+                let mut scope = entry.scope.clone();
+                if let Content::Video { frame, .. } = &mut scope.content {
+                    *frame = entry.display_id(*frame);
+                }
+                #[cfg(feature = "testing")]
+                if let Content::Video { selected, .. } = &mut scope.content {
+                    *selected = None;
+                }
+                scope
+            };
+            return normalize(self).same(&normalize(other));
+        }
+        self.scope.same(&other.scope)
     }
     fn current(&self, state: &State) -> bool {
         state
@@ -508,6 +633,8 @@ pub(super) fn snapshot(state: &State, pane: PaneId) -> Vec<Candidate> {
         };
         result.push(Candidate {
             entry: Entry {
+                #[cfg(all(feature = "vector-video", feature = "vector-audio"))]
+                proof: None,
                 node: *node,
                 config: config.node.clone(),
                 scope,
@@ -873,6 +1000,7 @@ pub(super) fn presented(state: &mut State, entries: &[Entry]) -> bool {
             .get_mut(&entry.scope.source)
             .expect("validated visual track");
         let (epoch, id) = entry.scope.content.presentation();
+        let id = entry.display_id(id);
         let presentation = (entry.scope.channel, epoch, id);
         #[cfg(feature = "vector-video")]
         if let Content::Video { pts, reset, .. } = entry.scope.content {

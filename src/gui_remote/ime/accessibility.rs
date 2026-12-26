@@ -197,6 +197,15 @@ impl fmt::Debug for AccessibilityTree {
     }
 }
 impl AccessibilityTree {
+    pub(super) fn in_region(mut self, region: super::windows::Region) -> Self {
+        if region != super::windows::Region::FULL {
+            for entry in &mut self.entries {
+                entry.bounds = entry.bounds.map(|rect| region.corners(rect));
+            }
+        }
+        self
+    }
+
     pub(super) fn capture(
         update: &TreeUpdate,
         viewport: [f32; 2],
@@ -577,6 +586,25 @@ mod tests {
         StatefulInteractiveElement as _, TestAppContext, Window,
     };
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn popup_bounds_are_clipped_locally_before_embedding_in_the_canvas() {
+        use crate::gui::{Bounds, point, px, size};
+        let mut root = Node::new(Role::Group);
+        root.set_bounds(Rect::new(-1., 5., 50., 30.));
+        let update = TreeUpdate {
+            nodes: vec![(NodeId(1), root)],
+            focus: NodeId(1),
+            tree: Some(gui::accesskit::Tree::new(NodeId(1))),
+            tree_id: gui::accesskit::TreeId::ROOT,
+        };
+        let bounds = Bounds::new(point(px(20.), px(10.)), size(px(40.), px(20.)));
+        let region = crate::gui_remote::windows::Region::new(bounds, [80., 80.]);
+        let tree = AccessibilityTree::capture(&update, [40., 20.], false)
+            .unwrap()
+            .in_region(region);
+        assert_eq!(tree.entries[0].bounds, Some([0.25, 0.1875, 0.75, 0.375]));
+    }
 
     #[test]
     fn a_modal_or_focused_password_descendant_suppresses_the_native_excerpt() {

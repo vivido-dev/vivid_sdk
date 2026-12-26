@@ -39,7 +39,7 @@ impl NativeVectorHost {
             previous,
             windows,
         )?;
-        self.prepare_inner(pane, scale, Some((previous, windows)))
+        self.prepare_inner(pane, scale, Some((previous, windows)), Duration::ZERO)
     }
 }
 

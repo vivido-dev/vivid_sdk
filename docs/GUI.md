@@ -224,15 +224,30 @@ starting GUI or transport workers. Remote GUI pacing can make observed intervals
 The local-process clipboard and native composition bridges are described below.
 In a native text field, character insertion comes from the host's input method;
 producer physical repeats do not synthesize duplicate text. Native text repeat
-still follows the input method/OS policy. Windows the remote application opens after its first, such as dialogs and popup
-menus, are drawn over the one published canvas in opening order: centered,
-cascading 24 logical pixels, resized to fit and clipped. The newest receives all
-input, with pointer positions translated into its own coordinates, and closing it
-returns input to the window beneath. Changing the input window releases held keys
-and buttons on the old one. At most eight such windows are composed. No Vivid wire
-record changes; accessibility and IME remain bound to the first window. Raster accessibility supports inspection, control actions and directed selection
-in opted-in text editors under the current input grant.
-Linked/native applications retain their native platform services.
+still follows the input method/OS policy.
+
+### Secondary raster windows
+
+The runner composites up to eight secondary windows into the application's
+single raster canvas. By default they are modal, centered and cascaded by
+24 logical pixels. The runner fits windows to the canvas and clips their pixels.
+
+For a popup or tool window, call
+`gui_remote::place_secondary_window(cx, child.into(), parent.window_handle(), offset, interaction)`
+immediately after opening the hidden child. The offset is a GPUI point in
+logical pixels relative to the parent. The runner clamps the result to the
+canvas and closes descendants when their parent closes. Choose
+`WindowInteraction::Modal` to block lower windows or
+`WindowInteraction::NonModal` to activate a visible window by pressing it.
+A drag stays with the original window until all buttons are up. Activation
+does not reorder layers. Keyboard input, pointer translation and the editor
+and accessibility observers follow the active window. The runner maps
+caret and accessibility bounds from that window into the shared canvas.
+Switching cancels held input and retires the old editor and pending
+accessibility actions.
+
+Placement is local to the producer. The host sees one surface and one input
+grant. Separate OS windows and separate host panes need another contract.
 
 ### Keyboard layout and repeat over SSH
 

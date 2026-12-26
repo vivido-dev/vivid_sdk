@@ -8,6 +8,7 @@ use crate::gui::{App, HostedTextContext, HostedTextEdit, HostedTextTarget, Windo
 
 pub(crate) struct Producer {
     state: Arc<State>,
+    region: windows::Region,
     configured: bool,
     accessible_tree: Option<std::rc::Rc<std::cell::RefCell<Option<Arc<AccessibilityTree>>>>>,
     target: Option<HostedTextTarget>,
@@ -79,6 +80,7 @@ impl Producer {
             Self {
                 state,
                 configured,
+                region: windows::Region::FULL,
                 accessible_tree: None,
                 target: None,
                 editor: 0,
@@ -149,6 +151,41 @@ impl Producer {
         self.document = None;
         self.revision = 0;
     }
+    pub(in crate::gui_remote) fn set_region(
+        &mut self,
+        region: windows::Region,
+        window: &mut Window,
+    ) {
+        if self.region != region {
+            self.region = region;
+            if self.accessible_tree.take().is_some() {
+                window.stop_observing_hosted_accessibility();
+            }
+        }
+    }
+
+    /// A canvas can keep its outer input grant while its active window changes.
+    /// Retire pending actions and the old observer before exposing the new tree.
+    pub(in crate::gui_remote) fn leave_window(&mut self, old: Option<(&mut Window, &mut App)>) {
+        if let Some((window, cx)) = old {
+            self.cancel(window, cx);
+            if self.accessible_tree.is_some() {
+                window.stop_observing_hosted_accessibility();
+            }
+        } else {
+            self.marked = false;
+            self.target = None;
+            self.document = None;
+            self.revision = 0;
+        }
+        self.accessible_tree = None;
+        let mut bound = self.state.bound.lock().expect("composition mutex");
+        bound.jobs.clear();
+        bound.snapshot = None;
+        bound.assist.clear();
+        bound.accessible_tree = None;
+    }
+
     fn observe(&mut self, document: Option<HostedTextContext>) -> io::Result<()> {
         if self.document != document {
             self.revision = self.revision.checked_add(1).ok_or_else(invalid)?;
@@ -207,8 +244,10 @@ impl Producer {
                 .guard
                 .grant()
                 .is_some_and(|g| g.effective_classes & crate::INPUT_CLASS_POINTER_BUTTON != 0);
+            let region = self.region;
             window.observe_hosted_accessibility(move |tree, size| {
-                let captured = AccessibilityTree::capture(tree, size, allow_click);
+                let captured = AccessibilityTree::capture(tree, size, allow_click)
+                    .map(|tree| tree.in_region(region));
                 let mut old = latest.borrow_mut();
                 if old.as_deref() != captured.as_ref() {
                     *old = captured.map(Arc::new);
@@ -394,12 +433,13 @@ impl Producer {
                 }
                 let left = x.clamp(0., w);
                 let top = y.clamp(0., h);
-                Some([
+                let [left, top, right, bottom] = self.region.corners([
                     left / w,
                     top / h,
-                    ((x + rw).clamp(left, w) - left) / w,
-                    ((y + rh).clamp(top, h) - top) / h,
-                ])
+                    (x + rw).clamp(left, w) / w,
+                    (y + rh).clamp(top, h) / h,
+                ]);
+                Some([left, top, right - left, bottom - top])
             });
             (
                 Native {

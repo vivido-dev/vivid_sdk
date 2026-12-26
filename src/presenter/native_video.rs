@@ -67,7 +67,59 @@ pub(super) struct Reservation {
     batch_frames: usize,
     queued: usize,
     slot_capacity: usize,
+    #[cfg(feature = "testing")]
+    memory: Mutex<TimedVideoMemory>,
 }
+
+/// Local high-water marks for one timed video reservation, including replacement channels.
+#[cfg(feature = "testing")]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct TimedVideoMemory {
+    /// Current aggregate charge for all native resources in this presenter.
+    pub presenter_bytes: usize,
+    /// Admission charge for the video track alone.
+    pub video_bytes: usize,
+    /// Size of one decoded RGBA picture.
+    pub picture_bytes: usize,
+    /// Producer's peak record rate, which can exceed nominal frame rate.
+    pub maximum_rate_millihertz: u64,
+    /// Number of pictures allowed in the timed queue.
+    pub queue_capacity: usize,
+    /// Maximum pictures allowed in one decoded batch.
+    pub batch_capacity: usize,
+    /// Largest number of pictures in the timed playback queue.
+    pub queued: usize,
+    /// Largest number of unique retained slots, including queued pictures.
+    pub retained: usize,
+    /// Largest decoded batch, including decoder drain.
+    pub batch: usize,
+    /// Largest simultaneous retained and newly decoded picture count.
+    pub live: usize,
+}
+
+#[cfg(feature = "testing")]
+impl VirtualVivid {
+    /// Returns local counters only when there is exactly one timed video track.
+    pub fn timed_video_memory_for_test(&self) -> Option<TimedVideoMemory> {
+        let state = lock(&self.state);
+        let mut timed = state
+            .tracks
+            .values()
+            .filter_map(|track| track.video_reservation.as_ref().filter(|r| r.queued != 0));
+        let reservation = timed.next()?;
+        if timed.next().is_some() {
+            return None;
+        }
+        let mut memory = *lock(&reservation.memory);
+        memory.presenter_bytes = state
+            .native_charges
+            .iter()
+            .filter(|(_, token)| token.strong_count() > 0)
+            .try_fold(0usize, |total, (bytes, _)| total.checked_add(*bytes))?;
+        Some(memory)
+    }
+}
+
 struct Lease {
     _reservation: Arc<Reservation>,
     _slot: Arc<()>,
@@ -158,6 +210,18 @@ impl FrameScope {
             && Weak::ptr_eq(&frame.incarnation, &self.incarnation)
     }
 }
+#[cfg(feature = "vector-audio")]
+pub(super) fn next_for_cache(state: &State, key: TrackKey) -> Option<Arc<RasterImage>> {
+    let track = state.tracks.get(&key)?;
+    let scope = FrameScope::capture(
+        track,
+        Some(state.surfaces.get(&key.surface)?.state.generation),
+        Some(state.sessions.get(&key.surface.session)?.resume_generation),
+    )?;
+    let frame = track.video_playback.as_ref()?.next_for_cache()?;
+    scope.accepts(frame).then(|| frame.image.clone())
+}
+
 pub(super) fn owns(track: &TrackEntry, incarnation: &Weak<()>) -> bool {
     track
         .video_reservation
@@ -247,6 +311,15 @@ pub(super) fn reserve(
         slot_capacity: SLOTS + budget.queued,
         slots: Mutex::new(Vec::with_capacity(SLOTS + budget.queued)),
         work: Mutex::new(Weak::new()),
+        #[cfg(feature = "testing")]
+        memory: Mutex::new(TimedVideoMemory {
+            video_bytes: budget.total,
+            picture_bytes: budget.bytes,
+            maximum_rate_millihertz: config.maximum_rate_millihertz,
+            queue_capacity: budget.queued,
+            batch_capacity: budget.batch_frames,
+            ..Default::default()
+        }),
     }))
 }
 
@@ -480,6 +553,13 @@ fn publish_timed(
                     track.native_video = Some(frame.clone());
                 }
                 p.push(frame);
+                #[cfg(feature = "testing")]
+                {
+                    let retained = lock(&reservation.slots).len();
+                    let mut memory = lock(&reservation.memory);
+                    memory.queued = memory.queued.max(p.queue.len());
+                    memory.retained = memory.retained.max(retained);
+                }
                 track.state.milestones |= MILESTONE_OUTPUT_READY;
                 if preview {
                     advance_projection(&mut state);
@@ -672,6 +752,18 @@ impl Decoder {
             return Err(invalid("native video output differs from configuration"));
         }
         if mode == TrackMode::Timed {
+            #[cfg(feature = "testing")]
+            {
+                // The decode work lease serializes batches. Each transfer to
+                // a retained slot moves the same allocation without copying.
+                let retained = lock(&reservation.slots)
+                    .iter()
+                    .filter(|slot| slot.strong_count() != 0)
+                    .count();
+                let mut memory = lock(&reservation.memory);
+                memory.batch = memory.batch.max(output.len());
+                memory.live = memory.live.max(retained + output.len());
+            }
             let mut frames = Vec::with_capacity(output.len());
             for frame in output {
                 let index = context

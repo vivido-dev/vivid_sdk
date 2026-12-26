@@ -496,6 +496,17 @@ fn timed_reordered_eos_preserves_future_pictures_and_requires_final_display() {
         .wait_track(&a.track, TrackWaitCondition::ChannelClosed, None, 3_000_000)
         .unwrap();
     a.decoded(200_000);
+    #[cfg(feature = "testing")]
+    {
+        let memory = p.timed_video_memory_for_test().unwrap();
+        assert_eq!(memory.picture_bytes, 1024);
+        assert_eq!(memory.video_bytes, 18 * 1024 + 64);
+        assert_eq!(memory.presenter_bytes, memory.video_bytes + 3 * 1024 + 64);
+        assert_eq!(memory.batch, 2);
+        assert_eq!(memory.live, 6);
+        assert_eq!(memory.retained, 6);
+        assert!(memory.queued <= memory.retained);
+    }
     assert_eq!(a.presented(), 0);
     // Decoder drain and elapsed clock time cannot establish physical display.
     std::thread::sleep(Duration::from_millis(260));
@@ -763,6 +774,51 @@ fn live_reordered_video_drains_to_its_latest_pts_and_only_display_ends_the_owner
     let remaining = prepare(&mut host, 2);
     assert!(host.presented(&remaining).unwrap());
     assert_eq!(b.presented(), 2);
+}
+
+#[test]
+fn timed_1080p_requires_the_complete_queue_and_reorder_reservation() {
+    const FRAME: u64 = 1920 * 1080 * 4;
+    const FULL: u64 = (7 + 2 + 17) * FRAME + 1920 * 4;
+    for (limit, rate, expected) in [
+        (64 << 20, 24_000, false),
+        (FULL - 1, 24_000, false),
+        (FULL, 24_000, true),
+        (FULL, 25_000, false),
+        (FULL + FRAME, 25_000, true),
+    ] {
+        let mut config = PresenterConfig::terminal_with_overlay(MediaConfig::default());
+        config.media.aggregate_retained_bytes = limit;
+        let p = Arc::new(
+            VirtualVivid::start_configured_eventless(
+                SocketListener::bind("tcp:127.0.0.1:0").unwrap(),
+                config,
+            )
+            .unwrap(),
+        );
+        let _host = NativeVectorHost::attach(p.clone(), "").unwrap();
+        p.update_metrics(1, 32, 32, (1, 1));
+        let mut a = Peer::timed(&p, 0, 2);
+        let mut probe = a.track.configuration().unwrap();
+        a.session
+            .destroy_track(&a.track, &Default::default())
+            .unwrap();
+        probe.track_id = 0;
+        probe.maximum_latency_us = 250_000;
+        probe.maximum_rate_millihertz = rate;
+        probe.retained_pixel_charge = 1920 * 1080;
+        let KindConfiguration::Video(video) = &mut probe.kind else {
+            unreachable!()
+        };
+        video.coded_width = 1920;
+        video.coded_height = 1080;
+        video.maximum_reorder_depth = 16;
+        assert_eq!(
+            a.session.probe_track(&probe).unwrap().supported,
+            expected,
+            "limit {limit}, rate {rate}"
+        );
+    }
 }
 
 #[test]

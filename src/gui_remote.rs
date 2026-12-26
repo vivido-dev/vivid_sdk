@@ -1,6 +1,6 @@
 //! Run a production GUI application inside an authenticated Vivid desktop surface.
 //!
-//! The application owns one process and one GUI window. Control/input and media
+//! The application owns one process and one published raster canvas. Control/input and media
 //! use independent workers, bounded mailboxes, and the existing Vivid transports.
 
 // Rust guideline compliant 2026-10-07
@@ -20,6 +20,7 @@ mod windows;
 pub use input::hid_usage;
 #[doc(inline)]
 pub use keyboard::{CharacterLayout, KeyRepeat};
+pub use windows::{WindowInteraction, place_secondary_window};
 
 use crate::{
     InputBindingGuard, InputEvent, ProducerConfig,
@@ -321,43 +322,63 @@ pub fn run<V: Render + 'static>(
                 cx.background_executor().timer(FRAME_INTERVAL).await;
                 let requested = *app_state.geometry.lock().expect("geometry mutex");
                 let changed = geometry != requested;
-                windows.refresh(handle, cx);
-                let (next, origin) = windows.target(handle);
-                if next != target {
-                    // Held keys and buttons belong to the window that received them.
-                    let _ = target.update(cx, |_, window, cx| input.release(window, cx));
-                    target = next;
-                }
-                input.set_origin(origin);
-                if target != handle {
-                    let routed = target.update(cx, |_, window, cx| -> io::Result<()> {
-                        let mut injection = app_state.injection.lock().expect("input mutex");
-                        if changed {
-                            injection.revoke();
-                        }
-                        input.apply(&mut injection, Some(&ime), window, cx)?;
-                        ime.pump(&injection, window, cx)
-                    });
-                    if !matches!(routed, Ok(Ok(()))) {
-                        app_state.stop(Some("Remote GUI input failed".into()));
-                        continue;
+                let removed = windows.refresh(handle, cx);
+                let routed = (|| -> io::Result<()> {
+                    let mut injection = app_state.injection.lock().expect("input mutex");
+                    if changed {
+                        injection.revoke();
                     }
+                    // A redirect consumes at least one press on the next
+                    // dispatch. Keep revocation serialized across that handoff.
+                    for _ in 0..=INPUT_CAPACITY {
+                        let (next, origin, region) = windows.target(handle);
+                        if next != target {
+                            if target
+                                .update(cx, |_, window, cx| {
+                                    input.release(window, cx);
+                                    ime.leave_window(Some((window, cx)));
+                                })
+                                .is_err()
+                            {
+                                input.clear_held();
+                                ime.leave_window(None);
+                            }
+                            target = next;
+                        }
+                        input.set_origin(origin);
+                        let redirected = target
+                            .update(cx, |_, window, cx| -> io::Result<bool> {
+                                let mut redirected = false;
+                                input.apply_routed(
+                                    &mut injection,
+                                    Some(&ime),
+                                    window,
+                                    cx,
+                                    |point| {
+                                        redirected = windows.press(handle, point);
+                                        redirected
+                                    },
+                                )?;
+                                if !redirected && let Some(region) = region {
+                                    ime.set_region(region, window);
+                                    ime.pump(&injection, window, cx)?;
+                                }
+                                Ok(redirected)
+                            })
+                            .map_err(|_| io::Error::other("remote input target closed"))??;
+                        if !redirected {
+                            return Ok(());
+                        }
+                    }
+                    Err(io::Error::other("too many remote window changes"))
+                })();
+                if routed.is_err() {
+                    app_state.stop(Some("Remote GUI input failed".into()));
+                    continue;
                 }
                 let result =
                     handle.update(cx, |_, window, cx| -> io::Result<Option<windows::Raster>> {
                         window.advance_offscreen_frame(cx);
-                        {
-                            // Serialize final dispatch with revocation and target changes.
-                            // A blocked application callback stalls this app process only.
-                            let mut injection = app_state.injection.lock().expect("input mutex");
-                            if changed {
-                                injection.revoke();
-                            }
-                            if target == handle {
-                                input.apply(&mut injection, Some(&ime), window, cx)?;
-                                ime.pump(&injection, window, cx)?;
-                            }
-                        }
                         let Some(requested) = requested else {
                             geometry = None;
                             last_pixels = None;
@@ -427,7 +448,7 @@ pub fn run<V: Render + 'static>(
                 let Some(main) = &main_raster else {
                     continue;
                 };
-                if !updated && !changed && windows.is_empty() {
+                if !updated && !changed && !removed && windows.is_empty() {
                     continue;
                 }
                 let mut canvas = windows::Raster {
@@ -463,7 +484,7 @@ pub fn run<V: Render + 'static>(
                 });
             }
             // Release the old target's held state before ending the native loop.
-            let _ = handle.update(cx, |_, window, cx| {
+            let _ = target.update(cx, |_, window, cx| {
                 let mut injection = app_state.injection.lock().expect("input mutex");
                 injection.revoke();
                 let _ = input.apply(&mut injection, Some(&ime), window, cx);

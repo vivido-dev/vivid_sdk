@@ -37,7 +37,7 @@ pub mod native_text;
 pub mod native_vector;
 #[cfg(feature = "vector-video")]
 #[path = "native_video.rs"]
-mod native_video;
+pub(super) mod native_video;
 #[path = "overlay_actions.rs"]
 pub(crate) mod overlay_actions;
 #[path = "overlay_clipboard.rs"]
