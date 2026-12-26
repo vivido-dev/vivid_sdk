@@ -1936,6 +1936,8 @@ impl Window {
                 if draw_in_progress() {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
+                    // The Windows frame source consumed this request before WM_PAINT.
+                    invalidator.wake_platform();
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
                     return;
@@ -2098,7 +2100,10 @@ impl Window {
                 // after this frame (the window was re-invalidated mid-draw, or
                 // animations scheduled next-frame callbacks), re-arm the frame
                 // source explicitly.
-                if invalidator.is_dirty() || !next_frame_callbacks.borrow().is_empty() {
+                if invalidator.is_dirty()
+                    || !next_frame_callbacks.borrow().is_empty()
+                    || (cfg!(windows) && high_rate_input)
+                {
                     invalidator.wake_platform();
                 }
                 #[cfg(feature = "profiler")]
@@ -9293,6 +9298,16 @@ mod tests {
             baseline,
             "serving demand must return the window to idle"
         );
+
+        // A nested WM_PAINT can consume the last request during a synchronous draw.
+        cx.update(|cx| {
+            let scope = super::ElementArenaScope::enter(&cx.element_arena);
+            test_window.simulate_frame_request(RequestFrameOptions::default());
+            scope.exit(&cx.element_arena).clear(cx);
+        });
+        assert!(test_window.frame_wake_count() > baseline);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        let baseline = test_window.frame_wake_count();
 
         // Next-frame callbacks create demand without dirtying the window.
         window

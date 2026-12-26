@@ -1,5 +1,9 @@
 use std::{
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::Thread,
     time::{Duration, Instant},
 };
 
@@ -22,6 +26,36 @@ static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
 
 const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
 const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
+
+/// One outstanding compositor tick per window, even when several share a display.
+pub(crate) struct FrameDemand {
+    pending: AtomicBool,
+    provider: Thread,
+}
+
+impl FrameDemand {
+    pub(crate) fn new(provider: Thread) -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            provider,
+        }
+    }
+
+    pub(crate) fn request(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            // The park token also covers a request racing the idle check.
+            self.provider.unpark();
+        }
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
+}
 
 pub(crate) struct VSyncProvider {
     interval: Duration,
@@ -87,6 +121,36 @@ fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_requests_coalesce_and_rearm_independently_after_idle() {
+        let (ready, parked) = std::sync::mpsc::channel();
+        let (sent, received) = std::sync::mpsc::channel();
+        let provider = std::thread::spawn(move || {
+            for _ in 0..2 {
+                ready.send(()).unwrap();
+                std::thread::park();
+                sent.send(()).unwrap();
+            }
+        });
+        let first = FrameDemand::new(provider.thread().clone());
+        let peer = FrameDemand::new(provider.thread().clone());
+        parked.recv().unwrap();
+        assert!(!first.pending() && !peer.pending());
+        first.request();
+        first.request();
+        received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(first.take());
+        assert!(!first.take() && !peer.take());
+        parked.recv().unwrap();
+        peer.request();
+        received.recv_timeout(Duration::from_secs(2)).unwrap();
+        first.request();
+        assert!(peer.take());
+        assert!(first.take());
+        assert!(!peer.pending() && !first.pending());
+        provider.join().unwrap();
+    }
 
     #[test]
     fn successful_compositor_wait_reports_native_callback() {

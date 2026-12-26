@@ -105,9 +105,15 @@ impl DirectManipulationHandler {
         }
     }
 
-    pub fn update(&self) {
+    /// Returns whether the gesture needs another manual update.
+    pub fn update(&self) -> bool {
+        // SAFETY: both interfaces belong to this live viewport on its UI thread.
         unsafe {
             self.update_manager.Update(None).log_err();
+            matches!(
+                self.viewport.GetStatus(),
+                Ok(DIRECTMANIPULATION_RUNNING | DIRECTMANIPULATION_INERTIA)
+            )
         }
     }
 

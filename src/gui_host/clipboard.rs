@@ -138,6 +138,7 @@ pub struct Host {
 pub struct Client {
     state: Arc<State>,
     scopes: Vec<Arc<ScopeState>>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 struct ScopeState {
@@ -430,6 +431,7 @@ impl Host {
             Client {
                 state,
                 scopes: Vec::new(),
+                wake: None,
             },
         )
     }
@@ -525,6 +527,17 @@ impl Drop for Host {
 }
 
 impl Client {
+    /// Wakes a sleeping host after each successful request admission.
+    ///
+    /// The callback runs on the requesting thread outside the queue lock.
+    /// It should only post a nonblocking notification. Clones and child
+    /// scopes inherit it. Request leases still govern all clipboard access.
+    #[must_use]
+    pub fn with_request_waker(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        self.wake = Some(Arc::new(wake));
+        self
+    }
+
     /// Creates an independently revocable child authority for native focus or requests.
     ///
     /// # Errors
@@ -547,6 +560,7 @@ impl Client {
             Self {
                 state: self.state.clone(),
                 scopes,
+                wake: self.wake.clone(),
             },
         ))
     }
@@ -674,6 +688,10 @@ impl Client {
             reply,
             lease: lease.clone(),
         });
+        drop(queue);
+        if let Some(wake) = &self.wake {
+            wake();
+        }
         Ok(lease)
     }
     /// Queues a bounded clipboard write without waiting on the worker.
@@ -832,6 +850,23 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
+    }
+    #[test]
+    fn request_waker_only_signals_admitted_work_for_its_owner() {
+        let (host, client) = Host::new(false);
+        let (peer, other) = Host::new(false);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let client = client.with_request_waker(move || tx.try_send(()).unwrap());
+        let (_scope, child) = client.scoped().unwrap();
+        assert!(child.begin_read(Target::Clipboard).is_err());
+        peer.set_active(true);
+        let _other = other.begin_read(Target::Clipboard).unwrap();
+        assert!(rx.try_recv().is_err());
+        host.set_active(true);
+        let _read = child.begin_read(Target::Clipboard).unwrap();
+        rx.try_recv().unwrap();
+        assert!(host.next_request().is_some());
+        assert!(peer.next_request().is_some());
     }
     #[test]
     fn focus_generations_and_owner_teardown_reject_late_replies() {

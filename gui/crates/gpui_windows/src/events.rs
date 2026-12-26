@@ -243,6 +243,7 @@ impl WindowsWindowInner {
                 .callbacks
                 .request_frame
                 .set(Some(restore_from_minimized));
+            self.demand.request();
         } else {
             should_resize_renderer = true;
         }
@@ -267,6 +268,7 @@ impl WindowsWindowInner {
             self.state
                 .invalidate_devices
                 .store(true, std::sync::atomic::Ordering::Release);
+            self.demand.request();
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(new_logical_size, scale_factor);
@@ -1349,6 +1351,7 @@ impl WindowsWindowInner {
 
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
         self.state.direct_manipulation.on_pointer_hit_test(wparam);
+        self.demand.request();
         None
     }
 
@@ -1361,16 +1364,17 @@ impl WindowsWindowInner {
             }
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
-            // loop until the in-progress draw unwinds. The vsync thread
-            // re-invalidates every window on each vsync (see
-            // `begin_vsync_thread`), so the deferred frame still gets drawn,
-            // at most one vsync late.
+            // loop until the in-progress draw unwinds. Retry on the next tick.
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            self.demand.request();
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
 
-        self.state.direct_manipulation.update();
+        // Manual DirectManipulation updates must continue through touchpad inertia.
+        if self.state.direct_manipulation.update() {
+            self.demand.request();
+        }
 
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {

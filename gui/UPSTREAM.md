@@ -171,6 +171,14 @@ opacity and draw order. A separate single-sprite buffer keeps interleaved atlas
 batches intact. The provider receives the actual GUI device and records a
 completion fence after the synchronous sampling callback.
 
+Windows uses GPUI's frame waker and scheduling hook. Each window has one
+pending request. The shared display thread invalidates only requesting
+windows and keeps waiting for vertical blank for 100 ms after the last
+request to avoid restarting the clock between animation frames. While idle
+it parks with a 250 ms device-removal check. New requests and shutdown
+wake it immediately. A deferred nested draw, a throttled frame, restoration,
+high-rate input and manual touchpad inertia all request further ticks.
+
 Debug Windows builds embed the same HLSL source that FXC compiles for release.
 The D3D11 renderer passes it to `D3DCompile` in memory, so a moved executable
 can create its pipelines without access to the build checkout.
