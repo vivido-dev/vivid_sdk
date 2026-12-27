@@ -34,8 +34,9 @@ pub(crate) struct Stamp {
 }
 /// Reports whether an edit names no document offsets.
 ///
-/// Such input follows a repaint of the same editor. A range or selection must
-/// wait for the context of the displayed scene.
+/// Such native input follows a repaint of the same editor. A range or selection
+/// waits in the ordered input queue for the context of the displayed scene.
+#[cfg(feature = "vector-render")]
 fn selection_relative(edit: &Edit) -> bool {
     edit.replacement.is_none() && edit.selection.is_none()
 }
@@ -165,8 +166,8 @@ impl Overlays {
             .ok()?;
         self.editor_context(id)?;
         let slot = self.editors.0.get(&id)?;
-        // Repaint preserves this editor authority. An edit with document offsets
-        // is still checked against the displayed submission at delivery.
+        // Repaint preserves this editor authority. Document offsets are still
+        // checked against the exact excerpt revision at delivery.
         Some(Stamp {
             address: slot.submission.address,
             track: slot.submission.track_id,
@@ -195,17 +196,17 @@ impl Overlays {
         let Some(context) = self.editor_context(id) else {
             return false;
         };
-        let (Some(slot), Some(displayed)) = (self.editors.0.get(&id), self.displayed.get(&id))
-        else {
+        let Some(displayed) = self.displayed.get(&id) else {
             return false;
         };
-        let current =
-            displayed.revision == edit.scene_revision && slot.submission == displayed.submission;
+        // The physical host already held this edit for its own displayed scene, and
+        // a relay has no queue to hold it again. Validation requires the exact
+        // excerpt revision for document offsets, so they survive a repaint that
+        // left the text and selection unchanged.
         if !self.document_relay
             || edit.validate_context(&context).is_err()
             || displayed.submission.address != edit.address
             || edit.scene_revision > displayed.revision
-            || !(current || selection_relative(edit))
         {
             return false;
         }
