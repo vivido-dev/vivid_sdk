@@ -454,8 +454,12 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     #[test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "requires emoji, acute and nukta fallback fonts"
+    )]
     fn styled_marks_keep_source_ranges_wrap_and_ellipsis_style() {
         use vivid_protocol::overlay::wire::text::styled::TextRun;
         let mut fonts = FontSystem::new("").unwrap();

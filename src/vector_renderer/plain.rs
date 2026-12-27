@@ -284,13 +284,17 @@ fn is_selector(ch: char) -> bool {
     CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(ch) && is_mark(ch)
 }
 
-#[cfg(all(test, any(target_os = "macos", windows)))]
+#[cfg(all(test, any(target_os = "macos", windows, target_os = "linux")))]
 mod tests {
     use super::*;
     use crate::vector_renderer::{compile, text::FontSystem};
     use wire::{Canvas, Command, Point, Scalar, Text};
 
     #[test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "requires emoji, acute and nukta fallback fonts"
+    )]
     fn plain_vector_marks_preserve_source_geometry_and_next_glyph() {
         let mut fonts = FontSystem::new("").unwrap();
         let mut request = Text {

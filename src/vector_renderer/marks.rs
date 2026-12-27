@@ -52,28 +52,35 @@ pub fn fallback<B: parley::Brush, L: Borrow<Layout<B>>>(
     }
     // Normalization and GSUB may have substituted a glyph. Only suppress
     // .notdef when each missing mark accounts for one observed missing glyph.
-    if count != missing {
+    if count == 0 || count != missing {
         return None;
     }
 
-    if let Some(layout) = shape_marks(&marks, &mut shape) {
-        return Some(vec![layout]);
+    if count > 1
+        && let Some(groups) = split_faces(&marks, &mut shape)
+    {
+        return Some(groups);
     }
+    // Also preserve a usable whole-cluster substitution when a mark can't
+    // be shaped on its own.
+    shape_marks(&marks, &mut shape).map(|layout| vec![layout])
+}
 
-    if count == 1 {
-        return None;
-    }
-
-    // Keep adjacent marks together when one face can shape them, so its
-    // mark-to-mark positioning still applies within a mixed-font cell.
+fn split_faces<B: parley::Brush, L: Borrow<Layout<B>>>(
+    marks: &str,
+    shape: &mut impl FnMut(String) -> L,
+) -> Option<Vec<MarkLayout>> {
+    // Resolve faces independently first. A font later in the fallback chain
+    // may cover the whole cluster but change the first accent's glyph and
+    // position. Keep adjacent marks on the same face shaped together.
     let mut groups = Vec::new();
     let mut start = 0;
     let mut face = None;
     for (offset, mark) in marks.char_indices() {
         let end = offset + mark.len_utf8();
-        let single = shape_marks(&marks[offset..end], &mut shape)?;
+        let single = shape_marks(&marks[offset..end], shape)?;
         if face.as_ref().is_some_and(|prev| prev != &single.font) {
-            groups.push(shape_marks(&marks[start..offset], &mut shape)?);
+            groups.push(shape_marks(&marks[start..offset], shape)?);
             start = offset;
         }
         face = Some(single.font);
@@ -81,7 +88,7 @@ pub fn fallback<B: parley::Brush, L: Borrow<Layout<B>>>(
     if start == 0 {
         return None;
     }
-    groups.push(shape_marks(&marks[start..], &mut shape)?);
+    groups.push(shape_marks(&marks[start..], shape)?);
     Some(groups)
 }
 
