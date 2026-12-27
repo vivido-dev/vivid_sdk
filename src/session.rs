@@ -140,7 +140,9 @@ pub(crate) struct PendingControl {
 }
 
 impl PendingControl {
-    fn finish_events(&self, diagnostic: &str) {
+    // Transport shutdown need not wake the reader synchronously on Windows.
+    // Release observers directly, even if they still hold a control plane clone.
+    fn finish(&self, diagnostic: &str) {
         let mut events = self
             .events
             .lock()
@@ -151,7 +153,13 @@ impl PendingControl {
                 diagnostic: diagnostic.to_owned(),
             });
         }
+        drop(events);
         self.events_ready.notify_all();
+        if let Ok(mut requests) = self.requests.lock() {
+            for (_, sender) in requests.drain() {
+                let _ = sender.send(Err(diagnostic.to_owned()));
+            }
+        }
     }
 }
 
@@ -655,14 +663,7 @@ impl Session {
         Arc::new(move || {
             lifecycle.close(CloseCause::Cancelled, "Vivid session cancelled");
             if let Some((writer, pending)) = &control {
-                // Wake request waiters directly; cancelling transport I/O need not synchronously
-                // finish the control reader (in particular on Windows).
-                pending.finish_events("Vivid session cancelled");
-                if let Ok(mut requests) = pending.requests.lock() {
-                    for (_, sender) in requests.drain() {
-                        let _ = sender.send(Err("Vivid session cancelled".to_owned()));
-                    }
-                }
+                pending.finish("Vivid session cancelled");
                 let _ = writer.shutdown();
             }
         })
@@ -1253,7 +1254,8 @@ pub(crate) fn allocate_request_id(ids: &AtomicU64) -> io::Result<u64> {
 impl Drop for Session {
     fn drop(&mut self) {
         match &self.control {
-            ControlPlane::Live { writer, .. } => {
+            ControlPlane::Live { writer, pending } => {
+                pending.finish("Vivid session closed");
                 let _ = writer.shutdown();
             }
             ControlPlane::Offline { ended, .. } => {
@@ -1320,6 +1322,9 @@ fn spawn_control_watchdog(
                     };
                     let (sender, reply) = mpsc::channel();
                     if let Ok(mut requests) = pending.requests.lock() {
+                        if pending.closed.load(Ordering::Acquire) {
+                            break;
+                        }
                         requests.insert(id, sender);
                     }
                     probe = Some(reply);
@@ -1485,6 +1490,9 @@ pub(crate) fn spawn_control_reader(
                         }
                     }
                     let mut events = lock(&pending.events, "control event queue")?;
+                    if pending.closed.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     if events.len() == MAX_CONTROL_EVENTS {
                         return Err(invalid_data("control event queue exceeded its bound"));
                     }
@@ -1509,12 +1517,7 @@ pub(crate) fn spawn_control_reader(
             // for it is a moment away from being stored.
             lifecycle.close(CloseCause::Lost, &message);
             let _ = writer.shutdown();
-            pending.finish_events(&message);
-            if let Ok(mut requests) = pending.requests.lock() {
-                for (_, sender) in requests.drain() {
-                    let _ = sender.send(Err(message.clone()));
-                }
-            }
+            pending.finish(&message);
         })
         .map(|_| ())
 }
@@ -1729,7 +1732,7 @@ mod audit_tests {
     }
 
     #[test]
-    fn cancellation_wakes_pending_requests_without_waiting_for_the_reader() {
+    fn cancellation_and_drop_wake_pending_requests_without_waiting_for_the_reader() {
         fn pending_session() -> (Session, mpsc::Receiver<Result<Record, String>>) {
             let mut session = Session::connect(ProducerConfig::offline()).unwrap();
             let connection = Connection::from_streams(
@@ -1739,7 +1742,7 @@ mod audit_tests {
             )
             .unwrap();
             let (send, receive) = mpsc::channel();
-            // No control reader runs: cancellation must release this waiter itself.
+            // No control reader runs. Teardown must release this waiter itself.
             session.control = ControlPlane::Live {
                 writer: connection.writer(),
                 pending: Arc::new(PendingControl {
@@ -1768,6 +1771,18 @@ mod audit_tests {
             "Vivid session cancelled"
         );
         assert!(first.control.request(8, messages::PING, 0, &[]).is_err());
+
+        // A clock observer keeps the control plane alive even after its session drops.
+        let (dropped, reply) = pending_session();
+        let observer = dropped.control.clone();
+        drop(dropped);
+        assert!(
+            reply
+                .try_recv()
+                .expect("drop left a pending request")
+                .is_err()
+        );
+        assert!(observer.request(8, messages::PING, 0, &[]).is_err());
 
         // The other session reuses the same request ID and remains open with its waiter intact.
         assert!(matches!(
