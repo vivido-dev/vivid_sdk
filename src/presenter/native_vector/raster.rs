@@ -309,6 +309,14 @@ impl VectorFrame {
 
 #[cfg(feature = "vector-video")]
 impl VectorFrame {
+    /// Whether this frame shows timed video, with or without other content.
+    pub fn has_timed_video(&self) -> bool {
+        self.0
+            .raster_entries
+            .iter()
+            .any(|entry| matches!(entry.scope.content, Content::Video { play, .. } if play != 0))
+    }
+
     /// Whether this frame is a single timed video picture with no overlays.
     pub fn is_timed_video_picture(&self) -> bool {
         self.drawings().is_empty()
@@ -344,6 +352,29 @@ impl NativeVectorHost {
         let mut drawing = frame.rasters().first()?.clone();
         drawing.image = super::super::native_video::next_for_cache(&state, entry.scope.source)?;
         Some(drawing)
+    }
+
+    /// Whether a forecast from `prepare_for_display` is still ahead of its clock.
+    ///
+    /// A display callback can precede the picture's deadline. `presented` then
+    /// refuses the receipt, although the picture is on screen and will become
+    /// current. While this returns `true`, keep the frame and acknowledge it on
+    /// a later poll instead of preparing the older picture again. It turns
+    /// `false` once the picture is due, skipped, paused or retired.
+    pub fn awaits_selection(&self, frame: &VectorFrame) -> bool {
+        let ([entry], [drawing]) = (frame.0.raster_entries.as_slice(), frame.rasters()) else {
+            return false;
+        };
+        if !entry.projected() || !Weak::ptr_eq(&frame.0.host, &Arc::downgrade(&self.alive)) {
+            return false;
+        }
+        let mut state = lock(&self.presenter.state);
+        super::super::native_video::tick(&mut state);
+        !state.native_pane_hidden(frame.0.pane)
+            && !entry.proven(&state)
+            && entry.current(&state)
+            && super::super::native_video::next_for_cache(&state, entry.scope.source)
+                .is_some_and(|next| Arc::ptr_eq(&next, &drawing.image))
     }
 }
 

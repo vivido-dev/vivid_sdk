@@ -479,3 +479,53 @@ fn live_flush_and_recreated_track_retire_future_pixels_even_after_clean_eos() {
     assert_eq!(host.prepare(1, 1.).unwrap().rasters().len(), 1);
     assert_eq!(b.status(&b.video).milestones & MILESTONE_TRACK_LOST, 0);
 }
+
+#[test]
+fn an_early_display_receipt_is_accepted_once_its_picture_is_due_unless_paused_first() {
+    for pause in [false, true] {
+        let (p, mut host) = fixture();
+        let mut a = Peer::new(&p, 0);
+        a.audio(0, 1, 0, 12);
+        for (id, pts) in [(1, 0), (2, 100_000), (3, 200_000)] {
+            a.video(0, id, pts);
+        }
+        a.wait(&a.audio, MILESTONE_OUTPUT_READY);
+        a.wait(&a.video, MILESTONE_OUTPUT_READY);
+        a.session.play(&a.video, 0, 100_000, 200_000).unwrap();
+        let mut early = None;
+        until(|| {
+            let frame = host
+                .prepare_for_display(1, 1., Duration::from_millis(33))
+                .unwrap();
+            let picture = frame.single_video_selection_for_test();
+            assert!(
+                picture.is_none_or(|(_, _, pts, _, id)| pts != 100_000 || id == 0),
+                "the test must observe the picture before it is due"
+            );
+            early = picture
+                .is_some_and(|(_, _, pts, _, _)| pts == 100_000)
+                .then_some(frame);
+            early.is_some()
+        });
+        let early = early.unwrap();
+        // The callback arrived first: nothing is acknowledged, but the receipt
+        // is worth keeping.
+        assert!(!host.presented(&early).unwrap());
+        assert!(host.awaits_selection(&early));
+        assert_eq!(a.status(&a.video).last_presentation_id, 0);
+        if pause {
+            a.session.pause(&a.video).unwrap();
+            until(|| clock(&a, &a.video).0 == 3);
+            assert!(!host.awaits_selection(&early));
+            assert!(!host.presented(&early).unwrap());
+            assert_eq!(a.status(&a.video).last_presentation_id, 0);
+        } else {
+            until(|| !host.awaits_selection(&early));
+            assert!(host.presented(&early).unwrap());
+            let status = a.status(&a.video);
+            assert_eq!(status.last_presented_pts_us, 100_000);
+            assert!(status.last_presentation_id > 0);
+            assert!(!host.awaits_selection(&early));
+        }
+    }
+}

@@ -817,7 +817,9 @@ to a prepared frame. `prepare_for_display` accepts a display horizon of up to
 one 30 Hz interval (33,333 µs) so a host can submit the picture in time for
 that refresh. Neither operation consumes the queued picture. The active
 audio clock must actually select that picture before `presented` can accept
-the GUI callback. Skipping a picture leaves its forecast without a
+the GUI callback. If the callback comes first, `awaits_selection` stays `true`
+until that deadline; keep the frame and acknowledge it then. Preparing again
+instead can show the previous picture and lose this one. Skipping a picture leaves its forecast without a
 presentation ID. The two-frame reservation limit still applies.
 
 FLUSH replies independently of media-connection order. A structurally valid old
