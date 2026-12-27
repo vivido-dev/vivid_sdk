@@ -52,7 +52,8 @@ Limits}` without decoding, GUI or terminal dependencies. Hosts can use a differe
 decoder, or combine it with `audio-decode`. Vivido uses both shared services.
 
 Open and retire device streams on a dedicated worker. Reserve aggregate resources
-first, then use `open_with_limits` to enforce the admitted ring ceiling. Acquire
+first, then use `open_with_limits` to enforce the admitted ring ceiling, or
+`open_admitted` to reserve the device's exact ring before it is allocated. Acquire
 `Output::channel` for an exact instance/generation capability. Blocking pushes
 remain source-local; advancing the generation or stopping the output cancels old
 writers. STOP is permanent. All submitted samples must be finite whole frames.
@@ -100,7 +101,12 @@ already anchored decode timeline. Packet duration may be unknown.
 `configure_timestamped_live` preserves this ordered queue through startup and
 holds the live clock on underrun. A long gap streams through finite ring/chunk
 storage, parking only its source and checking retirement between writes. Timing
-metadata and the silence chunk are included in admission reservations. Linked
+metadata and the silence chunk are included in admission reservations. A track
+reserves a two-second ring and two conversion buffers of the same size for
+768,000 samples: 48 kHz with eight channels, 96 kHz with four or 192 kHz stereo.
+A larger device charges the difference once its format is known, before its ring
+is allocated, and fails the track if that does not fit. One packet can decode to
+at most the ring's two seconds. Linked
 Live A/V follows the additional contract below. Synchronized playback remains
 implementation work. The feature stays experimental and off by default.
 

@@ -8,10 +8,13 @@ use std::sync::{
     atomic::{AtomicI64, AtomicU64, AtomicUsize},
 };
 
-// Reserve both conversion allocations and the device ring before native work.
-// Native codec/device internals remain additional, as in the video integration.
-const BATCH_SAMPLES: usize = 2 * 1024 * 1024;
+// Largest admitted device ring, in interleaved samples: two seconds of ten
+// channels at 192 kHz. A device that needs more cannot play.
 const RING_SAMPLES: usize = 4 * 1024 * 1024;
+// Ring reserved with the track, before its device is opened: two seconds at
+// 48 kHz with eight channels, 96 kHz with four, or 192 kHz stereo. A larger
+// device charges its difference once its format is known, before allocating.
+const STANDARD_RING_SAMPLES: usize = 768_000;
 const RECHECK: Duration = Duration::from_millis(10);
 const SILENCE_SAMPLES: usize = 4096;
 #[path = "native_audio/drain.rs"]
@@ -28,8 +31,41 @@ pub(super) use drain::{DrainAdmission, PendingDrain};
 const RING_DURATION_US: u64 = 2_000_000;
 
 pub(super) struct Reservation {
-    token: Arc<()>,
+    charge: native_vector::MediaCharge,
+    // Room for a device ring beyond the standard size, with its capacity. It is
+    // kept for replacement workers and released with the track.
+    wide: Mutex<Option<(usize, native_vector::MediaCharge)>>,
     work: Mutex<Weak<()>>,
+}
+
+// One packet may decode to as many samples as the ring holds, so the conversion
+// scratch buffer and its returned batch are each bounded by the ring capacity.
+// Native codec and device internals remain additional, as for video.
+fn sample_bytes(ring: usize) -> Option<usize> {
+    ring.checked_mul(3)?.checked_mul(std::mem::size_of::<f32>())
+}
+
+/// Admits the opened device's ring before it is allocated.
+fn admit_ring(state: &mut State, scope: &Admission, ring: usize) -> io::Result<()> {
+    if ring <= STANDARD_RING_SAMPLES {
+        return Ok(());
+    }
+    let reservation = state
+        .tracks
+        .get(&scope.key)
+        .and_then(|track| track.audio_reservation.clone())
+        .filter(|r| Weak::ptr_eq(&scope.incarnation, &Arc::downgrade(&r.charge.token)))
+        .ok_or_else(|| invalid("native audio reservation absent"))?;
+    let mut wide = lock(&reservation.wide);
+    if wide.as_ref().is_some_and(|(admitted, _)| *admitted >= ring) {
+        return Ok(());
+    }
+    // The work lease means no earlier worker of this track still owns a ring.
+    *wide = None;
+    let bytes = sample_bytes(ring - STANDARD_RING_SAMPLES)
+        .ok_or_else(|| invalid("native audio ring size overflow"))?;
+    *wide = Some((ring, native_vector::charge_media(state, bytes)?));
+    Ok(())
 }
 fn bytes(config: &TrackConfiguration) -> Option<usize> {
     if config.direction != crate::TrackDirection::Downlink
@@ -37,9 +73,7 @@ fn bytes(config: &TrackConfiguration) -> Option<usize> {
     {
         return None;
     }
-    RING_SAMPLES
-        .checked_add(BATCH_SAMPLES.checked_mul(2)?)?
-        .checked_mul(std::mem::size_of::<f32>())?
+    sample_bytes(STANDARD_RING_SAMPLES)?
         .checked_add(
             crate::audio::Limits::default()
                 .max_output_frames
@@ -58,13 +92,7 @@ pub(super) fn admissible(state: &State, config: &TrackConfiguration) -> bool {
     let Some(bytes) = bytes(config) else {
         return false;
     };
-    state.audio_host
-        && state
-            .native_charges
-            .iter()
-            .filter(|(_, t)| t.strong_count() != 0)
-            .try_fold(bytes as u64, |sum, (n, _)| sum.checked_add(*n as u64))
-            .is_some_and(|n| n <= state.config.media.aggregate_retained_bytes)
+    state.audio_host && native_vector::media_available(state, bytes)
 }
 pub(super) fn reserve(
     state: &mut State,
@@ -74,10 +102,11 @@ pub(super) fn reserve(
         return Err(invalid("native audio budget unavailable"));
     }
     Ok(Arc::new(Reservation {
-        token: native_vector::charge(
+        charge: native_vector::charge_media(
             state,
             bytes(config).ok_or_else(|| invalid("native audio mode unsupported"))?,
         )?,
+        wide: Mutex::new(None),
         work: Mutex::new(Weak::new()),
     }))
 }
@@ -114,7 +143,7 @@ impl Admission {
             resume: state.sessions.get(&key.surface.session)?.resume_generation,
             surface: state.surfaces.get(&key.surface)?.state.generation,
             writer: writer.clone(),
-            incarnation: Arc::downgrade(&track.audio_reservation.as_ref()?.token),
+            incarnation: Arc::downgrade(&track.audio_reservation.as_ref()?.charge.token),
         };
         scope.current(state).then_some(scope)
     }
@@ -143,9 +172,9 @@ impl Admission {
                     && t.state.channel_generation == self.generation
                     && t.state.media_epoch == self.epoch
                     && t.decoder_reset_serial == self.reset
-                    && t.audio_reservation
-                        .as_ref()
-                        .is_some_and(|r| Weak::ptr_eq(&self.incarnation, &Arc::downgrade(&r.token)))
+                    && t.audio_reservation.as_ref().is_some_and(|r| {
+                        Weak::ptr_eq(&self.incarnation, &Arc::downgrade(&r.charge.token))
+                    })
                     && (owns_media_channel(t, self.generation, &self.writer)
                         || (t.channel_writer.is_none() && t.eos_epoch == Some(self.epoch)))
             })
@@ -495,7 +524,7 @@ fn clock_for(state: &State, surface: SurfaceKey, mode: TrackMode) -> Option<Cloc
 // binding only flips atomics, even while its device worker is in a native call.
 pub(super) fn hold_identity(track: &TrackEntry) -> Option<(Weak<()>, u64)> {
     Some((
-        Arc::downgrade(&track.audio_reservation.as_ref()?.token),
+        Arc::downgrade(&track.audio_reservation.as_ref()?.charge.token),
         track.audio_play_serial,
     ))
 }
@@ -974,18 +1003,22 @@ impl DeviceSelection {
         matches!(self, Self::Clocked)
     }
 }
-fn output(generation: u64, selection: DeviceSelection) -> io::Result<Arc<Output>> {
+fn output(
+    generation: u64,
+    selection: DeviceSelection,
+    admit: impl FnOnce(usize) -> io::Result<()>,
+) -> io::Result<Arc<Output>> {
     let limits = crate::audio_output::Limits {
         max_ring_samples: RING_SAMPLES,
         buffer_duration_us: RING_DURATION_US,
     };
     match selection {
-        DeviceSelection::Default => Output::open_with_limits(generation, limits),
+        DeviceSelection::Default => Output::open_admitted(generation, limits, admit),
         #[cfg(feature = "testing")]
         DeviceSelection::Clocked => Ok(Output::test_clocked_output(generation)),
         #[cfg(feature = "testing")]
         DeviceSelection::Native(id) => {
-            crate::audio_output::testing::open_device(&id, generation, limits)
+            crate::audio_output::testing::open_device(&id, generation, limits, admit)
         }
     }
 }
@@ -1104,7 +1137,12 @@ fn run(
     if !current(shared, scope, control) {
         return Ok(());
     }
-    let output = output(scope.generation.get(), test)?;
+    let output = output(scope.generation.get(), test, |ring| {
+        let shared = shared
+            .upgrade()
+            .ok_or_else(|| invalid("native audio presenter retired"))?;
+        admit_ring(&mut lock(&shared), scope, ring)
+    })?;
     let timed = config.mode == TrackMode::Timed;
     if !timed {
         output.configure_timestamped_live(config.target_latency_us);
@@ -1139,7 +1177,8 @@ fn run(
         format.sample_rate,
         format.channels,
         crate::audio::Limits {
-            max_output_samples: BATCH_SAMPLES,
+            max_output_samples: usize::try_from(output.ring_capacity_samples())
+                .map_err(|_| invalid("native audio ring exceeds address space"))?,
             ..Default::default()
         },
     )?;

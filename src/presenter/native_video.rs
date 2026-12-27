@@ -28,7 +28,7 @@ pub(super) fn tick(state: &mut State) {
 
 pub(super) fn hold_identity(track: &TrackEntry) -> Option<(Weak<()>, u64)> {
     Some((
-        Arc::downgrade(&track.video_reservation.as_ref()?._token),
+        Arc::downgrade(&track.video_reservation.as_ref()?._charge.token),
         track.video_playback.as_ref()?.serial,
     ))
 }
@@ -53,18 +53,19 @@ pub(super) fn hold_position(state: &State, key: TrackKey) -> Option<BridgePositi
         .flatten()
 }
 
-// Two immutable output slots and a serialized decoded-output batch are reserved.
+// Two immutable output slots and serialized decoded output are reserved.
 // An old GUI/GPU receipt keeps its slot and budget until its last reference dies.
 const SLOTS: usize = 2;
 const RECHECK: Duration = Duration::from_millis(10);
 
 pub(super) struct Reservation {
-    _token: Arc<()>,
+    _charge: native_vector::MediaCharge,
     slots: Mutex<Vec<Weak<()>>>,
     work: Mutex<Weak<()>>,
     bytes: usize,
     batch_bytes: usize,
     batch_frames: usize,
+    pending_frames: usize,
     queued: usize,
     slot_capacity: usize,
     #[cfg(feature = "testing")]
@@ -85,13 +86,13 @@ pub struct TimedVideoMemory {
     pub maximum_rate_millihertz: u64,
     /// Number of pictures allowed in the timed queue.
     pub queue_capacity: usize,
-    /// Maximum pictures allowed in one decoded batch.
+    /// Decoded pictures allowed outside the retained slots at one time.
     pub batch_capacity: usize,
     /// Largest number of pictures in the timed playback queue.
     pub queued: usize,
     /// Largest number of unique retained slots, including queued pictures.
     pub retained: usize,
-    /// Largest decoded batch, including decoder drain.
+    /// Largest number of decoded pictures outside the retained slots.
     pub batch: usize,
     /// Largest simultaneous retained and newly decoded picture count.
     pub live: usize,
@@ -191,7 +192,7 @@ impl FrameScope {
             surface,
             resume,
             accepted: track.accepted_surface_generation,
-            incarnation: Arc::downgrade(&track.video_reservation.as_ref()?._token),
+            incarnation: Arc::downgrade(&track.video_reservation.as_ref()?._charge.token),
         })
     }
     fn admitted(&self) -> bool {
@@ -226,7 +227,7 @@ pub(super) fn owns(track: &TrackEntry, incarnation: &Weak<()>) -> bool {
     track
         .video_reservation
         .as_ref()
-        .is_some_and(|r| Weak::ptr_eq(incarnation, &Arc::downgrade(&r._token)))
+        .is_some_and(|r| Weak::ptr_eq(incarnation, &Arc::downgrade(&r._charge.token)))
 }
 
 pub(super) fn supports(config: &TrackConfiguration) -> bool {
@@ -236,6 +237,7 @@ struct Budget {
     bytes: usize,
     batch_bytes: usize,
     batch_frames: usize,
+    pending_frames: usize,
     total: usize,
     queued: usize,
 }
@@ -258,13 +260,20 @@ fn budget(config: &TrackConfiguration) -> Option<Budget> {
     } else {
         0
     };
-    // Media 1.5 permits a reorder depth up to 64; EOS may release that
-    // delayed output plus the current picture in one native batch.
+    // Media 1.5 permits a reorder depth up to 64. EOS may release that delayed
+    // output plus the current picture. Timed playback moves each picture to a
+    // retained slot before converting the next, so depth costs it no RGBA. Live
+    // playback collects the release to keep only its newest picture.
     if video.maximum_reorder_depth > 64 {
         return None;
     }
     let bytes = output_bytes(video)?;
-    let batch_frames = usize::from(video.maximum_reorder_depth).checked_add(1)?;
+    let pending_frames = usize::from(video.maximum_reorder_depth).checked_add(1)?;
+    let batch_frames = if config.mode == TrackMode::Timed {
+        1
+    } else {
+        pending_frames
+    };
     let batch_bytes = bytes.checked_mul(batch_frames)?;
     if batch_bytes > crate::video::Limits::default().max_output_bytes {
         return None;
@@ -277,6 +286,7 @@ fn budget(config: &TrackConfiguration) -> Option<Budget> {
         bytes,
         batch_bytes,
         batch_frames,
+        pending_frames,
         total,
         queued,
     })
@@ -301,12 +311,13 @@ pub(super) fn reserve(
     }
     let budget =
         budget(config).ok_or_else(|| invalid("native video reservation exceeds limits"))?;
-    let token = native_vector::charge(state, budget.total)?;
+    let charge = native_vector::charge_media(state, budget.total)?;
     Ok(Arc::new(Reservation {
-        _token: token,
+        _charge: charge,
         bytes: budget.bytes,
         batch_bytes: budget.batch_bytes,
         batch_frames: budget.batch_frames,
+        pending_frames: budget.pending_frames,
         queued: budget.queued,
         slot_capacity: SLOTS + budget.queued,
         slots: Mutex::new(Vec::with_capacity(SLOTS + budget.queued)),
@@ -330,15 +341,7 @@ pub(super) fn admissible(state: &State, config: &TrackConfiguration) -> bool {
     let Some(budget) = budget(config) else {
         return false;
     };
-    let used = state
-        .native_charges
-        .iter()
-        .filter(|(_, t)| t.strong_count() != 0)
-        .try_fold(0u64, |sum, (n, _)| sum.checked_add(*n as u64));
-    state.video_host
-        && used
-            .and_then(|n| n.checked_add(budget.total as u64))
-            .is_some_and(|n| n <= state.config.media.aggregate_retained_bytes)
+    state.video_host && native_vector::media_available(state, budget.total)
 }
 pub(super) fn ended(track: &TrackEntry) -> bool {
     #[cfg(feature = "vector-audio")]
@@ -393,7 +396,7 @@ impl Admission {
             reset: track.decoder_reset_serial,
             resume: session.resume_generation,
             surface: state.surfaces.get(&key.surface)?.state.generation,
-            incarnation: Arc::downgrade(&track.video_reservation.as_ref()?._token),
+            incarnation: Arc::downgrade(&track.video_reservation.as_ref()?._charge.token),
         })
     }
     fn current(&self, state: &State) -> bool {
@@ -425,7 +428,7 @@ impl Admission {
                         && t.channel_writer.is_none()
                         && t.eos_epoch == Some(self.epoch)
                         && t.video_reservation.as_ref().is_some_and(|r| {
-                            Weak::ptr_eq(&self.incarnation, &Arc::downgrade(&r._token))
+                            Weak::ptr_eq(&self.incarnation, &Arc::downgrade(&r._charge.token))
                         })
                 }))
     }
@@ -440,16 +443,16 @@ struct Context {
     height: u32,
     pending: Vec<(i64, i64, SurfaceGeneration)>,
 }
-impl Context {
-    fn convert(&mut self, mut frame: crate::video::DecodedFrame) -> io::Result<RasterImage> {
-        for row in frame.rgba.as_mut().chunks_exact_mut(self.row.len()) {
-            self.color
-                .transform(row, &mut self.row)
-                .map_err(io::Error::other)?;
-            row.copy_from_slice(&self.row);
-        }
-        RasterImage::from_decoded(frame).map_err(io::Error::other)
+fn convert(
+    color: &(dyn moxcms::TransformExecutor<u8> + Send + Sync),
+    scratch: &mut [u8],
+    mut frame: crate::video::DecodedFrame,
+) -> io::Result<RasterImage> {
+    for row in frame.rgba.as_mut().chunks_exact_mut(scratch.len()) {
+        color.transform(row, scratch).map_err(io::Error::other)?;
+        row.copy_from_slice(scratch);
     }
+    RasterImage::from_decoded(frame).map_err(io::Error::other)
 }
 pub(super) fn playback_for(reservation: &Option<Arc<Reservation>>) -> Option<Playback> {
     reservation
@@ -472,19 +475,8 @@ struct TimedImage {
     end: i64,
     image: RasterImage,
 }
-struct TimedBatch {
-    frames: Vec<TimedImage>,
-    random_access: bool,
-    drained: bool,
-}
-fn publish_timed(
-    shared: &Arc<Mutex<State>>,
-    changed: &Arc<Condvar>,
-    scope: &Admission,
-    reservation: &Arc<Reservation>,
-    batch: TimedBatch,
-    record: Option<&Record>,
-) -> io::Result<()> {
+// Record decoder progress before the first picture can wait for queue space.
+fn accept_timed(shared: &Arc<Mutex<State>>, scope: &Admission, random_access: bool) {
     let mut state = lock(shared);
     if scope.current(&state) {
         let track = state
@@ -492,92 +484,104 @@ fn publish_timed(
             .get_mut(&scope.key)
             .expect("admitted timed video");
         track.state.milestones |= MILESTONE_DECODER_INITIALIZED;
-        if batch.random_access {
+        if random_access {
             track.recovery_pending = false;
             track.recovery_requested = false;
         }
     }
-    for output in batch.frames {
-        let mut image = Some(output.image);
-        loop {
-            if !scope.current(&state) {
-                return credit(
-                    &mut state,
-                    scope.key,
-                    scope.generation,
-                    &scope.writer,
-                    record,
-                );
-            }
-            tick(&mut state);
-            let track = state
-                .tracks
-                .get_mut(&scope.key)
-                .expect("current timed video");
-            let p = track
-                .video_playback
-                .as_mut()
-                .expect("timed playback reservation");
-            p.decoded = Some(output.pts);
-            if p.ever_played() && output.pts < p.start_pts() {
-                p.late = p.late.saturating_add(1);
-                break;
-            }
-            if p.queue.len() < p.capacity
-                && let Some(lease) = reservation.acquire()
-            {
-                let mut image = image.take().expect("unpublished timed pixels");
-                image.retain_resource(lease).map_err(io::Error::other)?;
-                track.native_frame_serial = track
-                    .native_frame_serial
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("native video frame IDs exhausted"))?;
-                let frame = Frame {
-                    #[cfg(feature = "testing")]
-                    selected: None,
-                    incarnation: Arc::downgrade(&reservation._token),
-                    image: Arc::new(image),
-                    epoch: scope.epoch,
-                    id: track.native_frame_serial,
-                    pts: output.pts,
-                    end: output.end,
-                    reset: scope.reset,
-                    play: p.serial,
-                    surface: scope.surface,
-                    generation: scope.generation,
-                    resume: scope.resume,
-                };
-                let preview =
-                    (!p.ever_played() || p.prime_allowed()) && track.native_video.is_none();
-                if preview {
-                    track.native_video = Some(frame.clone());
-                }
-                p.push(frame);
-                #[cfg(feature = "testing")]
-                {
-                    let retained = lock(&reservation.slots).len();
-                    let mut memory = lock(&reservation.memory);
-                    memory.queued = memory.queued.max(p.queue.len());
-                    memory.retained = memory.retained.max(retained);
-                }
-                track.state.milestones |= MILESTONE_OUTPUT_READY;
-                if preview {
-                    advance_projection(&mut state);
-                }
-                break;
-            }
-            if p.pre_roll_full() {
-                return Err(invalid(
-                    "video pre-roll exceeds its admitted rate and buffer",
-                ));
-            }
-            state = changed
-                .wait_timeout(state, RECHECK)
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
+}
+
+// Move one picture into a retained slot, waiting for playback to free one. A
+// picture whose scope has retired is dropped so native decoding can continue.
+fn publish_timed(
+    shared: &Arc<Mutex<State>>,
+    changed: &Arc<Condvar>,
+    scope: &Admission,
+    reservation: &Arc<Reservation>,
+    output: TimedImage,
+) -> io::Result<()> {
+    let mut state = lock(shared);
+    let mut image = Some(output.image);
+    loop {
+        if !scope.current(&state) {
+            return Ok(());
         }
+        tick(&mut state);
+        let track = state
+            .tracks
+            .get_mut(&scope.key)
+            .expect("current timed video");
+        let p = track
+            .video_playback
+            .as_mut()
+            .expect("timed playback reservation");
+        p.decoded = Some(output.pts);
+        if p.ever_played() && output.pts < p.start_pts() {
+            p.late = p.late.saturating_add(1);
+            return Ok(());
+        }
+        if p.queue.len() < p.capacity
+            && let Some(lease) = reservation.acquire()
+        {
+            let mut image = image.take().expect("unpublished timed pixels");
+            image.retain_resource(lease).map_err(io::Error::other)?;
+            track.native_frame_serial = track
+                .native_frame_serial
+                .checked_add(1)
+                .ok_or_else(|| invalid("native video frame IDs exhausted"))?;
+            let frame = Frame {
+                #[cfg(feature = "testing")]
+                selected: None,
+                incarnation: Arc::downgrade(&reservation._charge.token),
+                image: Arc::new(image),
+                epoch: scope.epoch,
+                id: track.native_frame_serial,
+                pts: output.pts,
+                end: output.end,
+                reset: scope.reset,
+                play: p.serial,
+                surface: scope.surface,
+                generation: scope.generation,
+                resume: scope.resume,
+            };
+            let preview = (!p.ever_played() || p.prime_allowed()) && track.native_video.is_none();
+            if preview {
+                track.native_video = Some(frame.clone());
+            }
+            p.push(frame);
+            #[cfg(feature = "testing")]
+            {
+                let retained = lock(&reservation.slots).len();
+                let mut memory = lock(&reservation.memory);
+                memory.queued = memory.queued.max(p.queue.len());
+                memory.retained = memory.retained.max(retained);
+            }
+            track.state.milestones |= MILESTONE_OUTPUT_READY;
+            if preview {
+                advance_projection(&mut state);
+            }
+            return Ok(());
+        }
+        if p.pre_roll_full() {
+            return Err(invalid(
+                "video pre-roll exceeds its admitted rate and buffer",
+            ));
+        }
+        state = changed
+            .wait_timeout(state, RECHECK)
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
     }
-    if scope.current(&state) && batch.drained {
+}
+
+fn complete_timed(
+    shared: &Arc<Mutex<State>>,
+    changed: &Arc<Condvar>,
+    scope: &Admission,
+    record: Option<&Record>,
+) -> io::Result<()> {
+    let mut state = lock(shared);
+    if record.is_none() && scope.current(&state) {
         state
             .tracks
             .get_mut(&scope.key)
@@ -595,6 +599,91 @@ fn publish_timed(
     drop(state);
     changed.notify_all();
     Ok(())
+}
+impl Context {
+    // The decode work lease serializes this call. Each picture leaves for its
+    // retained slot before the next is converted, including while draining.
+    fn timed(
+        &mut self,
+        shared: &Arc<Mutex<State>>,
+        changed: &Arc<Condvar>,
+        scope: &Admission,
+        reservation: &Arc<Reservation>,
+        record: Option<&Record>,
+    ) -> io::Result<()> {
+        let packet = record
+            .map(|record| media::parse_video_packet(&record.body))
+            .transpose()?;
+        let mut random_access = false;
+        if let Some(packet) = &packet {
+            random_access = packet.flags & media::VIDEO_PACKET_KEY != 0;
+            let duration = i64::try_from(packet.duration_us)
+                .map_err(|_| invalid("video duration exceeds signed time"))?;
+            let end = packet
+                .pts_us
+                .checked_add(duration)
+                .filter(|_| packet.pts_us != i64::MIN)
+                .ok_or_else(|| invalid("invalid timed video interval"))?;
+            if self.pending.len() > reservation.pending_frames {
+                return Err(invalid("video exceeds declared reorder metadata bound"));
+            }
+            self.pending.push((packet.pts_us, end, scope.surface));
+        }
+        let Self {
+            decoder,
+            color,
+            row,
+            width,
+            height,
+            pending,
+            ..
+        } = self;
+        let mut accepted = false;
+        let deliver = |frame: crate::video::DecodedFrame| {
+            if frame.width != *width || frame.height != *height {
+                return Err(invalid("native video output differs from configuration"));
+            }
+            #[cfg(feature = "testing")]
+            {
+                let retained = lock(&reservation.slots)
+                    .iter()
+                    .filter(|slot| slot.strong_count() != 0)
+                    .count();
+                let mut memory = lock(&reservation.memory);
+                memory.batch = 1;
+                memory.live = memory.live.max(retained + 1);
+            }
+            let index = pending
+                .iter()
+                .position(|(pts, _, _)| *pts == frame.pts_us)
+                .ok_or_else(|| invalid("timed decoder returned an unknown PTS"))?;
+            let (pts, end, surface) = pending.remove(index);
+            if surface != scope.surface {
+                return Ok(());
+            }
+            if !accepted {
+                accept_timed(shared, scope, random_access);
+                accepted = true;
+            }
+            let image = convert(&**color, row, frame)?;
+            publish_timed(
+                shared,
+                changed,
+                scope,
+                reservation,
+                TimedImage { pts, end, image },
+            )
+        };
+        if let Some(packet) = packet {
+            decoder.push_each(packet, deliver)?;
+        } else {
+            decoder.finish_each(deliver)?;
+        }
+        if !accepted {
+            accept_timed(shared, scope, random_access);
+        }
+        complete_timed(shared, changed, scope, record)
+    }
 }
 #[derive(Default)]
 pub(super) struct Decoder {
@@ -711,34 +800,22 @@ impl Decoder {
                 row: vec![0; config.coded_width as usize * 4],
                 width: config.coded_width,
                 height: config.coded_height,
-                pending: Vec::with_capacity(reservation.batch_frames + 1),
+                pending: Vec::with_capacity(reservation.pending_frames + 1),
             });
         }
         let context = self
             .context
             .as_mut()
             .expect("initialized native video decoder");
+        if mode == TrackMode::Timed {
+            return context.timed(shared, changed, scope, &reservation, record);
+        }
         let (output, random_access) = if let Some(record) = record {
             let packet = media::parse_video_packet(&record.body)?;
             let random = packet.flags & media::VIDEO_PACKET_KEY != 0;
             let pts = packet.pts_us;
-            if mode == TrackMode::Timed {
-                let duration = i64::try_from(packet.duration_us)
-                    .map_err(|_| invalid("video duration exceeds signed time"))?;
-                let end = pts
-                    .checked_add(duration)
-                    .filter(|_| pts != i64::MIN)
-                    .ok_or_else(|| invalid("invalid timed video interval"))?;
-                if context.pending.len() > reservation.batch_frames {
-                    return Err(invalid("video exceeds declared reorder metadata bound"));
-                }
-                context.pending.push((pts, end, scope.surface));
-            }
             let (frames, _) = context.decoder.push_discarding_before(packet, None)?;
-            if mode == TrackMode::Live
-                && config.maximum_reorder_depth == 0
-                && frames.iter().any(|f| f.pts_us != pts)
-            {
+            if config.maximum_reorder_depth == 0 && frames.iter().any(|f| f.pts_us != pts) {
                 return Err(invalid("live video reordered output"));
             }
             (frames, random)
@@ -750,49 +827,6 @@ impl Decoder {
             .any(|frame| frame.width != context.width || frame.height != context.height)
         {
             return Err(invalid("native video output differs from configuration"));
-        }
-        if mode == TrackMode::Timed {
-            #[cfg(feature = "testing")]
-            {
-                // The decode work lease serializes batches. Each transfer to
-                // a retained slot moves the same allocation without copying.
-                let retained = lock(&reservation.slots)
-                    .iter()
-                    .filter(|slot| slot.strong_count() != 0)
-                    .count();
-                let mut memory = lock(&reservation.memory);
-                memory.batch = memory.batch.max(output.len());
-                memory.live = memory.live.max(retained + output.len());
-            }
-            let mut frames = Vec::with_capacity(output.len());
-            for frame in output {
-                let index = context
-                    .pending
-                    .iter()
-                    .position(|(pts, _, _)| *pts == frame.pts_us)
-                    .ok_or_else(|| invalid("timed decoder returned an unknown PTS"))?;
-                let (pts, end, surface) = context.pending.remove(index);
-                if surface != scope.surface {
-                    continue;
-                }
-                frames.push(TimedImage {
-                    pts,
-                    end,
-                    image: context.convert(frame)?,
-                });
-            }
-            return publish_timed(
-                shared,
-                changed,
-                scope,
-                &reservation,
-                TimedBatch {
-                    frames,
-                    random_access,
-                    drained: record.is_none(),
-                },
-                record,
-            );
         }
         // Live playback coalesces a returned batch to its latest presentation
         // timestamp. Every picture was decoded to preserve reference state;
@@ -809,7 +843,7 @@ impl Decoder {
         let decoded_pts = newest.as_ref().map(|frame| frame.pts_us);
         let image = if let Some(frame) = newest {
             let pts = frame.pts_us;
-            let image = context.convert(frame)?;
+            let image = convert(&*context.color, &mut context.row, frame)?;
             Some((image, pts))
         } else {
             None
@@ -887,7 +921,7 @@ impl Decoder {
                 let frame = Frame {
                     #[cfg(feature = "testing")]
                     selected: None,
-                    incarnation: Arc::downgrade(&reservation._token),
+                    incarnation: Arc::downgrade(&reservation._charge.token),
                     image,
                     pts,
                     epoch,

@@ -23,6 +23,9 @@ mod transport;
 mod vector_retention;
 pub use overlay_relay::{OverlayHostRequest, OverlayLayout};
 
+#[cfg(any(feature = "vector-video", feature = "vector-audio"))]
+#[doc(inline)]
+pub use crate::resource_budget::{ResourceBudget, ResourcePermit};
 pub use config::{
     BridgeClipRect, BridgeHoldSnapshot, BridgeKeyframeRequest, BridgeMetrics, BridgeNode,
     BridgeOverlayWindow, BridgePlayRequest, BridgePositionSnapshot, BridgeSource,

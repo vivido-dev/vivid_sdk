@@ -70,6 +70,42 @@ pub(super) fn charge(state: &mut State, bytes: usize) -> io::Result<Arc<()>> {
     Ok(token)
 }
 
+/// Memory held for one audio or video track, in this presenter and across the host.
+#[cfg(any(feature = "vector-video", feature = "vector-audio"))]
+pub(super) struct MediaCharge {
+    pub(super) token: Arc<()>,
+    _permit: Option<crate::resource_budget::ResourcePermit>,
+}
+
+// The host-wide permit retires with the owning reservation, so pixels still held
+// by a closed pane keep their capacity until its last GUI or GPU reference dies.
+#[cfg(any(feature = "vector-video", feature = "vector-audio"))]
+pub(super) fn charge_media(state: &mut State, bytes: usize) -> io::Result<MediaCharge> {
+    let permit = state
+        .native_media_budget
+        .as_ref()
+        .map(|budget| budget.try_acquire_many(bytes))
+        .transpose()?;
+    Ok(MediaCharge {
+        token: charge(state, bytes)?,
+        _permit: permit,
+    })
+}
+
+#[cfg(any(feature = "vector-video", feature = "vector-audio"))]
+pub(super) fn media_available(state: &State, bytes: usize) -> bool {
+    state
+        .native_charges
+        .iter()
+        .filter(|(_, token)| token.strong_count() != 0)
+        .try_fold(bytes as u64, |sum, (n, _)| sum.checked_add(*n as u64))
+        .is_some_and(|n| n <= state.config.media.aggregate_retained_bytes)
+        && state
+            .native_media_budget
+            .as_ref()
+            .is_none_or(|budget| budget.available(bytes))
+}
+
 pub(super) fn supports_kind(kind: &KindConfiguration) -> bool {
     match kind {
         KindConfiguration::VectorScene(_) => true,
@@ -234,6 +270,29 @@ pub struct NativeVectorHost {
     input: input::InputState,
 }
 impl NativeVectorHost {
+    /// Charges this pane's audio and video to a budget shared with other panes.
+    ///
+    /// The budget counts bytes and applies in addition to this presenter's own
+    /// `aggregate_retained_bytes`. Drawings and still images are not charged to
+    /// it, so playback in one pane cannot refuse another pane's interface.
+    ///
+    /// # Errors
+    /// Rejects an already authenticated presenter.
+    #[cfg(any(feature = "vector-video", feature = "vector-audio"))]
+    pub fn share_media_budget(
+        &mut self,
+        budget: crate::presenter::ResourceBudget,
+    ) -> io::Result<()> {
+        let mut state = lock(&self.presenter.state);
+        if !state.sessions.is_empty() {
+            return Err(invalid(
+                "a shared media budget must be set before authentication",
+            ));
+        }
+        state.native_media_budget = Some(budget);
+        Ok(())
+    }
+
     /// Enables native live and timed audio before any producer authenticates.
     ///
     /// Device and decoder work stays on bounded source workers. This opt-in

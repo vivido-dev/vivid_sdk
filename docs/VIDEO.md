@@ -43,6 +43,9 @@ codec, so an oversized initialization header can fail before packet decoding.
 `max_frame_bytes` limits one image independently of `max_output_bytes`, which
 limits the complete returned batch. The native pixel bound uses the smaller of
 those ceilings; allowing a larger batch never enlarges one image.
+`Decoder::push_each` and `finish_each` hand over each picture before converting
+the next, so a host that stores pictures in its own bounded slots needs room for
+one more rather than for a whole reordered batch. The callback may block.
 This complements the checks before RGBA allocation; it does not account all
 codec reference buffers or enforce a call deadline.
 

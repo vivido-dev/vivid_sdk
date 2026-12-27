@@ -770,7 +770,7 @@ fn mixed_mode_av_activation_is_atomic_and_does_not_start_a_peer() {
 
 #[test]
 fn native_audio_reserves_resources_before_creating_a_device_worker() {
-    let (p, _host) = fixture_budget(true, 40 * 1024 * 1024);
+    let (p, _host) = fixture_budget(true, 16 * 1024 * 1024);
     let mut peer = Peer::new(&p);
     let mut config = configuration(TrackMode::Live);
     config.track_id = 2;

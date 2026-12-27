@@ -881,6 +881,8 @@ struct State {
     video_host: bool,
     #[cfg(feature = "vector-render")]
     native_charges: Vec<(usize, std::sync::Weak<()>)>,
+    #[cfg(any(feature = "vector-video", feature = "vector-audio"))]
+    native_media_budget: Option<crate::resource_budget::ResourceBudget>,
     #[cfg(feature = "vector-render")]
     native_hidden: HashSet<PaneId>,
     #[cfg(feature = "vector-render")]
@@ -1637,6 +1639,8 @@ impl VirtualVivid {
             video_host: false,
             #[cfg(feature = "vector-render")]
             native_charges: Vec::new(),
+            #[cfg(any(feature = "vector-video", feature = "vector-audio"))]
+            native_media_budget: None,
             #[cfg(feature = "vector-render")]
             native_hidden: HashSet::new(),
             #[cfg(feature = "vector-render")]

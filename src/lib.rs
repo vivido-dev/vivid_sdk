@@ -61,6 +61,8 @@ pub mod gui_process;
 pub mod gui_remote;
 #[cfg(all(feature = "gui-wayland", target_os = "linux"))]
 pub mod gui_wayland;
+#[cfg(any(feature = "gui", feature = "vector-video", feature = "vector-audio"))]
+mod resource_budget;
 
 mod audio_input;
 mod channel;

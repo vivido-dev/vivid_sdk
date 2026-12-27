@@ -4,10 +4,7 @@
 use super::super::native_sync_tests::av;
 use super::*;
 
-#[test]
-fn stopped_full_ring_does_not_wait_for_space_before_reporting_failure() {
-    let (presenter, _host) = av::fixture();
-    let peer = av::Peer::new(&presenter, 0);
+fn scope(presenter: &VirtualVivid, peer: &av::Peer) -> Admission {
     let key = TrackKey {
         surface: SurfaceKey {
             session: peer.session.info().session_id,
@@ -16,17 +13,57 @@ fn stopped_full_ring_does_not_wait_for_space_before_reporting_failure() {
         },
         track: 1,
     };
-    let scope = {
-        let state = lock(&presenter.state);
-        let track = &state.tracks[&key];
-        Admission::capture(
-            &state,
-            key,
-            track.state.channel_generation,
-            track.channel_writer.as_ref().unwrap(),
-        )
-        .unwrap()
+    let state = lock(&presenter.state);
+    let track = &state.tracks[&key];
+    Admission::capture(
+        &state,
+        key,
+        track.state.channel_generation,
+        track.channel_writer.as_ref().unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_wide_device_charges_only_its_difference_and_leaves_another_owner_alone() {
+    let (presenter, mut host) = av::fixture();
+    let wide = av::Peer::new(&presenter, 0);
+    let peer = av::Peer::new(&presenter, 16);
+    drop(host.prepare(1, 1.).unwrap());
+    let (wide, peer) = (scope(&presenter, &wide), scope(&presenter, &peer));
+    let mut state = lock(&presenter.state);
+    let used = |state: &State| -> usize {
+        state
+            .native_charges
+            .iter()
+            .filter(|(_, token)| token.strong_count() != 0)
+            .map(|(bytes, _)| *bytes)
+            .sum()
     };
+    let before = used(&state);
+    admit_ring(&mut state, &wide, STANDARD_RING_SAMPLES).unwrap();
+    assert_eq!(used(&state), before);
+    // Sixteen channels at 48 kHz need twice the standard two seconds.
+    let ring = 2 * STANDARD_RING_SAMPLES;
+    admit_ring(&mut state, &wide, ring).unwrap();
+    let grown = before + sample_bytes(STANDARD_RING_SAMPLES).unwrap();
+    assert_eq!(used(&state), grown);
+    // A replacement worker on the same or a smaller device reuses the room.
+    admit_ring(&mut state, &wide, ring).unwrap();
+    admit_ring(&mut state, &wide, STANDARD_RING_SAMPLES).unwrap();
+    assert_eq!(used(&state), grown);
+    state.config.media.aggregate_retained_bytes = grown as u64;
+    assert!(admit_ring(&mut state, &peer, ring).is_err());
+    assert_eq!(used(&state), grown);
+    assert!(state.tracks[&peer.key].audio_reservation.is_some());
+    assert!(state.tracks[&wide.key].audio_reservation.is_some());
+}
+
+#[test]
+fn stopped_full_ring_does_not_wait_for_space_before_reporting_failure() {
+    let (presenter, _host) = av::fixture();
+    let peer = av::Peer::new(&presenter, 0);
+    let scope = scope(&presenter, &peer);
     let output = Output::test_output();
     let channel = output.channel(1).unwrap();
     let capacity = output.ring_capacity_samples() as usize;

@@ -682,21 +682,30 @@ audio was explicitly enabled.
 `terminal_with_overlay` is a generic presenter preset, not that selection. The
 compositor already filters its offered profiles to its implemented services.
 
-Admission reserves two complete output buffers, a serialized decode batch of
-`maximum_reorder_depth + 1` complete images and one conversion row against the
-same aggregate native drawing budget as
-vector, raster and encoded-image work. A source's reservation is charged before
+Admission reserves two complete output buffers, the timed queue, decoded output
+and one conversion row against the same aggregate native drawing budget as
+vector, raster and encoded-image work. Timed playback moves each picture into a
+retained slot before converting the next, including while draining, so its
+decoded output is one image whatever `maximum_reorder_depth` declares. Live
+playback collects a release to keep its newest picture and reserves
+`maximum_reorder_depth + 1` images. A source's reservation is charged before
 its runtime begins. Each image is independently limited to 8,192 per axis and
-64 MiB. The complete decode batch is additionally limited to 256 MiB, with checked
+64 MiB. Decoded output is additionally limited to 256 MiB, with checked
 total reservation sizes. Probes observe current budget
 availability; they do not reserve it. Native codec reference memory, transform
 tables and other library-internal allocations are additional memory.
 
+`NativeVectorHost::share_media_budget` also charges audio and video to one
+`ResourceBudget` shared by several presenters. A track must fit both limits, and
+its shared charge lasts until the last GUI or GPU reference to its pictures
+retires, even after its presenter closes. Drawings and still images are not
+charged to it, so playback in one pane cannot refuse another pane's interface.
+
 With `testing`, `VirtualVivid::timed_video_memory_for_test` reports counters
 for a presenter with exactly one timed video track. The track's reservation
 keeps its high-water marks across channel changes. Retained slots include the
-timed queue. The live count measures retained slots plus a returning decode
-batch before those pictures move into the queue. The presenter charge is a
+timed queue. The live count measures retained slots plus the decoded picture
+that has not yet moved into the queue. The presenter charge is a
 snapshot of all live native reservations. GPU allocations and process memory
 require separate measurements.
 

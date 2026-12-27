@@ -42,7 +42,7 @@ fn private_endpoint_removal_and_same_uid_return_preserve_peer() {
     let id = cpal::DeviceId::new(default.host(), &uid);
     assert!(host.device_by_id(&id).is_none());
     let mut endpoint = Aggregate::create(&uid, default.id());
-    let open = || testing::open_device(&id, 1, Limits::default());
+    let open = || testing::open_device(&id, 1, Limits::default(), |_| Ok(()));
     until("aggregate output format", || {
         host.device_by_id(&id)
             .is_some_and(|d| d.default_output_config().is_ok())

@@ -363,11 +363,37 @@ impl Decoder {
         packet: ParsedVideoPacket<'_>,
         discard_before_pts_us: Option<i64>,
     ) -> io::Result<(Vec<DecodedFrame>, u64)> {
-        if packet.data.len() > self.max_packet {
-            return Err(invalid("video access unit exceeds configured size"));
-        }
         if packet.data.is_empty() {
             return Ok((Vec::new(), 0));
+        }
+        self.send(packet)?;
+        self.receive_frames(false, discard_before_pts_us)
+    }
+
+    /// Decodes one access unit, delivering each picture before converting the next.
+    ///
+    /// Only one converted picture exists at a time unless `deliver` keeps it, so
+    /// the declared reorder depth does not add output memory. Batch limits do not
+    /// apply; each picture still obeys the per-picture limits. `deliver` may block.
+    ///
+    /// # Errors
+    /// Rejects oversized input or a native decoding failure, and returns the first
+    /// error from `deliver`. Pictures delivered before an error stay delivered.
+    pub fn push_each(
+        &mut self,
+        packet: ParsedVideoPacket<'_>,
+        deliver: impl FnMut(DecodedFrame) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if packet.data.is_empty() {
+            return Ok(());
+        }
+        self.send(packet)?;
+        self.receive_each(None, |_| Ok(()), deliver).map(drop)
+    }
+
+    fn send(&mut self, packet: ParsedVideoPacket<'_>) -> io::Result<()> {
+        if packet.data.len() > self.max_packet {
+            return Err(invalid("video access unit exceeds configured size"));
         }
         let size = c_int::try_from(packet.data.len())
             .map_err(|_| invalid("encoded packet exceeds FFmpeg i32 size"))?;
@@ -396,7 +422,7 @@ impl Decoder {
         // SAFETY: this initialized packet is uniquely owned; the decoder retains its own references to submitted data.
         unsafe { av_packet_unref(self.packet) };
         check_ffmpeg("decoder rejected encoded packet", send_result)?;
-        self.receive_frames(false, discard_before_pts_us)
+        Ok(())
     }
 
     /// Drains delayed pictures after the media channel reaches clean EOS.
@@ -404,12 +430,29 @@ impl Decoder {
     /// # Errors
     /// Returns native decoding errors or output-limit violations.
     pub fn finish(&mut self) -> io::Result<Vec<DecodedFrame>> {
+        self.send_end()?;
+        self.receive_frames(true, None).map(|(frames, _)| frames)
+    }
+
+    /// Drains delayed pictures, delivering each before converting the next.
+    ///
+    /// # Errors
+    /// Returns native decoding errors or the first error from `deliver`.
+    pub fn finish_each(
+        &mut self,
+        deliver: impl FnMut(DecodedFrame) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.send_end()?;
+        self.receive_each(None, |_| Ok(()), deliver).map(drop)
+    }
+
+    fn send_end(&mut self) -> io::Result<()> {
         // SAFETY: context and any non-null packet are live; FFmpeg references packet data before the caller unreferences it.
         let result = unsafe { avcodec_send_packet(self.context, ptr::null()) };
         if result < 0 && result != AVERROR_EOF {
             return Err(ffmpeg_error("could not drain decoder", result));
         }
-        self.receive_frames(true, None).map(|(frames, _)| frames)
+        Ok(())
     }
 
     fn receive_frames(
@@ -417,45 +460,76 @@ impl Decoder {
         draining: bool,
         discard_before_pts_us: Option<i64>,
     ) -> io::Result<(Vec<DecodedFrame>, u64)> {
+        let Limits {
+            max_output_bytes,
+            max_output_frames,
+            ..
+        } = self.limits;
         let mut output = Vec::new();
-        let mut discarded = 0_u64;
         let mut output_bytes = 0usize;
-        loop {
-            // SAFETY: context and frame are live uniquely owned allocations; a successful result initializes the frame.
-            let result = unsafe { avcodec_receive_frame(self.context, self.frame) };
-            if result == -libc::EAGAIN || result == AVERROR_EOF {
-                break;
-            }
-            check_ffmpeg("could not receive decoded frame", result)?;
-            // SAFETY: self owns a successfully decoded live AVFrame and the verified ABI selects its field offsets.
-            let pts_us = unsafe { self.abi.frame_pts(self.frame) };
-            if decoded_frame_is_late(pts_us, discard_before_pts_us) {
-                discarded = discarded.saturating_add(1);
-            } else {
-                // Preflight the complete batch before allocating another RGBA
-                // frame, including pictures released during decoder draining.
-                // SAFETY: successful receive initialized this decoder-owned frame.
-                let frame = unsafe { self.abi.frame(self.frame) };
-                let bytes = self.limits.frame_bytes(
-                    u32::try_from(frame.width).map_err(|_| invalid("invalid decoded width"))?,
-                    u32::try_from(frame.height).map_err(|_| invalid("invalid decoded height"))?,
-                )?;
+        let mut output_frames = 0usize;
+        let discarded = self.receive_each(
+            discard_before_pts_us,
+            // Preflight the complete batch before allocating another RGBA
+            // frame, including pictures released during decoder draining.
+            |bytes| {
                 output_bytes = output_bytes
                     .checked_add(bytes)
-                    .filter(|n| *n <= self.limits.max_output_bytes)
+                    .filter(|n| *n <= max_output_bytes)
                     .ok_or_else(|| invalid("video output batch exceeds byte limit"))?;
-                if output.len() == self.limits.max_output_frames {
+                if output_frames == max_output_frames {
                     return Err(invalid("video output batch exceeds frame limit"));
                 }
-                output.push(self.convert_frame()?);
-            }
-            // SAFETY: self owns this initialized frame and no borrowed pixel/sample data is used after unref.
-            unsafe { av_frame_unref(self.frame) };
-        }
+                output_frames += 1;
+                Ok(())
+            },
+            |frame| {
+                output.push(frame);
+                Ok(())
+            },
+        )?;
         if draining && output.is_empty() {
             log::debug!("Vivid decoder drained without an additional frame");
         }
         Ok((output, discarded))
+    }
+
+    // Admission runs before each conversion allocates. The native frame is
+    // released before delivery, which may block while a consumer makes room.
+    fn receive_each(
+        &mut self,
+        discard_before_pts_us: Option<i64>,
+        mut admit: impl FnMut(usize) -> io::Result<()>,
+        mut deliver: impl FnMut(DecodedFrame) -> io::Result<()>,
+    ) -> io::Result<u64> {
+        let mut discarded = 0_u64;
+        loop {
+            // SAFETY: context and frame are live uniquely owned allocations; a successful result initializes the frame.
+            let result = unsafe { avcodec_receive_frame(self.context, self.frame) };
+            if result == -libc::EAGAIN || result == AVERROR_EOF {
+                return Ok(discarded);
+            }
+            check_ffmpeg("could not receive decoded frame", result)?;
+            // SAFETY: self owns a successfully decoded live AVFrame and the verified ABI selects its field offsets.
+            let pts_us = unsafe { self.abi.frame_pts(self.frame) };
+            let converted = if decoded_frame_is_late(pts_us, discard_before_pts_us) {
+                discarded = discarded.saturating_add(1);
+                None
+            } else {
+                // SAFETY: successful receive initialized this decoder-owned frame.
+                let frame = unsafe { self.abi.frame(self.frame) };
+                admit(self.limits.frame_bytes(
+                    u32::try_from(frame.width).map_err(|_| invalid("invalid decoded width"))?,
+                    u32::try_from(frame.height).map_err(|_| invalid("invalid decoded height"))?,
+                )?)?;
+                Some(self.convert_frame()?)
+            };
+            // SAFETY: self owns this initialized frame and no borrowed pixel/sample data is used after unref.
+            unsafe { av_frame_unref(self.frame) };
+            if let Some(frame) = converted {
+                deliver(frame)?;
+            }
+        }
     }
 
     fn convert_frame(&mut self) -> io::Result<DecodedFrame> {
@@ -928,6 +1002,39 @@ mod tests {
         }
         assert_eq!(emitted, [0, 40_000, 80_000, 120_000]);
         decoder
+    }
+    #[test]
+    fn delivering_each_picture_drains_reordering_within_a_one_picture_limit() {
+        // A one-picture batch limit would refuse the two pictures released at EOS.
+        let limits = Limits {
+            max_output_frames: 1,
+            max_output_bytes: 1024,
+            recycle_buffers: false,
+            ..small_limits()
+        };
+        assert!(reordered(limits).finish().is_err());
+        let mut decoder = reordered(limits);
+        let mut drained = Vec::new();
+        decoder
+            .finish_each(|frame| {
+                drained.push(frame.pts_us);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(drained, [160_000, 200_000]);
+
+        let mut decoder = Decoder::with_limits(&small_config(), TrackMode::Timed, limits).unwrap();
+        let mut refused = 0;
+        let error = decoder
+            .push_each(packet(&RED[..652], 1, 0), |_| {
+                refused += 1;
+                Err(invalid("consumer retired"))
+            })
+            .unwrap_err();
+        assert_eq!(
+            (refused, error.to_string().as_str()),
+            (1, "consumer retired")
+        );
     }
     #[test]
     fn live_reordering_preserves_pts_and_keeps_image_and_batch_limits_independent() {

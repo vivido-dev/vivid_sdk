@@ -410,6 +410,22 @@ impl Output {
     /// Returns an error for invalid generation/limits, unsupported device format,
     /// excessive ring storage, or native device/stream failure.
     pub fn open_with_limits(channel_generation: u64, limits: Limits) -> io::Result<Arc<Self>> {
+        Self::open_admitted(channel_generation, limits, |_| Ok(()))
+    }
+
+    /// Opens the default device after a caller admits its actual ring size.
+    ///
+    /// `admit` receives the ring capacity in interleaved samples once the device
+    /// format is known, before the ring or stream is allocated. A caller can
+    /// reserve exactly that memory without a separate, racing format query.
+    ///
+    /// # Errors
+    /// Returns the error from `admit`, or any error of [`Self::open_with_limits`].
+    pub fn open_admitted(
+        channel_generation: u64,
+        limits: Limits,
+        admit: impl FnOnce(usize) -> io::Result<()>,
+    ) -> io::Result<Arc<Self>> {
         if channel_generation == 0 {
             return Err(retired_channel());
         }
@@ -417,13 +433,14 @@ impl Output {
         let device = host.default_output_device().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "no default audio output device")
         })?;
-        Self::open_device(device, channel_generation, limits)
+        Self::open_device(device, channel_generation, limits, admit)
     }
 
     fn open_device(
         device: cpal::Device,
         channel_generation: u64,
         limits: Limits,
+        admit: impl FnOnce(usize) -> io::Result<()>,
     ) -> io::Result<Arc<Self>> {
         let supported = device.default_output_config().map_err(|error| {
             io::Error::other(format!("could not query the audio output: {error}"))
@@ -434,6 +451,7 @@ impl Output {
             sample_rate: config.sample_rate,
             channels: config.channels,
         })?;
+        admit(ring_capacity_samples)?;
         let shared = Arc::new(Shared {
             channel_generation: AtomicU64::new(channel_generation),
             ready_generation: AtomicU64::new(channel_generation),

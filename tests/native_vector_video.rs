@@ -500,9 +500,10 @@ fn timed_reordered_eos_preserves_future_pictures_and_requires_final_display() {
     {
         let memory = p.timed_video_memory_for_test().unwrap();
         assert_eq!(memory.picture_bytes, 1024);
-        assert_eq!(memory.video_bytes, 18 * 1024 + 64);
+        assert_eq!(memory.video_bytes, 16 * 1024 + 64);
         assert_eq!(memory.presenter_bytes, memory.video_bytes + 3 * 1024 + 64);
-        assert_eq!(memory.batch, 2);
+        // Two pictures drain at EOS, but only one ever waits outside a slot.
+        assert_eq!(memory.batch, 1);
         assert_eq!(memory.live, 6);
         assert_eq!(memory.retained, 6);
         assert!(memory.queued <= memory.retained);
@@ -777,15 +778,20 @@ fn live_reordered_video_drains_to_its_latest_pts_and_only_display_ends_the_owner
 }
 
 #[test]
-fn timed_1080p_requires_the_complete_queue_and_reorder_reservation() {
+fn timed_1080p_requires_the_complete_queue_whatever_depth_is_declared() {
     const FRAME: u64 = 1920 * 1080 * 4;
-    const FULL: u64 = (7 + 2 + 17) * FRAME + 1920 * 4;
+    const FULL: u64 = (7 + 2 + 1) * FRAME + 1920 * 4;
+    const PANE: u64 = 128 << 20;
     for (limit, rate, expected) in [
         (64 << 20, 24_000, false),
         (FULL - 1, 24_000, false),
         (FULL, 24_000, true),
         (FULL, 25_000, false),
         (FULL + FRAME, 25_000, true),
+        // One 128 MiB pane holds 30 fps, including a busy second of 32 records.
+        (PANE, 30_000, true),
+        (PANE, 32_000, true),
+        (PANE, 60_000, false),
     ] {
         let mut config = PresenterConfig::terminal_with_overlay(MediaConfig::default());
         config.media.aggregate_retained_bytes = limit;
@@ -812,12 +818,17 @@ fn timed_1080p_requires_the_complete_queue_and_reorder_reservation() {
         };
         video.coded_width = 1920;
         video.coded_height = 1080;
-        video.maximum_reorder_depth = 16;
-        assert_eq!(
-            a.session.probe_track(&probe).unwrap().supported,
-            expected,
-            "limit {limit}, rate {rate}"
-        );
+        for depth in [0, 16, 64] {
+            let KindConfiguration::Video(video) = &mut probe.kind else {
+                unreachable!()
+            };
+            video.maximum_reorder_depth = depth;
+            assert_eq!(
+                a.session.probe_track(&probe).unwrap().supported,
+                expected,
+                "limit {limit}, rate {rate}, depth {depth}"
+            );
+        }
     }
 }
 
@@ -1021,6 +1032,63 @@ fn retired_video_images_hold_their_budget_until_every_receipt_retires() {
         video.maximum_reorder_depth = 1;
     }
     assert!(!a.session.probe_track(&probe).unwrap().supported);
+}
+#[test]
+fn panes_share_one_media_budget_without_sharing_owners_or_failing_early() {
+    // Every pane reuses the same context, surface and track IDs. Two live tracks
+    // fit exactly; the third pane is refused until a closed pane's pixels retire.
+    const TRACK: usize = 3 * 1024 + 64;
+    let budget = vivid_sdk::presenter::ResourceBudget::new(2 * TRACK);
+    let pane = || {
+        let p = Arc::new(
+            VirtualVivid::start_configured_eventless(
+                SocketListener::bind("tcp:127.0.0.1:0").unwrap(),
+                PresenterConfig::terminal_with_overlay(MediaConfig::default()),
+            )
+            .unwrap(),
+        );
+        let mut host = NativeVectorHost::attach(p.clone(), "").unwrap();
+        host.share_media_budget(budget.clone()).unwrap();
+        p.update_metrics(1, 32, 32, (1, 1));
+        (p, host)
+    };
+    let (first, mut first_host) = pane();
+    let (second, mut second_host) = pane();
+    let mut a = Peer::new(&first, 0);
+    assert!(first_host.share_media_budget(budget.clone()).is_err());
+    let b = Peer::new(&second, 0);
+    b.decoded(10_000);
+    assert_eq!(budget.used(), 2 * TRACK);
+    let mut config = a.track.configuration().unwrap();
+    // A pane's own limit still has room, so only the shared budget refuses this.
+    config.track_id = 2;
+    assert!(
+        a.session
+            .create_track(config.clone(), &Default::default())
+            .is_err()
+    );
+    let mut probe = config.clone();
+    probe.track_id = 0;
+    assert!(!a.session.probe_track(&probe).unwrap().supported);
+    assert_eq!(budget.used(), 2 * TRACK, "a refusal must not leak capacity");
+
+    let held = prepare(&mut second_host, 1);
+    drop((b, second_host));
+    second.shutdown();
+    drop(second);
+    assert!(
+        !a.session.probe_track(&probe).unwrap().supported,
+        "a closed pane's displayed pixels still hold the shared budget"
+    );
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while budget.used() != TRACK {
+        assert!(Instant::now() < deadline, "retired pane kept its charge");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(a.session.create_track(config, &Default::default()).is_ok());
+    assert_eq!(budget.used(), 2 * TRACK);
+    a.decoded(10_000);
 }
 #[test]
 fn dropping_the_native_host_retires_video_channels_without_reenabling_synthetic_display() {
