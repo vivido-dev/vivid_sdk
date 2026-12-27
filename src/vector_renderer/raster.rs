@@ -198,6 +198,35 @@ impl RasterDrawing {
             ))
             * Affine::scale_non_uniform(sx, sy)
     }
+    /// Returns straight RGBA and normalized destination bounds (x, y, width, height)
+    /// for a single linearly sampled contained image. Hosts can draw this as one
+    /// sprite only when there are no other layers. More complex placements
+    /// require the normal compositor.
+    pub fn contained_sprite(&self, width: u32, height: u32) -> Option<(&[u8], [f32; 4])> {
+        if self.fit != crate::Fit::Contain
+            || !self.linear_sampling
+            || self.opacity != u16::MAX
+            || self.clip.is_some()
+            || self.image.data.alpha_type != ImageAlphaType::Alpha
+            || width == 0
+            || height == 0
+            || self.validate().is_err()
+        {
+            return None;
+        }
+        let [sx, _, _, sy, x, y] = self.transform().as_coeffs();
+        let (w, h) = (f64::from(width), f64::from(height));
+        let iw = f64::from(self.image.data.width) * sx;
+        let ih = f64::from(self.image.data.height) * sy;
+        if x < 0. || y < 0. || x + iw > w || y + ih > h || iw < 1. || ih < 1. {
+            return None;
+        }
+        Some((
+            self.image.data.data.data(),
+            [x / w, y / h, iw / w, ih / h].map(|v| v as f32),
+        ))
+    }
+
     /// Compares immutable pixels, ownership and complete placement metadata.
     pub fn same_content(&self, other: &Self) -> bool {
         self.surface == other.surface
@@ -210,5 +239,53 @@ impl RasterDrawing {
             && self.linear_sampling == other.linear_sampling
             && self.opacity == other.opacity
             && Arc::ptr_eq(&self.image, &other.image)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vivid_protocol::identity::{PresenterInstanceId, SessionIdentity};
+
+    #[test]
+    fn contained_sprite_respects_scaled_placement_and_falls_back_for_other_layers() {
+        let mut drawing = RasterDrawing {
+            surface: SessionIdentity::new(PresenterInstanceId([1; 16]), 1)
+                .unwrap()
+                .context(1)
+                .unwrap()
+                .surface(1)
+                .unwrap(),
+            node_context: 1,
+            node_id: 1,
+            bounds: Rect::new(2., 1., 8., 8.).unwrap(),
+            clip: None,
+            scale: 2.,
+            fit: crate::Fit::Contain,
+            linear_sampling: true,
+            opacity: u16::MAX,
+            image: Arc::new(
+                RasterImage::new(2, 1, Arc::from([1, 2, 3, 255, 4, 5, 6, 255])).unwrap(),
+            ),
+        };
+        let (rgba, rect) = drawing.contained_sprite(32, 16).unwrap();
+        assert_eq!(rgba, &[1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(rect, [0.125, 0.375, 0.5, 0.5]);
+        assert!(drawing.contained_sprite(19, 16).is_none());
+        assert!(drawing.contained_sprite(32, 0).is_none());
+        drawing.clip = Some(drawing.bounds);
+        assert!(drawing.contained_sprite(32, 16).is_none());
+        drawing.clip = None;
+        drawing.opacity -= 1;
+        assert!(drawing.contained_sprite(32, 16).is_none());
+        drawing.opacity = u16::MAX;
+        drawing.linear_sampling = false;
+        assert!(drawing.contained_sprite(32, 16).is_none());
+        drawing.linear_sampling = true;
+        drawing.fit = crate::Fit::Cover;
+        assert!(drawing.contained_sprite(32, 16).is_none());
+        drawing.fit = crate::Fit::Contain;
+        drawing.scale = f64::NAN;
+        assert!(drawing.contained_sprite(32, 16).is_none());
     }
 }
