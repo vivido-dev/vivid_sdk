@@ -8,6 +8,9 @@ license = "Apache-2.0"
 description = "Reusable full-duplex Vivid Protocol 1.5 producer and presenter SDK"
 readme = "README.md"
 repository = "https://github.com/vivido-dev/vivid_sdk"
+# The GUI features need private forks that crates.io cannot resolve. Adding version requirements
+# would select the unmodified upstream crates; publish with scripts/publish_crates.py instead.
+publish = false
 
 # The Python, Node, and Lua bindings have their own release channels (PyPI/npm/LuaRocks). Keep
 # them and their tooling out of the Rust crate.

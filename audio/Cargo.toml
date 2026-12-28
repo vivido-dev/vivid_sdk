@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
 description = "Bounded native audio decoding and resampling for Vivid application hosts"
+repository = "https://github.com/vivido-dev/vivid_sdk"
 
 [workspace]
 

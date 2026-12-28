@@ -263,6 +263,24 @@ its own bulk connection. [Presenter implementation](src/presenter/bridge_file_dr
 
 See [MIGRATING-1.1-TO-1.5.md](MIGRATING-1.1-TO-1.5.md) for the old-to-new API mapping.
 
+## Publishing to crates.io
+
+Plain `cargo publish` is disabled for this crate. The `gui*` and `gpu-share*` features depend on
+private forks of GPUI, Smithay and wayland-rs, so the crates.io release omits them; use a path
+dependency on a checkout for those features. Every other feature is published.
+
+Publish `vivid_protocol` from its own repository first, then run:
+
+```sh
+python3 scripts/publish_crates.py            # package and compile everything, upload nothing
+python3 scripts/publish_crates.py --publish  # upload
+```
+
+The script requires Python 3.11 and publishes `vivid_sdk` together with the companion crates it
+needs: `vivid_local_control`, `vivid_video`, `vivid_audio`, `vivid_audio_output`,
+`vivid_vello_backend`, and `vivid_parley`, the patched Parley from `vendor/parley`. It skips
+versions already on crates.io, so raise a companion crate's version whenever its source changes.
+
 ## Physical playback observations
 
 `Session::track_query_handle()` provides a read-only handle for a bounded background observer.
