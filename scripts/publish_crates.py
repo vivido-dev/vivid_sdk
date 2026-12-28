@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Stage the crates.io form of vivid_sdk and its companion crates, then publish them.
 
-The desktop GUI and GPU-sharing features depend on private forks (GPUI, Smithay and
-wayland-rs) whose names belong to other projects on crates.io, so the published crate
-omits those features. The patched Parley is published as `vivid_parley`; its library
+The desktop GUI features depend on private forks (GPUI, Smithay and wayland-rs) whose
+names belong to other projects on crates.io, so the published crates omit those features. The patched Parley is published as `vivid_parley`; its library
 name stays `parley`.
 
 Without `--publish` this is a dry run: every staged crate is packaged and compiled, but
@@ -31,17 +30,17 @@ SOURCES = {
     "vivid_video": ROOT / "video",
     "vivid_audio": ROOT / "audio",
     "vivid_audio_output": ROOT / "audio-output",
+    "vivid_gpu_share": ROOT / "gpu-share",
     "vivid_vello_backend": ROOT / "vendor/vello-backend",
     "vivid_parley": ROOT / "vendor/parley",
     "vivid_sdk": ROOT,
 }
 RENAMED = {"parley": "vivid_parley"}
-# Private forks and the crate built on them; every feature that needs one is omitted.
+# Private forks; every feature that needs one is omitted.
 UNPUBLISHABLE = {
-    "gpui", "gpui_platform", "vivid_gpu_share", "smithay",
-    "wayland-backend", "wayland-client", "wayland-protocols",
+    "gpui", "gpui_platform", "smithay", "wayland-backend", "wayland-client", "wayland-protocols",
 }
-OMITTED_FEATURE_PREFIXES = ("gui", "gpu-share")
+OMITTED_FEATURE_PREFIX = "gui"
 OMITTED_FILES = ("src/gui_", "tests/gui_", "examples/rust/gui_")
 # Cargo generates these names itself and rejects packages that already contain them.
 RESERVED_FILES = {".cargo_vcs_info.json", "Cargo.toml.orig", "Cargo.toml", "Cargo.lock"}
@@ -103,7 +102,7 @@ def omit_private_features(manifest):
         removed |= blocked
         for name in blocked:
             del features[name]
-    unexpected = [name for name in removed if not name.startswith(OMITTED_FEATURE_PREFIXES)]
+    unexpected = [name for name in removed if not name.startswith(OMITTED_FEATURE_PREFIX)]
     if unexpected:
         sys.exit(f"These features now need a private fork: {', '.join(sorted(unexpected))}")
 
@@ -115,9 +114,9 @@ def omit_private_features(manifest):
             if isinstance(table[name], dict) and table[name].get("optional"):
                 del table[name]
 
-    for kind in ("bench", "example"):
+    for kind in {"bench", "example"} & manifest.keys():
         manifest[kind] = [
-            target for target in manifest.get(kind, [])
+            target for target in manifest[kind]
             if not removed.intersection(target.get("required-features", []))
         ]
     # The shared sources still mention the omitted features in `cfg` attributes.
@@ -133,9 +132,10 @@ def stage_crate(name, manifest, staged, stage):
     if name == "vivid_sdk":
         workspace = manifest["workspace"]
         omitted_directories = {"vendor", *workspace["members"], *workspace["exclude"]}
-        removed = omit_private_features(manifest)
-        print(f"vivid_sdk omits: {', '.join(sorted(removed))}")
     manifest.pop("workspace", None)
+    if name in {"vivid_sdk", "vivid_gpu_share"}:
+        removed = omit_private_features(manifest)
+        print(f"{name} omits: {', '.join(sorted(removed))}")
 
     package = manifest["package"]
     package.pop("publish", None)
