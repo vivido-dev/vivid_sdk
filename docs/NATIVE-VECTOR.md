@@ -201,9 +201,9 @@ publisher have [conformance coverage](AUDIO.md#native-hold-publisher), using
 test-only negotiation. Hold checkpoints now survive lease reconciliation;
 lease-driven replacement requests and fresh group admission are covered too.
 [Host and device retirement](AUDIO.md#native-host-and-device-retirement) now use
-the same transactions. Vivi's first-party producer recovery policy has native
+the same transactions. Vyu's first-party producer recovery policy has native
 conformance coverage. The compositor's vector frontend exposes a pane-local retry
-control and has a test-only rendered Vivi recovery check. Platform lifecycle and
+control and has a test-only rendered Vyu recovery check. Platform lifecycle and
 device-availability acceptance remain necessary before enabling the profile.
 
 The outer application must preserve physical event ordering. Keep display

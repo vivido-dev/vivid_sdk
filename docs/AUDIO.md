@@ -275,7 +275,7 @@ in ordinary builds; production attachments still withhold the profile.
 stops only a current clocked test binding in that controller's pane. It rejects
 foreign panes, mismatched generations and retired controllers, and never stops a
 hardware device. The real source worker then reports its usual scoped failure.
-Vivi's native conformance tests use it to exercise device recovery with a healthy
+Vyu's native conformance tests use it to exercise device recovery with a healthy
 video member and an independent owner reusing the same local IDs. Its linked
 and video-only tests also cover host replacement, paused priming, early resume,
 independent member epochs, repeated replacement and quit while unavailable.
@@ -285,7 +285,7 @@ host-owned native output and lets its worker retire the stream. It requires
 the live pane, owner, context, surface, track, revision, epoch and channel
 generation. The default system device remains available for the replacement
 stream. On macOS the native conformance fixture exercised this with a real
-CoreAudio callback, an independent Vivi process and a peer handling input.
+CoreAudio callback, an independent Vyu process and a peer handling input.
 The test observation carries its originating presenter in memory. A status from a second presenter with the
 same local IDs, or one reconstructed from serialized diagnostics, cannot
 stop this stream.
@@ -389,7 +389,7 @@ operation snapshots retain bounded metadata and weak identities, not native
 devices or decoder allocations. The conformance tests use real authenticated
 connections, FFmpeg and explicit clocked audio fixtures; they do not claim physical
 sound, GPU presentation or latency measurements. Host/device retirement extends
-these transactions as described below. Vivi now supplies audio-only, linked A/V
+these transactions as described below. Vyu now supplies audio-only, linked A/V
 and video-only recovery policy with real native conformance coverage. The
 compositor frontend exposes explicit pane-local retry controls. Platform
 lifecycle and device-availability acceptance remain necessary before

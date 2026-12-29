@@ -2871,7 +2871,7 @@ impl VirtualVivid {
                     // A keyframe has recovered the nested path only after the foreground bridge
                     // confirms that it reached the outer track. Clearing this at inner ingest
                     // lets a delayed recovery request overtake the delivery acknowledgement and
-                    // incorrectly send Vivi back into recovery after its good keyframe.
+                    // incorrectly send Vyu back into recovery after its good keyframe.
                     track.recovery_pending = false;
                     track.recovery_requested = false;
                     track.recovery_minimum_epoch = track.state.media_epoch;
@@ -11636,7 +11636,7 @@ mod tests {
         assert_eq!(
             presenter.request_keyframe(source, None, 5),
             KeyframeRequestOutcome::Damped,
-            "a recovery request racing a good in-flight keyframe must not make Vivi discard the \
+            "a recovery request racing a good in-flight keyframe must not make Vyu discard the \
              rest of the GOP"
         );
         assert!(

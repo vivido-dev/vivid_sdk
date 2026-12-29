@@ -1,7 +1,7 @@
 # Migrating `@vivido/vivid-sdk` from 1.5 to 2.0
 
 Version 2.0 replaces the package's implementation. The 1.5 package did not speak Vivid: it spawned
-the `vivi` binary and let that process do the work, which meant a Vivid producer had to be
+the `vyu` binary and let that process do the work, which meant a Vivid producer had to be
 installed beside it and the package's API could only be as rich as the CLI's flags. 2.0 is a
 napi-rs addon over the Rust SDK, so the protocol is in-process and the API is the SDK's.
 
@@ -28,13 +28,13 @@ The package no longer runs a subprocess, so the things that described one are go
 
 | 1.5 | 2.0 |
 |---|---|
-| `viviPathFromEnv(env)` | removed — there is no binary to locate |
-| `VVMUX_VIVI_BIN`, `VVMUX_VIVI_PROTOCOL_VERSION` | not read |
+| `vyuPathFromEnv(env)` | removed — there is no binary to locate |
+| `VVMUX_VYU_BIN`, `VVMUX_VYU_PROTOCOL_VERSION` | not read |
 | `pane.active` (the child process) | removed — there is no child |
-| `ShowOptions.zoom` | removed — zoom was a `vivi` flag |
+| `ShowOptions.zoom` | removed — zoom was a `vyu` flag |
 | `ShowOptions.inline`, `ShowOptions.noWait` | removed for the same reason |
 
-A capability passed through `VVMUX_VIVI_BIN`'s environment now reaches the SDK through the
+A capability passed through `VVMUX_VYU_BIN`'s environment now reaches the SDK through the
 standard discovery variables (`VIVID_ENDPOINT_*`, `VIVID_ROOT_SECRET`), read on the Rust side
 rather than in JavaScript.
 
