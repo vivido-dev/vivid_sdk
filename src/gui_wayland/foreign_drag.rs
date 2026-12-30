@@ -100,6 +100,11 @@ impl Foreign {
         self.active
     }
 
+    /// Whether the drag still follows the pointer.
+    pub(super) fn held(&self) -> bool {
+        self.active && !self.state.dropped && !self.state.ended
+    }
+
     /// Writes supplied bytes to receivers, closing each when done or expired.
     pub(super) fn poll(&mut self) {
         let now = Instant::now();

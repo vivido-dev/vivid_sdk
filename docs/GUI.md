@@ -1047,9 +1047,13 @@ Before the source's drag ends, `read_drag` and `poll_drag_read` read the accepte
 type from the source, at most 1 MiB within one second. `supply_foreign_drag` then
 serves those bytes to at most four of the target client's receivers, each with
 the same descriptor admission and a one-second deadline. `cancel_foreign_drag`
-withdraws an undropped offer, as does revocation. The source sees its drag
-cancelled, so it never deletes data because of a carried drop. OS drag-and-drop
-is unavailable. Data-control globals are absent.
+withdraws an undropped offer, as does revocation. Gaining activation keeps the
+offer, because dropping desktop files on a window activates it. After a drop the
+client can finish reading within that deadline even if focus moves. The source
+sees its drag cancelled, so it never deletes data because of a carried drop.
+The display itself never exchanges drags with the desktop. An embedder can
+present platform file drags as host drags, and pass a client's file list to
+`Window::start_file_drag`. Data-control globals are absent.
 
 A provider created with `gui_host::clipboard::Host::with_file_lists` can bridge
 `text/uri-list` on the ordinary clipboard. Primary selection remains text-only.
@@ -1137,7 +1141,7 @@ deadline as text. Both directions cap PNG bytes at 1 MiB. Up to two background
 workers normalize copies using the 8192-pixel dimension and 32 MiB decoded
 image limits. Primary selection remains text-only.
 
-OS drag-and-drop, full protocol-object/resource quotas, physical desktop acceptance, and a direct
+Desktop drags of text and images, physical desktop acceptance, and a direct
 seat/display backend remain later milestones.
 
 ## Trusted linked applications

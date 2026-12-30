@@ -45,6 +45,10 @@ typematic; this GUI helper supplies no input authority.
 headless callers. It drains one callback generation per turn and does not claim
 remote presentation. The SDK counter example updates through this callback path.
 
+`Window::start_file_drag` starts a native file drag for a held pointer whose own
+content, such as an embedded client, already began dragging. It uses the existing
+platform drag path and returns false when the platform cannot start one.
+
 `App::read_clipboard_text_async` accepts a selection and byte ceiling. Text entry
 lengths are checked before concatenation. Linux admits one external transfer per
 platform, retaining that permit until actual I/O finishes even if the awaiting

@@ -198,14 +198,19 @@ fn weston_display(
 #[test]
 #[ignore = "requires an installed Weston weston-dnd executable"]
 fn weston_carries_a_flower_into_another_display_as_a_copy() {
-    exercise_carried(false);
+    exercise_carried(false, false);
+}
+#[test]
+#[ignore = "requires an installed Weston weston-dnd executable"]
+fn a_carried_drop_survives_activation_and_later_focus_loss() {
+    exercise_carried(false, true);
 }
 #[test]
 #[ignore = "requires an installed Weston weston-dnd executable"]
 fn a_carried_weston_drag_withdrawn_before_its_drop_changes_neither_display() {
-    exercise_carried(true);
+    exercise_carried(true, false);
 }
-fn exercise_carried(withdraw: bool) {
+fn exercise_carried(withdraw: bool, activate: bool) {
     let (mut a, trace_a, mut weston_a, _pa, base_a) = weston_display(true);
     let (mut b, trace_b, mut weston_b, _pb, base_b) = weston_display(false);
     let (x, y) = flower(&base_a, 0).unwrap();
@@ -252,17 +257,22 @@ fn exercise_carried(withdraw: bool) {
         };
         assert!(!bytes.is_empty());
         b.supply_foreign_drag(&accepted, bytes);
-        // B drops without keyboard focus; only the carried gesture is admitted.
-        assert!(
-            !b.input(
-                base_b.target,
-                Input::Key {
-                    code: 30,
-                    pressed: true
-                }
-            )
-            .unwrap()
-        );
+        if activate {
+            b.set_active(true);
+            assert!(b.foreign_drag().is_some(), "activation withdrew the drag");
+        } else {
+            // B drops without keyboard focus; only the carried gesture is admitted.
+            assert!(
+                !b.input(
+                    base_b.target,
+                    Input::Key {
+                        code: 30,
+                        pressed: true
+                    }
+                )
+                .unwrap()
+            );
+        }
         input(
             &mut b,
             base_b.target,
@@ -271,6 +281,9 @@ fn exercise_carried(withdraw: bool) {
                 pressed: false,
             },
         );
+        if activate {
+            b.set_active(false);
+        }
         let copied = wait_protocol(&mut b, &trace_b, "wl_data_offer.finish()")
             .filter(|f| flower(f, 80).is_some())
             .unwrap_or_else(|| pump(&mut b, |f| flower(f, 80).is_some()));

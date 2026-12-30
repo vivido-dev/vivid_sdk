@@ -643,7 +643,11 @@ impl WaylandHost {
                 self.state.cancel_window_gesture();
                 self.state.dismiss_popups();
             }
-            self.revoke();
+            // An inactive display holds no other input, and dropping desktop files on a
+            // window activates it. Gaining input must not withdraw that drag.
+            if !(active && self.state.foreign.held()) {
+                self.revoke();
+            }
             self.active = active;
             self.sync_focus();
         }
@@ -906,8 +910,11 @@ impl WaylandHost {
         pointer.frame(&mut self.state);
     }
     fn revoke(&mut self) {
-        // Losing input withdraws a carried drag instead of dropping it.
-        self.cancel_foreign_drag();
+        // Losing input withdraws a carried drag instead of dropping it. After a drop
+        // the client may still read, within the receivers' own deadline.
+        if self.state.foreign.held() {
+            self.cancel_foreign_drag();
+        }
         self.state.windows.press = None;
         let time = self.origin.elapsed().as_millis() as u32;
         let pointer = self.state.seat.get_pointer().expect("pointer");
