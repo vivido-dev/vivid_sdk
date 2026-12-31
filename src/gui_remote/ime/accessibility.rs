@@ -51,6 +51,27 @@ struct RangeState {
     step: Option<f64>,
 }
 impl RangeState {
+    // Windows RangeValue submits an absolute number. The child only authorizes
+    // discrete actions, so never round a jump or replay a sequence of steps.
+    #[cfg(windows)]
+    fn requested_step(&self, requested: f64) -> Option<TreeAction> {
+        let value = self.value?;
+        let step = self.step?;
+        if !requested.is_finite()
+            || self.min.is_some_and(|min| requested < min)
+            || self.max.is_some_and(|max| requested > max)
+        {
+            return None;
+        }
+        if requested > value && requested == value + step {
+            Some(TreeAction::Increment)
+        } else if requested < value && requested == value - step {
+            Some(TreeAction::Decrement)
+        } else {
+            None
+        }
+    }
+
     fn supports(role: Role) -> bool {
         matches!(
             role,
@@ -551,14 +572,71 @@ impl AccessibilityTree {
         }
         let id = ids[&entry.id];
         builder.push_subtree(id, node, |subtree| {
+            // UIA Invoke sends Focus then Click to the same button. Dispatching
+            // Focus first can publish a new tree and retire the Click before it
+            // reaches the child. Coalesce only within this node's publication.
+            #[cfg(windows)]
+            let pending = (role == Role::Button
+                && self.supports(entry.id, TreeAction::Focus)
+                && self.supports(entry.id, TreeAction::Click))
+            .then(|| std::rc::Rc::new(std::cell::Cell::new(false)));
             for action in TreeAction::ALL {
                 if let Some(dispatch) = dispatch
                     && self.supports(entry.id, action)
                 {
                     let dispatch = dispatch.clone();
                     let target = entry.id;
+                    #[cfg(windows)]
+                    let pending = pending.clone();
                     subtree.on_action(action.native(), move |_, window, _| {
+                        #[cfg(windows)]
+                        if let Some(pending) = &pending {
+                            match action {
+                                TreeAction::Focus => {
+                                    if !pending.replace(true) {
+                                        let dispatch = dispatch.clone();
+                                        let pending = pending.clone();
+                                        window.on_next_frame(move |window, _| {
+                                            if pending.replace(false) {
+                                                dispatch(target, action, window);
+                                            }
+                                        });
+                                    }
+                                    return;
+                                }
+                                TreeAction::Click => pending.set(false),
+                                _ => (),
+                            }
+                        }
                         dispatch(target, action, window)
+                    });
+                }
+            }
+            #[cfg(windows)]
+            if let Some(dispatch) = dispatch
+                && matches!(role, Role::Slider | Role::SpinButton | Role::ScrollBar)
+                && let Some(range) = &entry.range
+                && range.value.is_some()
+                && range.step.is_some()
+            {
+                let target = entry.id;
+                let increment = self.supports(target, TreeAction::Increment);
+                let decrement = self.supports(target, TreeAction::Decrement);
+                if increment || decrement {
+                    let range = range.clone();
+                    let dispatch = dispatch.clone();
+                    use crate::gui::accesskit::{Action, ActionData};
+                    subtree.on_action(Action::SetValue, move |data, window, _| {
+                        if let Some(ActionData::NumericValue(value)) = data
+                            && let Some(action) = range.requested_step(*value)
+                            && match action {
+                                TreeAction::Increment => increment,
+                                TreeAction::Decrement => decrement,
+                                _ => false,
+                            }
+                        {
+                            dispatch(target, action, window);
+                        }
                     });
                 }
             }
@@ -627,6 +705,73 @@ mod tests {
         assert!(allows(&update));
         update.nodes[0].1.set_modal();
         assert!(!allows(&update));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invoke_supersedes_focus_only_on_its_own_button() {
+        use gui::accesskit::Action;
+        struct Buttons(Rc<RefCell<Vec<(u64, Action)>>>);
+        impl Render for Buttons {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let calls = self.0.clone();
+                gui::div()
+                    .id("buttons")
+                    .role(Role::Group)
+                    .a11y_synthetic_children(move |builder| {
+                        let mut root = Node::new(Role::Group);
+                        root.set_children(vec![NodeId(2), NodeId(3)]);
+                        let mut button = Node::new(Role::Button);
+                        button.add_action(Action::Focus);
+                        button.add_action(Action::Click);
+                        let tree = TreeUpdate {
+                            nodes: vec![
+                                (NodeId(1), root),
+                                (NodeId(2), button.clone()),
+                                (NodeId(3), button),
+                            ],
+                            focus: NodeId(1),
+                            tree: Some(gui::accesskit::Tree::new(NodeId(1))),
+                            tree_id: gui::accesskit::TreeId::ROOT,
+                        };
+                        AccessibilityTree::capture(&tree, [100., 100.], true)
+                            .unwrap()
+                            .populate_with_actions(builder, 1, move |id, action, _| {
+                                calls.borrow_mut().push((id, action.native()));
+                            });
+                    })
+            }
+        }
+        let mut test = TestAppContext::single();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let pane = test.add_window(|_, _| Buttons(calls.clone()));
+        let buttons = Rc::new(RefCell::new(Vec::new()));
+        assert!(test.simulate_accessibility_activation(pane.into(), true));
+        test.update_window(pane.into(), |_, window, cx| {
+            let buttons = buttons.clone();
+            window.observe_hosted_accessibility(move |tree, _| {
+                *buttons.borrow_mut() = tree
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.role() == Role::Button)
+                    .map(|(id, _)| *id)
+                    .collect();
+            });
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        let ids = buttons.borrow().clone();
+        for (node, action) in [
+            (ids[0], Action::Focus),
+            (ids[1], Action::Focus),
+            (ids[1], Action::Click),
+        ] {
+            assert!(test.simulate_accessibility_action(pane.into(), node, action));
+        }
+        test.run_until_parked();
+        test.update_window(pane.into(), |_, window, cx| window.simulate_next_frame(cx))
+            .unwrap();
+        assert_eq!(&*calls.borrow(), &[(3, Action::Click), (2, Action::Focus)]);
     }
 
     #[test]
@@ -744,6 +889,24 @@ mod tests {
                 &[(1, action), (2, gui::AccessibleAction::Increment)]
             );
             calls.borrow_mut().clear();
+            #[cfg(windows)]
+            {
+                use gui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+                for value in [0.5, 1.0, 0.25, f64::NAN, f64::INFINITY, 0.75] {
+                    assert!(test.simulate_accessibility_request(
+                        pane.into(),
+                        ActionRequest {
+                            target_tree: TreeId::ROOT,
+                            target_node: volume,
+                            action: Action::SetValue,
+                            data: Some(ActionData::NumericValue(value)),
+                        }
+                    ));
+                }
+                test.run_until_parked();
+                assert_eq!(&*calls.borrow(), &[(2, Action::Increment)]);
+                calls.borrow_mut().clear();
+            }
         }
         update.nodes[1].1.set_numeric_value(f64::NAN);
         assert!(AccessibilityTree::capture(&update, [100., 100.], true).is_none());

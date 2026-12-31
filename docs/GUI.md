@@ -417,6 +417,13 @@ Enabled nodes advertise the Focus, Click, Increment, Decrement, Expand and
 Collapse actions implemented by the child. A disabled ancestor suppresses
 these actions throughout its subtree. Click
 requires pointer-button permission in addition to the current keyboard grant.
+On Windows, UI Automation sends a numeric SetValue for a range change.
+Sliders, spin buttons and scroll bars with a value and step translate only
+an exact, in-range single step to an advertised Increment or Decrement.
+For buttons supporting both Focus and Click, a Windows Invoke can deliver
+both in succession. A Click supersedes pending Focus on that button within
+the same frame. Focus alone dispatches on the next frame. Both paths retain
+the original publication and grant checks.
 
 The presenter binds callbacks to the displayed publication. Replacing the tree
 retires its action targets even if a new control reuses the same local node ID.
