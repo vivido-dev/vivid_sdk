@@ -13,8 +13,10 @@ owner releases the buffer; each decoder retains at most two free buffers.
 `Decoder::new` keeps Vivido's automatic native thread selection and 8,192-axis
 limit. `Decoder::with_limits` allows a smaller output budget, batch count and
 explicit native thread count. `max_frame_bytes` bounds one image separately from
-the returned batch's `max_output_bytes`; the smaller ceiling also sets the native
-pixel limit. Coded and decoded dimensions, encoded access-unit
+the returned batch's `max_output_bytes`. FFmpeg's native pixel limit uses the
+larger of the resulting per-image pixel budget and the coded area with rows
+rounded up to 64 pixels. This accommodates Windows decoder padding without
+increasing the allowed RGBA output. Coded and decoded dimensions, encoded access-unit
 sizes, each converted frame and the combined returned batch are checked. Defaults
 allow at most 256 MiB of RGBA output and 65 pictures per call. Native reference
 buffers and decoder-internal allocations are additional memory. This interface

@@ -34,6 +34,18 @@ impl Options {
                 ..
             } => (*files || *directories) && prompt.as_deref().is_none_or(label),
             Self::Save { directory, name } => {
+                // The Windows shell resolves the initial directory before the user
+                // can choose a file. Do not pass UNC or device paths to it.
+                #[cfg(windows)]
+                {
+                    use std::path::{Component, Prefix};
+                    if !matches!(Path::new(directory).components().next(),
+                        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+                        || name.as_ref().is_some_and(|n| n.contains([':', '/', '\\']))
+                    {
+                        return false;
+                    }
+                }
                 directory.len() <= 4096
                     && !directory.contains('\0')
                     && Path::new(directory).is_absolute()
@@ -434,5 +446,24 @@ impl Worker {
             Answer::Pending => return Err(invalid()),
         }
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_save_panel_requires_a_drive_path_and_a_single_file_name() {
+    let valid = |directory: &str, name: &str| {
+        Options::Save {
+            directory: directory.into(),
+            name: Some(name.into()),
+        }
+        .valid()
+    };
+    assert!(valid(r"C:\Users", "sample 1.txt"));
+    for directory in [r"C:relative", r"\\host\share", r"\\.\pipe", r"\\?\C:\dir"] {
+        assert!(!valid(directory, "sample.txt"));
+    }
+    for name in [r"..\file", "other/file", "sample:stream", r"leaf\"] {
+        assert!(!valid(r"C:\Users", name));
     }
 }

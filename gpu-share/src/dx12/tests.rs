@@ -28,6 +28,19 @@ fn process_handle_count() -> io::Result<u32> {
 }
 
 struct Gate(ID3D12Fence);
+impl Gate {
+    fn hold(device: &wgpu::Device, queue: &wgpu::Queue) -> io::Result<Self> {
+        // SAFETY: only this fixture's own queue waits on this device's fresh
+        // fence. Drop releases it on success, early return and unwind.
+        unsafe {
+            let device = device.as_hal::<wgpu::hal::api::Dx12>().unwrap();
+            let fence: ID3D12Fence = device.raw_device().CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let queue = queue.as_hal::<wgpu::hal::api::Dx12>().unwrap();
+            queue.as_raw().Wait(&fence, 1)?;
+            Ok(Self(fence))
+        }
+    }
+}
 impl Drop for Gate {
     fn drop(&mut self) {
         // SAFETY: on unwind release the test's isolated queue before device teardown.
@@ -183,15 +196,7 @@ fn held_owner_expires_while_peer_imports_and_replacement_survives_late_signal()
     let surviving = Dx12FramePool::new(2, budget.clone())?;
     let red = source(&first, &first_queue, 3, [200, 1, 2, 255]);
     let green = source(&peer, &peer_queue, 3, [6, 170, 9, 255]);
-    // SAFETY: only the isolated first producer queue waits. The GUI and the peer use
-    // separate queues. Gate signals even if an assertion unwinds.
-    let held = unsafe {
-        let device = first.as_hal::<wgpu::hal::api::Dx12>().unwrap();
-        let fence: ID3D12Fence = device.raw_device().CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let queue = first_queue.as_hal::<wgpu::hal::api::Dx12>().unwrap();
-        queue.as_raw().Wait(&fence, 1)?;
-        Gate(fence)
-    };
+    let held = Gate::hold(&first, &first_queue)?;
     let mut old = original.begin_copy(&first, &first_queue, &red)?;
     assert!(
         matches!(original.begin_copy(&first,&first_queue,&red), Err(err) if err.kind() == io::ErrorKind::WouldBlock)
@@ -235,6 +240,121 @@ fn held_owner_expires_while_peer_imports_and_replacement_survives_late_signal()
     assert!(import(&original, &mut old, &gui).is_err());
     assert!(import(&replacement, &mut old, &gui).is_err());
     drop((old, fresh));
+    assert_eq!(budget.allocated(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires native DX12, a private D3D11 context and a second GUI context"]
+fn private_read_waits_across_expiry_without_blocking_peer_or_replacement()
+-> Result<(), Box<dyn std::error::Error>> {
+    let instance = dx12_instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (first, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let (other, live) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let gui = gui_device(&adapter)?;
+    let private = gui_device(&adapter)?;
+    let budget = Dx12FrameBudget::new(3)?;
+    let owner = Dx12FramePool::new(2, budget.clone())?;
+    let peer = Dx12FramePool::new(1, budget.clone())?;
+    let red = [183, 2, 3, 255];
+    let green = [4, 191, 6, 255];
+    let blue = [7, 8, 202, 255];
+    for expire in [false, true] {
+        let src = source(&first, &queue, 3, red);
+        let gate = Gate::hold(&first, &queue)?;
+        let mut old = owner.begin_copy(&first, &queue, &src)?;
+        let pending = destination(&old, &private)?;
+        // SAFETY: only this fixture uses the private immediate context. The
+        // ticket owns both handles and remains charged through readback.
+        // Production try_import never queues a wait on the GUI context.
+        let (opened, fence) = unsafe {
+            let device = private.cast::<ID3D11Device5>()?;
+            let mut fence: Option<ID3D11Fence> = None;
+            device.OpenSharedFence(HANDLE(old.fence.as_raw_handle()), &mut fence)?;
+            let fence = fence.unwrap();
+            let opened: ID3D11Texture2D =
+                device.OpenSharedResource1(HANDLE(old.texture.as_raw_handle()))?;
+            let context = private
+                .GetImmediateContext()?
+                .cast::<ID3D11DeviceContext4>()?;
+            context.Wait(&fence, 1)?;
+            context.CopyResource(&pending, &opened);
+            context.Flush();
+            (opened, fence)
+        };
+        let mut good = peer.begin_copy(&other, &live, &source(&other, &live, 3, green))?;
+        let dest = destination(&good, &gui)?;
+        assert_eq!(old.layout(), good.layout());
+        // SAFETY: the GUI context is used only on this thread. A same-size
+        // foreign ticket must remain usable by its original owner.
+        assert!(unsafe { owner.try_import(&mut good, &dest) }.is_err());
+        let healthy = import(&peer, &mut good, &gui)?;
+        verify_pixels(&gui, &healthy, 3, green)?;
+        assert!(Instant::now() < old.deadline);
+        if expire {
+            std::thread::sleep(old.deadline.saturating_duration_since(Instant::now()));
+            assert_eq!(
+                import(&owner, &mut old, &gui).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        let replacement = owner.next_generation();
+        let mut new = replacement.begin_copy(&other, &live, &source(&other, &live, 3, blue))?;
+        let fresh = import(&replacement, &mut new, &gui)?;
+        verify_pixels(&gui, &fresh, 3, blue)?;
+        assert_eq!(budget.allocated(), 3);
+        // SAFETY: the imported shared fence is still owned by this scope.
+        assert_eq!(unsafe { fence.GetCompletedValue() }, 0);
+        drop(gate);
+        verify_pixels(&private, &pending, 3, red)?;
+        verify_pixels(&gui, &healthy, 3, green)?;
+        verify_pixels(&gui, &fresh, 3, blue)?;
+        drop((opened, fence, old, good, new));
+        for device in [&first, &other] {
+            device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(GPU_TIMEOUT),
+            })?;
+        }
+        assert_eq!(budget.allocated(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires native DX12 and D3D11.4 on one adapter"]
+fn resized_export_waits_behind_an_importable_frame_on_one_producer_queue()
+-> Result<(), Box<dyn std::error::Error>> {
+    let instance = dx12_instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let gui = gui_device(&adapter)?;
+    let budget = Dx12FrameBudget::new(2)?;
+    let owner = Dx12FramePool::new(2, budget.clone())?;
+    let resized = owner.next_generation();
+    let red = [203, 2, 3, 255];
+    let blue = [4, 5, 196, 255];
+    let mut first = owner.begin_copy(&device, &queue, &source(&device, &queue, 3, red))?;
+    let src = source(&device, &queue, 7, blue);
+    let gate = Gate::hold(&device, &queue)?;
+    let mut second = resized.begin_copy(&device, &queue, &src)?;
+    let original = import(&owner, &mut first, &gui)?;
+    verify_pixels(&gui, &original, 3, red)?;
+    let dest = destination(&second, &gui)?;
+    // SAFETY: the test is the sole immediate context user.
+    assert!(!unsafe { resized.try_import(&mut second, &dest)? });
+    drop(gate);
+    let fresh = import(&resized, &mut second, &gui)?;
+    verify_pixels(&gui, &fresh, 7, blue)?;
+    verify_pixels(&gui, &original, 3, red)?;
+    device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(GPU_TIMEOUT),
+    })?;
+    drop(first);
+    assert_eq!(budget.allocated(), 1);
+    drop(second);
     assert_eq!(budget.allocated(), 0);
     Ok(())
 }

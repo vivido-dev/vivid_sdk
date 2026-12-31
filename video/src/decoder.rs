@@ -152,6 +152,16 @@ impl Decoder {
     ) -> io::Result<Self> {
         limits.validate()?;
         limits.frame_bytes(config.coded_width, config.coded_height)?;
+        // FFmpeg can check a row padded to 64 pixels against max_pixels
+        // (e.g. Windows H.264 and VP9). Allow that native storage for the
+        // validated coded size only. The RGBA and batch limits stay exact.
+        let padded_pixels = config
+            .coded_width
+            .checked_next_multiple_of(64)
+            .and_then(|width| width.checked_mul(config.coded_height))
+            .ok_or_else(|| invalid("video row alignment overflows"))?;
+        let max_pixels =
+            (limits.max_frame_bytes.min(limits.max_output_bytes) / 4).max(padded_pixels as usize);
         if !vivid_protocol::media::is_portable_packetization(&config.codec, &config.packetization)
             || config.extradata.len() > 65_536
             || config.maximum_access_unit_bytes == 0
@@ -257,12 +267,7 @@ impl Decoder {
             // SAFETY: the context is live; this documented AVOption bounds native
             // image allocation before an unexpected bitstream size is decoded.
             check_ffmpeg("could not limit decoder pixels", unsafe {
-                av_opt_set_int(
-                    context,
-                    c"max_pixels".as_ptr(),
-                    (limits.max_frame_bytes.min(limits.max_output_bytes) / 4) as i64,
-                    0,
-                )
+                av_opt_set_int(context, c"max_pixels".as_ptr(), max_pixels as i64, 0)
             })?;
             // SAFETY: the decoder context is live, option names are NUL-terminated, and output arguments are initialized writable locals.
             check_ffmpeg("could not configure automatic decoder threading", unsafe {
@@ -811,6 +816,7 @@ mod tests {
             codec: codec.into(),
             packetization: match codec {
                 "h264" => "h264-annexb-au-v1",
+                "vp9" => "vp9-frame-v1",
                 "av1" => "av1-low-overhead-tu-v1",
                 _ => "unsupported-test",
             }
@@ -908,6 +914,31 @@ mod tests {
                 .all(|p| { p[0] >= 250 && p[1] <= 3 && p[2] <= 3 && p[3] == 255 })
         );
     }
+    #[test]
+    fn native_row_padding_does_not_expand_rgba_limits() {
+        // First packet of a 16x16 red libvpx-vp9 IVF at 25 Hz, without its headers.
+        let vp9 = [
+            0x82, 0x49, 0x83, 0x42, 0x00, 0x00, 0xf0, 0x00, 0xf6, 0x00, 0x38, 0x24, 0x1c, 0x18,
+            0x4a, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00, 0x10, 0xbf, 0xff, 0xf7, 0x1d, 0xaf, 0xff,
+            0xff, 0xff, 0x5f, 0xdf, 0xff, 0xff, 0xff, 0xf2, 0x2a, 0xc0, 0x00,
+        ];
+        let mut config = video_config("vp9", Vec::new());
+        config.coded_width = 16;
+        config.coded_height = 16;
+        config.matrix = 2;
+        let limits = Limits {
+            max_dimension: 64,
+            ..small_limits()
+        };
+        let mut decoder = Decoder::with_limits(&config, TrackMode::Live, limits).unwrap();
+        assert_eq!(decoder.integer_option(c"max_pixels", 0).unwrap(), 64 * 16);
+        let (frames, _) = decoder
+            .push_discarding_before(packet(&vp9, 1, 0), None)
+            .unwrap();
+        red(&frames[0], 0);
+        assert!(limits.frame_bytes(17, 16).is_err());
+    }
+
     #[test]
     fn real_access_units_keep_pts_references_and_retained_pixels_across_decoder_retirement() {
         let mut decoder =

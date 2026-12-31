@@ -5,13 +5,33 @@ use super::*;
 use crate::gui::{ClipboardSelection, TestAppContext};
 use vivid_protocol::revision::{GrantGeneration, InputEpoch, SurfaceGeneration};
 
-fn directory() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt as _;
-    tempfile::Builder::new()
-        .prefix("vvcb-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap()
+struct Endpoints(tempfile::TempDir);
+
+impl Endpoints {
+    fn endpoint(&self, name: &str) -> PathBuf {
+        #[cfg(unix)]
+        return self.0.path().join(name);
+        #[cfg(windows)]
+        {
+            let prefix = self.0.path().file_name().unwrap().to_string_lossy();
+            PathBuf::from(format!(r"\\.\pipe\{prefix}-{name}"))
+        }
+    }
+}
+
+fn directory() -> Endpoints {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("vvcb-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    Endpoints(builder.tempdir().unwrap())
+}
+
+fn fixture_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(name)
 }
 fn tag() -> crate::InputTuple {
     crate::InputTuple {
@@ -65,8 +85,8 @@ fn request(host: &Host) -> bridge::Request {
 #[test]
 fn exact_binding_revokes_late_reads_and_writes_without_disturbing_a_peer() {
     let directory = directory();
-    let (one, service_one) = Host::bind(&directory.path().join("one")).unwrap();
-    let (two, service_two) = Host::bind(&directory.path().join("two")).unwrap();
+    let (one, service_one) = Host::bind(&directory.endpoint("one")).unwrap();
+    let (two, service_two) = Host::bind(&directory.endpoint("two")).unwrap();
     let mut a = connect(&one);
     let mut b = connect(&two);
     for host in [&one, &two] {
@@ -142,7 +162,7 @@ fn exact_binding_revokes_late_reads_and_writes_without_disturbing_a_peer() {
 #[test]
 fn inactive_foreign_and_replayed_requests_cannot_acquire_clipboard_authority() {
     let directory = directory();
-    let (host, service) = Host::bind(&directory.path().join("refuse")).unwrap();
+    let (host, service) = Host::bind(&directory.endpoint("refuse")).unwrap();
     let mut stream = connect(&host);
     send(
         &mut stream,
@@ -178,7 +198,7 @@ fn inactive_foreign_and_replayed_requests_cannot_acquire_clipboard_authority() {
 #[test]
 fn file_offer_sampling_cannot_cross_binding_replacement() {
     let directory = directory();
-    let (host, _service) = Host::bind_with_formats(&directory.path().join("offers"), true).unwrap();
+    let (host, _service) = Host::bind_with_formats(&directory.endpoint("offers"), true).unwrap();
     let mut stream = connect_version(&host, 3);
     let mut probe = |id, tag| {
         send(
@@ -278,7 +298,7 @@ fn a_cancelled_or_expired_producer_scope_does_not_return_after_rebinding() {
 #[test]
 fn queued_writes_keep_the_owner_capacity_charged_until_platform_completion() {
     let directory = directory();
-    let (host, service) = Host::bind(&directory.path().join("capacity")).unwrap();
+    let (host, service) = Host::bind(&directory.endpoint("capacity")).unwrap();
     let mut stream = connect(&host);
     host.set_binding(Some(tag()));
     for id in 1..=5 {
@@ -315,7 +335,7 @@ fn queued_writes_keep_the_owner_capacity_charged_until_platform_completion() {
 fn malformed_authentication_and_oversized_frames_retire_only_their_service() {
     use std::io::Write as _;
     let directory = directory();
-    let (host, service) = Host::bind(&directory.path().join("bad")).unwrap();
+    let (host, service) = Host::bind(&directory.endpoint("bad")).unwrap();
     let mut stream = LocalStream::connect(&host.endpoint).unwrap();
     send(
         &mut stream,
@@ -326,7 +346,7 @@ fn malformed_authentication_and_oversized_frames_retire_only_their_service() {
     );
     assert!(local::receive::<Message>(&mut stream, 1024, Instant::now() + BUDGET).is_err());
     drop(service);
-    let (host, service) = Host::bind(&directory.path().join("large")).unwrap();
+    let (host, service) = Host::bind(&directory.endpoint("large")).unwrap();
     let mut stream = connect(&host);
     stream
         .write_all(&u32::try_from(MAX_FRAME + 1).unwrap().to_be_bytes())
@@ -339,8 +359,8 @@ fn malformed_authentication_and_oversized_frames_retire_only_their_service() {
 #[test]
 fn file_transfers_share_owner_revocation_and_preserve_the_other_process() {
     let directory = directory();
-    let (one, _first) = Host::bind_with_formats(&directory.path().join("one"), true).unwrap();
-    let (two, _second) = Host::bind_with_formats(&directory.path().join("two"), true).unwrap();
+    let (one, _first) = Host::bind_with_formats(&directory.endpoint("one"), true).unwrap();
+    let (two, _second) = Host::bind_with_formats(&directory.endpoint("two"), true).unwrap();
     let mut a = connect_version(&one, 2);
     let mut b = connect_version(&two, 2);
     for (host, stream) in [(&one, &mut a), (&two, &mut b)] {
@@ -358,7 +378,7 @@ fn file_transfers_share_owner_revocation_and_preserve_the_other_process() {
     assert_eq!(peer.format(), bridge::Format::Files);
     one.set_binding(None);
     one.set_binding(Some(tag()));
-    let files = bridge::FileList::from_paths(&[PathBuf::from("/tmp/文 1")]).unwrap();
+    let files = bridge::FileList::from_paths(&[fixture_path("文 1")]).unwrap();
     old.complete(Ok(files.as_uri_list().into()));
     peer.complete(Ok(files.as_uri_list().into()));
     assert!(matches!(receive(&mut a), Message::Refused { id: 1 }));
@@ -391,7 +411,7 @@ fn file_transfers_share_owner_revocation_and_preserve_the_other_process() {
 #[test]
 fn older_text_producer_can_connect_to_file_capable_host() {
     let directory = directory();
-    let (host, _service) = Host::bind_with_formats(&directory.path().join("legacy"), true).unwrap();
+    let (host, _service) = Host::bind_with_formats(&directory.endpoint("legacy"), true).unwrap();
     let mut stream = connect(&host);
     host.set_binding(Some(tag()));
     send(
@@ -417,7 +437,7 @@ fn older_text_producer_can_connect_to_file_capable_host() {
 #[test]
 fn file_clipboard_crosses_the_hosted_app_api_and_child_process() {
     const CHILD: &str = "VIVID_SDK_TEST_FILE_CLIPBOARD_CHILD";
-    let paths = [PathBuf::from("/tmp/文 1"), PathBuf::from("/tmp/2")];
+    let paths = [fixture_path("文 1"), fixture_path("2")];
     let files = bridge::FileList::from_paths(&paths).unwrap();
     if std::env::var_os(CHILD).is_some() {
         let lifecycle = Arc::new(crate::SessionLifecycle::new());
@@ -504,7 +524,7 @@ fn file_clipboard_crosses_the_hosted_app_api_and_child_process() {
     }
 
     let directory = directory();
-    let (host, _service) = Host::bind_with_formats(&directory.path().join("files"), true).unwrap();
+    let (host, _service) = Host::bind_with_formats(&directory.endpoint("files"), true).unwrap();
     host.set_binding(Some(tag()));
     let mut command = Command::new(std::env::current_exe().unwrap());
     host.configure(&mut command);
@@ -553,7 +573,7 @@ const FIXTURE_PNG: &[u8] = &[
 fn explicit_media_paste_reaches_only_the_live_child() {
     const CHILD: &str = "VIVID_SDK_TEST_CLIPBOARD_MEDIA_CHILD";
     let bitmap = || gui::ClipboardPng::from_encoded(gui::ImageFormat::Png, FIXTURE_PNG).unwrap();
-    let files = bridge::FileList::from_paths(&[PathBuf::from("/tmp/media fixture")]).unwrap();
+    let files = bridge::FileList::from_paths(&[fixture_path("media fixture")]).unwrap();
     if std::env::var_os(CHILD).is_some() {
         let lifecycle = Arc::new(crate::SessionLifecycle::new());
         let gate = Arc::new(Gate::default());
@@ -605,8 +625,8 @@ fn explicit_media_paste_reaches_only_the_live_child() {
         return;
     }
     let directory = directory();
-    let (host, _service) = Host::bind_with_media(&directory.path().join("media")).unwrap();
-    let (peer, _peer_service) = Host::bind_with_media(&directory.path().join("peer")).unwrap();
+    let (host, _service) = Host::bind_with_media(&directory.endpoint("media")).unwrap();
+    let (peer, _peer_service) = Host::bind_with_media(&directory.endpoint("peer")).unwrap();
     let mut stream = connect_version(&peer, 4);
     host.set_binding(Some(tag()));
     peer.set_binding(Some(tag()));
@@ -707,7 +727,7 @@ fn binary_image_tail_transfers_the_limit_and_rejects_invalid_lengths() {
 #[test]
 fn bitmap_copy_revalidates_the_binding_after_the_body_and_rejects_invalid_images() {
     let dir = directory();
-    let (host, _service) = Host::bind_with_media(&dir.path().join("copy")).unwrap();
+    let (host, _service) = Host::bind_with_media(&dir.endpoint("copy")).unwrap();
     let mut stream = connect_version(&host, 5);
     let header = |id, bytes| Message::WriteBitmap {
         id,
@@ -715,7 +735,7 @@ fn bitmap_copy_revalidates_the_binding_after_the_body_and_rejects_invalid_images
         bytes,
         format: BitmapFormat::Png,
     };
-    let (peer, _peer_service) = Host::bind_with_media(&dir.path().join("peer")).unwrap();
+    let (peer, _peer_service) = Host::bind_with_media(&dir.endpoint("peer")).unwrap();
     let mut peer_stream = connect_version(&peer, 5);
     peer.set_binding(Some(tag()));
     let size = u32::try_from(FIXTURE_PNG.len()).unwrap();
@@ -818,8 +838,8 @@ fn bitmap_copy_revalidates_the_binding_after_the_body_and_rejects_invalid_images
 #[test]
 fn web_url_dispatch_consumes_one_live_owner_gesture() {
     let directory = directory();
-    let (one, _one_service) = Host::bind(&directory.path().join("one")).unwrap();
-    let (two, _two_service) = Host::bind(&directory.path().join("two")).unwrap();
+    let (one, _one_service) = Host::bind(&directory.endpoint("one")).unwrap();
+    let (two, _two_service) = Host::bind(&directory.endpoint("two")).unwrap();
     let mut a = connect(&one);
     let mut b = connect(&two);
     let url = "https://example.invalid/path";
@@ -882,8 +902,8 @@ fn web_url_dispatch_consumes_one_live_owner_gesture() {
 #[test]
 fn same_numbered_path_panels_retire_and_complete_on_their_own_connections() {
     let directory = directory();
-    let (one, _first_service) = Host::bind(&directory.path().join("one")).unwrap();
-    let (two, _second_service) = Host::bind(&directory.path().join("two")).unwrap();
+    let (one, _first_service) = Host::bind(&directory.endpoint("one")).unwrap();
+    let (two, _second_service) = Host::bind(&directory.endpoint("two")).unwrap();
     let mut first = connect(&one);
     let mut second = connect(&two);
     let cx = TestAppContext::single();
@@ -924,8 +944,8 @@ fn same_numbered_path_panels_retire_and_complete_on_their_own_connections() {
     }
     one.retire_path_panel();
     cx.update(|cx| first_panels.poll(&one, None, cx));
-    cx.simulate_path_prompt_response(|_| Some(vec!["/tmp/retired-choice".into()]));
-    cx.simulate_path_prompt_response(|_| Some(vec!["/tmp/peer-choice".into()]));
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture_path("retired-choice")]));
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture_path("peer-choice")]));
     cx.update(|cx| second_panels.poll(&two, None, cx));
     for stream in [&mut first, &mut second] {
         send(
@@ -955,6 +975,6 @@ fn same_numbered_path_panels_retire_and_complete_on_their_own_connections() {
             .unwrap()
             .paths()
             .unwrap(),
-        [PathBuf::from("/tmp/peer-choice")]
+        [fixture_path("peer-choice")]
     );
 }

@@ -301,20 +301,22 @@ unanswered prompt. The second keeps its own prompt. The fixture saves both open
 prompts to `/tmp/raster.dialogs.png` and checks the answering PID and button
 index after switching focus between panes.
 
-The macOS GPUI open and save panels follow the lifetime of the receiver
+The macOS and Windows GPUI open and save panels follow the lifetime of the receiver
 returned by `App::prompt_for_paths` or `App::prompt_for_new_path`. Dropping
 the receiver dismisses its panel. A user pressing Cancel still returns
 `Ok(None)` to a live caller. To exercise overlapping native panels in both
 orders and verify the native save directory and suggested filename, run
-`cargo run -p gpui_macos --example path_panel_lifetime` from `vivid_sdk/gui/`.
+`cargo run -p gpui_macos --example path_panel_lifetime` from `vivid_sdk/gui/`
+on macOS. On Windows run `cargo run --example windows_path_panels` from
+`vivid_compositor/`. It also checks serialization for one owner window.
 
-The macOS compositor routes both calls from independent raster processes to
+On macOS and Windows the compositor routes both calls from independent raster processes to
 its own GUI. A presenter enables this with
 `clipboard::Host::enable_path_panels` after configuring the child environment.
 Drive one `PathPanels` per child from the GUI thread and call
 `Host::retire_path_panel` when the child's Vivid session retires. Showing a
 panel consumes one recent input gesture and requires the exact current binding.
-Once visible, the panel belongs to the initiating child session while AppKit
+Once visible, the panel belongs to the initiating child session while the native dialog
 owns keyboard focus. Child disconnect, caller cancellation or the ten-minute
 deadline retires it. Native user cancellation returns `Ok(None)`.
 
@@ -322,7 +324,9 @@ There is one pending picker per process. The worker checks the answer at
 most once per 50 ms and continues servicing clipboard requests between checks.
 Open options preserve file/directory and multiple-selection flags. Prompt
 labels and suggested names allow up to 256 UTF-8 bytes. The initial save
-directory is an absolute UTF-8 path of up to 4 KiB. Selected paths use the
+directory is an absolute UTF-8 path of up to 4 KiB. Windows accepts drive
+paths and rejects UNC and device prefixes for this directory. The suggested
+name must be a single file name. Selected paths use the
 bounded local file URI-list representation, including spaces and multiple
 files. The service returns path metadata and does no file I/O.
 

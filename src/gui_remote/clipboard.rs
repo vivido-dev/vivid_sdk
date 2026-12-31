@@ -1313,5 +1313,5 @@ impl HostedClipboard for Producer {
     }
 }
 
-#[cfg(all(test, unix, feature = "gui-testing"))]
+#[cfg(all(test, feature = "gui-testing"))]
 mod tests;
