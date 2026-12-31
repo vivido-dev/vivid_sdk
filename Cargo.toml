@@ -1,6 +1,6 @@
 [package]
 name = "vivid_sdk"
-version = "1.5.14"
+version = "1.5.15"
 authors = ["Wensheng Wang <wenshengwang@gmail.com>"]
 edition = "2024"
 rust-version = "1.95"
@@ -114,7 +114,13 @@ native-media = ["vivid_protocol/native"]
 # The terminating presenter. Off by default: most consumers only produce, and it roughly doubles
 # the crate. It does not require `native-media` — a build without it simply refuses compressed
 # raster frames at runtime, exactly as the producer side does.
-presenter = ["dep:mio", "dep:log", "dep:serde", "dep:sha2", "dep:vivid_local_control"]
+presenter = [
+  "dep:mio",
+  "dep:log",
+  "dep:serde",
+  "dep:sha2",
+  "dep:vivid_local_control",
+]
 # An in-process Vivid 1.5 presenter fake for producer tests, plus the presenter test-support API
 # gateway consumers drive from their own suites. Off by default: it is only compiled into crates
 # that ask for it, and it never affects a production build of the SDK. Requires `presenter`: its
@@ -138,7 +144,7 @@ image = { version = "0.25.10", optional = true, default-features = false, featur
   "png",
   "jpeg",
 ] }
-skrifa = { version = "0.49", optional = true }
+skrifa = { version = "0.50", optional = true }
 icu_properties = { version = "2.3", optional = true }
 unicode-segmentation = { version = "1.12", optional = true }
 bytemuck = { version = "1.25", optional = true }
@@ -146,7 +152,7 @@ parley = { version = "0.12", path = "vendor/parley", optional = true, features =
   "bytemuck",
   "complex-scripts",
 ] }
-vello = { version = "=0.12.0", optional = true, default-features = false }
+vello = { version = "0.12", optional = true, default-features = false }
 vivid_vello_backend = { version = "0.12.0-vivid.1", path = "vendor/vello-backend", optional = true, default-features = false, features = [
   "wgpu",
   "debug_layers",
