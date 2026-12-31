@@ -21,7 +21,10 @@ pub use activation::ActivationRequest;
 mod registry;
 mod state;
 #[doc(inline)]
-pub use registry::{AppConfig, AppDescriptor, AppRegistry, MAX_CONFIG_BYTES, validate_app_id};
+pub use registry::{
+    AppConfig, AppDescriptor, AppRegistry, MAX_CONFIG_BYTES, MAX_PROCESS_CONFIG_BYTES,
+    validate_app_id,
+};
 #[doc(inline)]
 pub use state::{AppLaunch, AppState, StateReply, StateResponder};
 

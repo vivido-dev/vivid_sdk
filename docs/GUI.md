@@ -124,6 +124,13 @@ app's argument schema before changing the model. A successful reply can carry
 the updated model value. The [private process channel](GUI-STATE.md#independent-processes)
 handles identity, correlation, bounded data and native I/O.
 
+A host passes an application's launch options with
+`AppConfig::configure(&mut command)`, which sets `VIVID_GUI_APP_OPTIONS` only for
+that child. The application reads them with `AppConfig::from_env()` and decodes
+its own schema before it connects, so a bad option fails the launch. A direct
+launch gets empty options. Process options are limited to 16 KiB of encoded JSON
+and must not contain credentials.
+
 The independent-process overlay path can use the optional
 [shared vector renderer](VECTOR-RENDERER.md), also used by Vivido. Its compiler
 and GPU cache are independent of the GPUI event loop. Enabling them does not yet

@@ -13,6 +13,12 @@ use std::{collections::BTreeMap, fmt, io};
 
 /// Maximum serialized JSON bytes retained by one application's launch options.
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+/// Maximum serialized JSON bytes of launch options passed to a separate process.
+///
+/// Options travel in one environment variable. Windows allows 32,767 characters
+/// for each, so this stays portable with room for other launch settings.
+pub const MAX_PROCESS_CONFIG_BYTES: usize = 16 * 1024;
+const PROCESS_CONFIG_ENV: &str = "VIVID_GUI_APP_OPTIONS";
 // Bound traversal, cloning, and application decoding independently of byte size.
 const MAX_CONFIG_DEPTH: usize = 16;
 const MAX_CONFIG_NODES: usize = 1024;
@@ -104,6 +110,48 @@ impl AppConfig {
     /// Whether no per-instance properties were supplied.
     pub fn is_empty(&self) -> bool {
         self.0.as_object().is_some_and(|map| map.is_empty())
+    }
+
+    /// Supplies these options to one child process through its environment.
+    ///
+    /// The child reads them with [`AppConfig::from_env`]. Empty options remove an
+    /// inherited value, so a child never receives its host's own options. Keep
+    /// credentials out of options: other processes of the user can read them.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` when the options exceed [`MAX_PROCESS_CONFIG_BYTES`].
+    pub fn configure(&self, command: &mut std::process::Command) -> io::Result<()> {
+        if self.is_empty() {
+            command.env_remove(PROCESS_CONFIG_ENV);
+            return Ok(());
+        }
+        let value = serde_json::to_string(&self.0)?;
+        if value.len() > MAX_PROCESS_CONFIG_BYTES {
+            return Err(invalid("application options exceed 16 KiB"));
+        }
+        command.env(PROCESS_CONFIG_ENV, value);
+        Ok(())
+    }
+
+    /// Reads the options that a host supplied to this process.
+    ///
+    /// Returns empty options when none were supplied, as in a direct launch.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for oversized, non-Unicode or malformed options.
+    pub fn from_env() -> io::Result<Self> {
+        match std::env::var(PROCESS_CONFIG_ENV) {
+            Ok(value) => Self::parse_process(&value),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(std::env::VarError::NotUnicode(_)) => Err(invalid("invalid application options")),
+        }
+    }
+
+    fn parse_process(value: &str) -> io::Result<Self> {
+        if value.len() > MAX_PROCESS_CONFIG_BYTES {
+            return Err(invalid("application options exceed 16 KiB"));
+        }
+        serde_json::from_str(value).map_err(|_| invalid("invalid application options"))
     }
 }
 fn invalid(message: &'static str) -> io::Error {
@@ -353,5 +401,56 @@ impl AppRegistry {
         cx: &mut App,
     ) -> io::Result<InstanceId> {
         host.mount(self.factory(id)?, config, window, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{ffi::OsStr, process::Command};
+
+    fn supplied(command: &Command) -> Option<Option<&str>> {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == OsStr::new(PROCESS_CONFIG_ENV))
+            .map(|(_, value)| value.map(|value| value.to_str().unwrap()))
+    }
+
+    #[test]
+    fn process_options_round_trip_and_clear_inherited_values() {
+        let mut command = Command::new("app");
+        let value = json!({"message": "two\nlines \u{0} and \u{1F642}", "step": 3});
+        AppConfig::new(value.clone())
+            .unwrap()
+            .configure(&mut command)
+            .unwrap();
+        let received = AppConfig::parse_process(supplied(&command).unwrap().unwrap()).unwrap();
+        assert_eq!(received.decode::<Value>().unwrap(), value);
+
+        AppConfig::default().configure(&mut command).unwrap();
+        assert_eq!(supplied(&command), Some(None));
+    }
+
+    #[test]
+    fn process_options_are_bounded_in_both_directions() {
+        let config = |bytes: usize| AppConfig::new(json!({"text": "x".repeat(bytes)})).unwrap();
+        let overhead = r#"{"text":""}"#.len();
+        let mut command = Command::new("app");
+        config(MAX_PROCESS_CONFIG_BYTES - overhead)
+            .configure(&mut command)
+            .unwrap();
+        assert!(AppConfig::parse_process(supplied(&command).unwrap().unwrap()).is_ok());
+        let error = config(MAX_PROCESS_CONFIG_BYTES - overhead + 1)
+            .configure(&mut command)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        let large = format!(r#"{{"text":"{}"}}"#, "x".repeat(MAX_PROCESS_CONFIG_BYTES));
+        for invalid in [large.as_str(), "", "[]", "{", "{\"private\": }"] {
+            let error = AppConfig::parse_process(invalid).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(!error.to_string().contains("private"));
+        }
     }
 }
