@@ -794,8 +794,8 @@ fn tiled_client_buffers_track_damage_fences_and_release_per_owner() {
     client_b.paint(0, region(0, 0, 64, 48), BLUE);
     let first = next(&mut a);
     let peer = next(&mut b);
-    assert!(first.rgba.chunks_exact(4).all(|p| p == RED));
-    assert!(peer.rgba.chunks_exact(4).all(|p| p == BLUE));
+    assert!(first.rgba.as_chunks().0.iter().all(|p| *p == RED));
+    assert!(peer.rgba.as_chunks().0.iter().all(|p| *p == BLUE));
     assert_eq!(a.readback_stats().full_reads, 1);
     assert_eq!(a.readback_stats().dmabuf_reads, 1);
     assert_eq!(a.readback_stats().pixel_bytes, 64 * 48 * 4);
@@ -887,15 +887,15 @@ fn tiled_client_buffers_track_damage_fences_and_release_per_owner() {
     client_a.send(Command::ReleaseHold);
     let replaced = next(&mut a);
     let mut colors = std::collections::BTreeMap::<[u8; 4], usize>::new();
-    for p in replaced.rgba.chunks_exact(4) {
-        *colors.entry(p.try_into().unwrap()).or_default() += 1;
+    for p in replaced.rgba.as_chunks::<4>().0 {
+        *colors.entry(*p).or_default() += 1;
     }
     eprintln!(
         "after release: {colors:?} damage {:?}",
         replaced.damage_since(green.target, green.id)
     );
     assert!(
-        replaced.rgba.chunks_exact(4).all(|p| p == CYAN),
+        replaced.rgba.as_chunks().0.iter().all(|p| *p == CYAN),
         "replacement commit did not apply after its predecessor's fence"
     );
     client_a.wait(&mut a, "ordered releases", |events| {
@@ -923,7 +923,7 @@ fn tiled_client_buffers_track_damage_fences_and_release_per_owner() {
     client_a.paint(0, region(0, 0, 80, 56), BLUE);
     let resized = next(&mut a);
     assert_eq!([resized.width, resized.height], [80, 56]);
-    assert!(resized.rgba.chunks_exact(4).all(|p| p == BLUE));
+    assert!(resized.rgba.as_chunks().0.iter().all(|p| *p == BLUE));
     let after = a.readback_stats();
     assert_eq!(after.full_reads - before.full_reads, 1);
     assert_eq!(after.pixel_bytes - before.pixel_bytes, 80 * 56 * 4);
@@ -948,7 +948,7 @@ fn tiled_client_buffers_track_damage_fences_and_release_per_owner() {
     assert_eq!(a.resource_usage().unwrap().dmabuf_buffers, 0);
     client_b.paint(1, region(0, 0, 64, 48), YELLOW);
     let survivor = next(&mut b);
-    assert!(survivor.rgba.chunks_exact(4).all(|p| p == YELLOW));
+    assert!(survivor.rgba.as_chunks().0.iter().all(|p| *p == YELLOW));
     assert_eq!(b.resource_usage().unwrap().dmabuf_buffers, 2);
 }
 
@@ -1015,7 +1015,7 @@ fn installed_egl_clients_animate_independently_through_the_import_device() {
         let usage = host.resource_usage().unwrap();
         let distinct = frames
             .iter()
-            .flat_map(|frame| frame.rgba.chunks_exact(4))
+            .flat_map(|frame| frame.rgba.as_chunks::<4>().0)
             .collect::<std::collections::BTreeSet<_>>()
             .len();
         eprintln!(
@@ -1232,7 +1232,7 @@ fn explicit_sync_points_hold_and_release_per_owner() {
 
     client_a.send(Command::Signal(1));
     let frame = next(&mut a);
-    assert!(frame.rgba.chunks_exact(4).all(|p| p == RED));
+    assert!(frame.rgba.as_chunks().0.iter().all(|p| *p == RED));
     client_a.wait(&mut a, "explicit release", |_| {
         client_a.log.releases(0) == 1
     });
@@ -1260,7 +1260,7 @@ fn explicit_sync_points_hold_and_release_per_owner() {
         release: 4,
     });
     let frame = next(&mut a);
-    assert!(frame.rgba.chunks_exact(4).all(|p| p == CYAN));
+    assert!(frame.rgba.as_chunks().0.iter().all(|p| *p == CYAN));
     client_a.wait(&mut a, "second release", |_| client_a.log.releases(0) == 2);
     client_a.send(Command::Query);
     client_a.wait(&mut a, "second release point", |events| {
@@ -1286,7 +1286,7 @@ fn import_device_loss_reopens_and_reimports_per_owner() {
     // The same client buffer is re-imported on the reopened device.
     client_a.paint(0, region(0, 0, 64, 48), GREEN);
     let frame = next(&mut a);
-    assert!(frame.rgba.chunks_exact(4).all(|p| p == GREEN));
+    assert!(frame.rgba.as_chunks().0.iter().all(|p| *p == GREEN));
     client_a.wait(&mut a, "recovery release", |_| {
         client_a.log.releases(0) == 2
     });
@@ -1308,7 +1308,7 @@ fn import_device_loss_reopens_and_reimports_per_owner() {
     });
     client_a.paint(0, region(0, 0, 64, 48), CYAN);
     let frame = next(&mut a);
-    assert!(frame.rgba.chunks_exact(4).all(|p| p == CYAN));
+    assert!(frame.rgba.as_chunks().0.iter().all(|p| *p == CYAN));
     assert_eq!(a.resource_usage().unwrap().dmabuf_buffers, 2);
 }
 
@@ -1466,7 +1466,7 @@ fn syncobj_timelines_are_bounded_per_display() {
         acquire: 1,
         release: 2,
     });
-    assert!(next(&mut b).rgba.chunks_exact(4).all(|p| p == GREEN));
+    assert!(next(&mut b).rgba.as_chunks().0.iter().all(|p| *p == GREEN));
 }
 
 /// Reads a delivered client buffer on a separate import device, as RGBA.
@@ -1499,7 +1499,13 @@ fn direct_presentation_holds_the_root_buffer_until_superseded_and_dropped() {
         "host read the buffer"
     );
     assert_eq!(a.readback_stats().direct_frames, 1);
-    assert!(read_direct(node, &direct).chunks_exact(4).all(|p| p == RED));
+    assert!(
+        read_direct(node, &direct)
+            .as_chunks()
+            .0
+            .iter()
+            .all(|p| *p == RED)
+    );
     let idle = |host: &mut WaylandHost| {
         for _ in 0..20 {
             let _ = host.dispatch().unwrap();
@@ -1515,8 +1521,10 @@ fn direct_presentation_holds_the_root_buffer_until_superseded_and_dropped() {
     let replacement = second.direct.clone().expect("direct replacement");
     assert!(
         read_direct(node, &replacement)
-            .chunks_exact(4)
-            .all(|p| p == GREEN)
+            .as_chunks()
+            .0
+            .iter()
+            .all(|p| *p == GREEN)
     );
     // Superseded, but the first delivery still references buffer 0.
     idle(&mut a);
@@ -1539,7 +1547,7 @@ fn direct_presentation_holds_the_root_buffer_until_superseded_and_dropped() {
     assert!(!a.set_direct_presentation(false).unwrap());
     let host = next(&mut a);
     assert!(host.direct.is_none());
-    assert!(host.rgba.chunks_exact(4).all(|p| p == GREEN));
+    assert!(host.rgba.as_chunks().0.iter().all(|p| *p == GREEN));
     client_a.wait(&mut a, "materialized release", |_| {
         client_a.log.releases(1) == 1
     });
@@ -1641,7 +1649,9 @@ fn installed_clients_present_directly_through_resize() {
     for (name, host) in [("explicit", &mut a), ("implicit", &mut b)] {
         let (direct, pixels, size) = present_direct(host, node, 60);
         let colors = pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .collect::<std::collections::BTreeSet<_>>()
             .len();
         let stats = host.readback_stats();

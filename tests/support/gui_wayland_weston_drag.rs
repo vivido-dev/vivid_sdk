@@ -58,8 +58,8 @@ fn protocol(trace: &str, event: &str) -> bool {
 fn flower(frame: &Frame, offset: u32) -> Option<(f64, f64)> {
     // Weston 14 starts with an alternating grid. Locate a colored petal
     // inside the middle flower; the adjacent cell to its right is empty.
-    (150..220.min(frame.height)).find_map(|y| {
-        (200 + offset..(265 + offset).min(frame.width)).find_map(|x| {
+    (118..188.min(frame.height)).find_map(|y| {
+        (168 + offset..(233 + offset).min(frame.width)).find_map(|x| {
             let at = (y * frame.width + x) as usize * 4;
             let rgb = &frame.rgba[at..at + 3];
             (rgb.iter().any(|c| *c > 90)).then_some((f64::from(x), f64::from(y)))

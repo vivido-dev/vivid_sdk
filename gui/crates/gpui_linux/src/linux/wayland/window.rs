@@ -40,7 +40,7 @@ use gpui::{
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    WindowKind, WindowParams, WindowVisibility, XkbState,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -122,6 +122,7 @@ pub struct WaylandWindowState {
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
     physical_key: Option<(u16, Modifiers)>,
+    xkb_key: Option<(u32, XkbState)>,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
     fullscreen: bool,
@@ -625,6 +626,7 @@ impl WaylandWindowState {
             scale: 1.0,
             input_handler: None,
             physical_key: None,
+            xkb_key: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
@@ -1583,10 +1585,22 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    pub fn handle_key(&self, input: PlatformInput, physical: Option<(u16, Modifiers)>) {
-        let previous = std::mem::replace(&mut self.state.borrow_mut().physical_key, physical);
+    pub fn handle_key(
+        &self,
+        input: PlatformInput,
+        physical: Option<(u16, Modifiers)>,
+        xkb: Option<(u32, XkbState)>,
+    ) {
+        let exchange = |physical, xkb| {
+            let mut state = self.state.borrow_mut();
+            (
+                std::mem::replace(&mut state.physical_key, physical),
+                std::mem::replace(&mut state.xkb_key, xkb),
+            )
+        };
+        let (physical, xkb) = exchange(physical, xkb);
         self.handle_input(input);
-        self.state.borrow_mut().physical_key = previous;
+        exchange(physical, xkb);
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
@@ -1848,6 +1862,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn physical_character_key(&self) -> Option<(u16, Modifiers)> {
         self.borrow().physical_key
+    }
+
+    fn xkb_key(&self) -> Option<(u32, XkbState)> {
+        self.borrow().xkb_key
     }
 
     fn modifiers(&self) -> Modifiers {

@@ -2,6 +2,7 @@
 #![cfg(all(feature = "gui-wayland", target_os = "linux"))]
 
 // Rust guideline compliant 2026-10-07
+use smithay::input::keyboard::xkb;
 use std::{
     io::Write as _,
     os::fd::AsFd as _,
@@ -348,6 +349,108 @@ fn private_displays_reject_foreign_and_stale_input_and_keep_peers_alive() {
 }
 
 #[test]
+fn clients_read_keys_through_the_desktops_keymap_and_modifiers() {
+    let keymap = |layouts: &str| {
+        xkb::Keymap::new_from_names(
+            &xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+            "evdev",
+            "pc105",
+            layouts,
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .unwrap()
+    };
+    let german = keymap("us,de");
+    let text: std::sync::Arc<str> = german.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1).into();
+    let mask = |name| 1 << german.mod_get_index(name);
+    let (shift, caps) = (mask(xkb::MOD_NAME_SHIFT), mask(xkb::MOD_NAME_CAPS));
+    let altgr = mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT);
+
+    #[track_caller]
+    fn types(host: &mut WaylandHost, code: u32, expected: char) {
+        let (target, _) = host.input_target().unwrap();
+        for pressed in [true, false] {
+            assert!(host.input(target, Input::Key { code, pressed }).unwrap());
+        }
+        window_tests::until(host, |frame| {
+            u32::from(color(frame)[1]) == u32::from(expected)
+        });
+    }
+    let mut displays = [(), ()].map(|()| {
+        let mut host = WaylandHost::new(64, 48).unwrap();
+        host.set_active(true);
+        let owner = client_with(&host, &[("VIVID_TEST_WAYLAND_KEYMAP", "1")]);
+        let first = next(&mut host);
+        present(&mut host, &first);
+        types(&mut host, 26, '[');
+        (host, owner)
+    });
+    let [(host, _), (peer, _)] = &mut displays;
+    host.set_keymap(Some(&text)).unwrap();
+    for (code, depressed, locked, layout, expected) in [
+        (26, 0, 0, 1, 'ü'),
+        (26, shift, 0, 1, 'Ü'),
+        (26, 0, caps, 1, 'Ü'),
+        (16, altgr, 0, 1, '@'),
+        (21, 0, 0, 1, 'z'),
+        (21, 0, 0, 0, 'y'),
+        (16, altgr, 0, 1, '@'),
+    ] {
+        host.set_xkb_state(vivid_sdk::gui::XkbState {
+            depressed,
+            locked,
+            layout,
+            ..Default::default()
+        });
+        types(host, code, expected);
+    }
+    // A held modifier doesn't outlive activation, but the layout does.
+    host.set_active(false);
+    host.set_active(true);
+    types(host, 16, 'q');
+    types(host, 26, 'ü');
+    assert!(host.set_keymap(Some(&"broken".into())).is_err());
+    types(host, 12, 'ß');
+    types(peer, 26, '[');
+    host.set_keymap(None).unwrap();
+    types(host, 12, '-');
+}
+
+#[test]
+fn each_display_tells_its_own_client_how_to_repeat_a_held_key() {
+    // The client paints its rate in green and its delay, in hundredths of a second, in blue.
+    let mut displays = [(), ()].map(|()| {
+        let mut host = WaylandHost::new(64, 48).unwrap();
+        host.set_active(true);
+        let owner = client_with(&host, &[("VIVID_TEST_WAYLAND_KEY_REPEAT", "1")]);
+        window_tests::until(&mut host, |frame| color(frame)[1..3] == [25, 60]);
+        (host, owner)
+    });
+    let [(changed, _), (peer, _)] = &mut displays;
+    for (delay, interval, expected) in [
+        (500, 33, [30, 50]),
+        (500, 0, [0, 50]),
+        (0, 0, [0, 0]),
+        (250, 10, [100, 25]),
+    ] {
+        changed.set_key_repeat(
+            Duration::from_millis(delay),
+            Duration::from_millis(interval),
+        );
+        window_tests::until(changed, |frame| color(frame)[1..3] == expected);
+    }
+    for _ in 0..20 {
+        if let Some(frame) = peer.dispatch().unwrap() {
+            assert_eq!(color(&frame)[1..3], [25, 60], "peer setting changed");
+            present(peer, &frame);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
 fn invalid_extents_fail_before_opening_a_display() {
     for (width, height) in [(0, 1), (1, 0), (2049, 1), (u32::MAX, u32::MAX)] {
         assert!(WaylandHost::new(width, height).is_err());
@@ -526,6 +629,7 @@ struct Fixture {
     color: [u8; 4],
     configured_once: bool,
     pointer: (f64, f64),
+    xkb: Option<xkb::State>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -540,6 +644,7 @@ impl Fixture {
             color: [10, 20, 30, 255],
             configured_once: false,
             pointer: (-1., -1.),
+            xkb: None,
         }
     }
 
@@ -640,7 +745,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Fixture {
                     state.shm = Some(registry.bind(name, 1, qh, ()));
                 }
                 "xdg_wm_base" => {
-                    state.shell = Some(registry.bind(name, 1, qh, ()));
+                    state.shell = Some(registry.bind(name, version.min(4), qh, ()));
                 }
                 "wl_seat" => {
                     state.windows.seat = Some(registry.bind(name, version.min(5), qh, ()));
@@ -676,6 +781,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Fixture {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             surface.ack_configure(serial);
+            if std::mem::take(&mut state.windows.activation_only) && state.configured_once {
+                return;
+            }
             if let Some(window) = &state.windows.additional
                 && &window.xdg == surface
             {
@@ -704,18 +812,36 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Fixture {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let xdg_toplevel::Event::Configure { width, height, .. } = event
-            && width > 0
-            && height > 0
-        {
-            let size = [width as u32, height as u32];
-            if let Some(window) = &mut state.windows.additional
-                && &window.role == role
-            {
-                window.size = size;
-            } else {
-                state.size = size;
+        let (width, height, states) = match event {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => (width, height, states),
+            xdg_toplevel::Event::ConfigureBounds {
+                width: 64,
+                height: 48,
+            } => {
+                state.windows.bounded.push(role.clone());
+                return;
             }
+            _ => return,
+        };
+        let size = (width > 0 && height > 0).then_some([width as u32, height as u32]);
+        let additional = (state.windows.additional.as_ref())
+            .filter(|window| &window.role == role)
+            .map(|window| window.size);
+        let resized = size.is_some_and(|size| size != additional.unwrap_or(state.size));
+        let states = state.windows.states(role, &states, resized);
+        let (current, green) = match &mut state.windows.additional {
+            Some(window) if &window.role == role => (&mut window.size, &mut window.green),
+            _ => (&mut state.size, &mut state.color[1]),
+        };
+        *current = size.unwrap_or(*current);
+        if std::env::var_os("VIVID_TEST_WAYLAND_STATES").is_some() {
+            assert!(state.windows.bounded.contains(role));
+            *green = states;
+            state.windows.activation_only = false;
         }
     }
 }
@@ -741,6 +867,47 @@ impl Dispatch<wl_seat::WlSeat, ()> for Fixture {
         }
     }
 }
+impl Fixture {
+    /// Paints the Latin-1 code of each typed character in green, as a real client decodes it.
+    fn typed(&mut self, event: wl_keyboard::Event, qh: &QueueHandle<Self>) {
+        match event {
+            wl_keyboard::Event::Keymap { fd, size, .. } => {
+                let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+                // SAFETY: The server transferred this read-only keymap and its length.
+                let keymap = unsafe {
+                    xkb::Keymap::new_from_fd(
+                        &context,
+                        fd,
+                        size as usize,
+                        xkb::KEYMAP_FORMAT_TEXT_V1,
+                        xkb::KEYMAP_COMPILE_NO_FLAGS,
+                    )
+                };
+                self.xkb = Some(xkb::State::new(&keymap.unwrap().unwrap()));
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                let xkb = self.xkb.as_mut().unwrap();
+                xkb.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                let text = self.xkb.as_ref().unwrap().key_get_utf8((key + 8).into());
+                self.color[1] = u8::try_from(u32::from(text.chars().next().unwrap())).unwrap();
+                self.draw(qh, false);
+            }
+            _ => (),
+        }
+    }
+}
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for Fixture {
     fn event(
         state: &mut Self,
@@ -750,6 +917,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Fixture {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if std::env::var_os("VIVID_TEST_WAYLAND_KEYMAP").is_some() {
+            state.typed(event, qh);
+            return;
+        }
+        if let wl_keyboard::Event::RepeatInfo { rate, delay } = event
+            && std::env::var_os("VIVID_TEST_WAYLAND_KEY_REPEAT").is_some()
+        {
+            (state.color[1], state.color[2]) = (rate as u8, (delay / 10) as u8);
+            if state.configured_once {
+                state.draw(qh, false);
+            }
+        }
         if let wl_keyboard::Event::Enter { ref surface, .. } = event {
             state.windows.focus = Some(surface.clone());
         }

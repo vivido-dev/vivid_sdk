@@ -861,7 +861,9 @@ impl WaylandClientStatePtr {
             let keymap = keymap_state.get_keymap();
             let layout_name = keymap.layout_get_name(layout_idx);
             let characters = super::character_keys::sample(&keymap, layout_idx);
-            state.keyboard_layout.replace(layout_name, characters)
+            state
+                .keyboard_layout
+                .replace(layout_name, characters, &keymap)
         } else {
             let changed = &UNKNOWN_KEYBOARD_LAYOUT_NAME != state.keyboard_layout.name();
             if changed {
@@ -2367,6 +2369,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 let keysym = keymap_state.key_get_one_sym(keycode);
                 let physical =
                     super::character_keys::physical(keymap_state, keycode, state.modifiers);
+                let xkb = super::character_keys::xkb_key(keymap_state, keycode);
 
                 match key_state {
                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
@@ -2428,7 +2431,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         let input = PlatformInput::KeyDown(event);
 
                         drop(state);
-                        focused_window.handle_key(input, physical);
+                        focused_window.handle_key(input, physical, xkb);
                     }
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
                         let input = PlatformInput::KeyUp(KeyUpEvent {
@@ -2438,7 +2441,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         state.repeat.release(keycode);
 
                         drop(state);
-                        focused_window.handle_key(input, physical);
+                        focused_window.handle_key(input, physical, xkb);
                     }
                     _ => {}
                 }

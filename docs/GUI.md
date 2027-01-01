@@ -1018,6 +1018,13 @@ outstanding configure responses per role. Positioner inputs are bounded before
 constraint arithmetic. The vendored frontend also checks initial positioner
 geometry before calling SDK handlers, so overflowing input cannot panic first.
 
+Key codes follow a US keymap until `set_keymap` supplies the desktop's keymap in XKB
+text form. `Window::xkb_key` reports the code and modifier state of the key being
+handled, and `PlatformKeyboardLayout::xkb_keymap` its keymap, on a Wayland desktop.
+Pass the state to `set_xkb_state` before the key. Locks and the layout survive focus
+loss; held modifiers do not. Clients repeat held keys themselves, after 600 ms and
+then 25 times a second unless `set_key_repeat` says otherwise.
+
 `WaylandHost::with_clipboard` optionally advertises ordinary clipboard and primary
 selection globals backed by a `gui_host::clipboard::Client`. The platform host
 must activate/service that channel. `WaylandHost::new` still creates no clipboard
@@ -1027,6 +1034,12 @@ selection revisions scope offers and jobs independently, including fast focus
 return. Old offers, selection serials and queued platform writes cannot regain
 authority. Clearing native focus clears selection authority before publishing
 offers for a new owner.
+
+An application keeps the selection it copied, with every type it offered, for as
+long as the platform holds the same content. When focus returns or the platform's
+types change, the display reads the platform's copy and compares it. It replaces the
+application's selection only if the content differs, the format is gone, or the
+source died. Without this, a file manager would copy a file that the user cut.
 
 Transfers accept UTF-8 text and optional local file URI metadata, at most 1 MiB each, four concurrent jobs per
 display, and 16 KiB of work per job per dispatch. Native I/O is nonblocking with
@@ -1065,11 +1078,13 @@ client drags, `drag_mime_types` reports its types, at most 16 of up to 256 bytes
 The other display's `drop_target` names its presented root even when unfocused,
 and `begin_foreign_drag` presents a host drag there offering those types as a
 copy. Carried motion and the left-button release are admitted without focus;
-nothing else is. `foreign_drag` reports the accepted type, the drop and its end.
-Before the source's drag ends, `read_drag` and `poll_drag_read` read the accepted
-type from the source, at most 1 MiB within one second. `supply_foreign_drag` then
-serves those bytes to at most four of the target client's receivers, each with
-the same descriptor admission and a one-second deadline. `cancel_foreign_drag`
+nothing else is. `foreign_drag` reports the accepted type, the type a receiver is
+waiting for, the drop and its end. A client can request any offered type, even after
+the drop, so keep the source's drag alive until the target's ends. For each `wanted`
+type, `read_drag` and `poll_drag_read` read it from the source, at most 1 MiB within
+one second. `supply_foreign_drag` then serves those bytes to at most four of the
+target client's receivers, each with the same descriptor admission and a one-second
+deadline. `cancel_foreign_drag`
 withdraws an undropped offer, as does revocation. Gaining activation keeps the
 offer, because dropping desktop files on a window activates it. After a drop the
 client can finish reading within that deadline even if focus moves. The source
@@ -1137,8 +1152,13 @@ Secondary windows share the primary canvas and the application resource budgets.
 Transient windows are centered over their mapped parent. Independent windows cascade
 from the top left. A newly mapped window takes keyboard focus after presentation,
 and pointer presses can focus another visible window. When the primary role is
-destroyed, a surviving window becomes the primary. Helper connections cannot
-claim additional windows on the application connection.
+destroyed, a surviving window becomes the primary and fills the canvas. Helper
+connections cannot claim additional windows on the application connection.
+
+The primary window is configured as maximized at the canvas size. Applications then
+draw no shadow or rounded corners outside it, so their pixels match the canvas and
+are not scaled. Other windows choose their own size and are told the canvas size as
+their bounds. Only the window with keyboard focus has the activated state.
 
 A client decoration can move or resize a floating toplevel with the seat and
 serial of a live pointer press on that window. Its committed window geometry

@@ -35,6 +35,12 @@ pub const MAX_DRAG_BYTES: usize = 1024 * 1024;
 pub const MAX_DRAG_TYPES: usize = 16;
 const MAX_TYPE_BYTES: usize = 256;
 const MAX_RECEIVERS: usize = 4;
+const FILE_MIME: &str = "text/uri-list";
+/// Keys for files held by the desktop portal of the source's session bus.
+const PORTAL_MIMES: [&str; 2] = [
+    "application/vnd.portal.filetransfer",
+    "application/vnd.portal.files",
+];
 const IO_BUDGET: usize = 16 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(1);
 /// Linux BTN_LEFT, the button that carries a drag between displays.
@@ -44,7 +50,11 @@ const BUTTON: u32 = 0x110;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForeignDrag {
     /// The type the client accepted at the pointer, if any.
+    ///
+    /// Clients may still request any other offered type. GTK names the first one.
     pub accepted: Option<String>,
+    /// The type a receiver is waiting for, while no supplied bytes are being written.
+    pub wanted: Option<String>,
     /// Whether the client accepted the drop.
     pub dropped: bool,
     /// Whether the client finished or the drag was cancelled.
@@ -96,6 +106,19 @@ pub(super) struct Foreign {
 }
 
 impl Foreign {
+    /// The next type to read from the source. Payloads are served one at a time.
+    fn wanted(&self) -> Option<String> {
+        let served = self.payload.as_ref().map(|(mime, _)| mime);
+        if self
+            .writers
+            .iter()
+            .any(|writer| Some(&writer.mime) == served)
+        {
+            return None;
+        }
+        self.writers.first().map(|writer| writer.mime.clone())
+    }
+
     pub(super) fn active(&self) -> bool {
         self.active
     }
@@ -181,14 +204,20 @@ impl ServerDndGrabHandler for state::State {
 
 impl WaylandHost {
     /// Returns the offered types of this display's active client drag.
+    ///
+    /// A file list hides the portal's transfer keys, which GTK would prefer. They are
+    /// useless to a client on another session bus.
     pub fn drag_mime_types(&self) -> Option<Vec<String>> {
         if !self.state.dragging {
             return None;
         }
         let source = self.state.drag_source.as_ref()?;
-        with_source_metadata(source, |metadata| metadata.mime_types.clone())
-            .ok()
-            .and_then(|types| bounded_types(&types).ok())
+        let mut types =
+            with_source_metadata(source, |metadata| metadata.mime_types.clone()).ok()?;
+        if types.iter().any(|mime| mime == FILE_MIME) {
+            types.retain(|mime| !PORTAL_MIMES.contains(&mime.as_str()));
+        }
+        bounded_types(&types).ok()
     }
 
     /// Starts reading `mime` from this display's active client drag source.
@@ -312,13 +341,16 @@ impl WaylandHost {
 
     /// The state of a drag carried into this display, while one is active.
     pub fn foreign_drag(&self) -> Option<ForeignDrag> {
-        self.state
-            .foreign
-            .active
-            .then(|| self.state.foreign.state.clone())
+        let foreign = &self.state.foreign;
+        foreign.active.then(|| ForeignDrag {
+            wanted: foreign.wanted(),
+            ..foreign.state.clone()
+        })
     }
 
     /// Supplies the bytes for `mime` to the client's current and later receivers.
+    ///
+    /// Supply each type that [`ForeignDrag::wanted`] reports, before and after the drop.
     pub fn supply_foreign_drag(&mut self, mime: &str, bytes: Arc<[u8]>) {
         if self.state.foreign.active && bytes.len() <= MAX_DRAG_BYTES {
             self.state.foreign.payload = Some((mime.to_owned(), bytes));

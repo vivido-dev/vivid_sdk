@@ -924,6 +924,9 @@ impl Dispatch<xdg_surface::XdgSurface, u8> for Fixture {
                 return;
             }
             surface.ack_configure(serial);
+            if std::mem::take(&mut state.viewport.activation_only) && state.viewport.configured {
+                return;
+            }
             state.viewport.configured = true;
             if let Some(path) = std::env::var_os("VIVID_TREE_FIRST_FRAME_GATE")
                 && state.child.is_none()

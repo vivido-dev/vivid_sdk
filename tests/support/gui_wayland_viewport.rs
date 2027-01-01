@@ -17,6 +17,10 @@ pub(super) struct ViewportFixture {
     preference: Option<WpFractionalScaleV1>,
     child: Option<WpViewport>,
     pub configured: bool,
+    active: bool,
+    size: [i32; 2],
+    /// The latest configure changed nothing but whether the root is active.
+    pub activation_only: bool,
     preferred: bool,
     auto: bool,
     units: u32,
@@ -33,6 +37,9 @@ impl Default for ViewportFixture {
             preference: None,
             child: None,
             configured: false,
+            active: false,
+            size: [0; 2],
+            activation_only: false,
             preferred: false,
             auto: true,
             units: 120,
@@ -357,7 +364,31 @@ impl Dispatch<WpFractionalScaleV1, ()> for Fixture {
         }
     }
 }
-delegate_noop!(Fixture: ignore xdg_toplevel::XdgToplevel);
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Fixture {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } = event
+        {
+            let active = (states.as_chunks().0.iter())
+                .any(|state| u32::from_ne_bytes(*state) == xdg_toplevel::State::Activated as u32);
+            let viewport = &mut state.viewport;
+            let changed = std::mem::replace(&mut viewport.active, active) != active;
+            let size = [width, height];
+            viewport.activation_only = changed && size == viewport.size;
+            viewport.size = size;
+        }
+    }
+}
 delegate_noop!(Fixture: ignore WpViewporter);
 delegate_noop!(Fixture: ignore WpViewport);
 delegate_noop!(Fixture: ignore WpFractionalScaleManagerV1);

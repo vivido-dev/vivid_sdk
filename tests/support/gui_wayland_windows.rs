@@ -11,6 +11,11 @@ pub(super) struct Windows {
     pub(super) seat: Option<wl_seat::WlSeat>,
     pub(super) interaction: u32,
     pub(super) focus: Option<wl_surface::WlSurface>,
+    active: Option<xdg_toplevel::XdgToplevel>,
+    /// Windows told that the pane has 64×48 pixels of room.
+    pub(super) bounded: Vec<xdg_toplevel::XdgToplevel>,
+    /// The latest configure changed nothing but which window is active.
+    pub(super) activation_only: bool,
 }
 pub(super) struct Window {
     surface: wl_surface::WlSurface,
@@ -19,6 +24,28 @@ pub(super) struct Window {
     pub(super) size: [u32; 2],
     pub(super) green: u8,
 }
+impl Windows {
+    /// Records a window's states and returns them as a bit set, lowest value first.
+    pub(super) fn states(
+        &mut self,
+        role: &xdg_toplevel::XdgToplevel,
+        states: &[u8],
+        resized: bool,
+    ) -> u8 {
+        let bits = (states.as_chunks().0.iter())
+            .map(|state| 1 << (u32::from_ne_bytes(*state) - 1))
+            .sum();
+        let active = bits & ACTIVATED != 0;
+        let changed = active != (self.active.as_ref() == Some(role));
+        if changed {
+            self.active = active.then(|| role.clone());
+        }
+        self.activation_only = changed && !resized;
+        bits
+    }
+}
+const ACTIVATED: u8 = 1 << 3;
+const MAXIMIZED: u8 = 1;
 impl Fixture {
     pub(super) fn draw_additional(&self, qh: &QueueHandle<Self>) {
         let window = self.windows.additional.as_ref().unwrap();
@@ -104,7 +131,7 @@ fn at(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
     frame.rgba[off..off + 4].try_into().unwrap()
 }
 #[track_caller]
-fn until(host: &mut WaylandHost, matches: impl Fn(&Frame) -> bool) -> Frame {
+pub(super) fn until(host: &mut WaylandHost, matches: impl Fn(&Frame) -> bool) -> Frame {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(frame) = host.dispatch().unwrap() {
@@ -119,6 +146,35 @@ fn until(host: &mut WaylandHost, matches: impl Fn(&Frame) -> bool) -> Frame {
         );
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+#[test]
+fn windows_learn_which_one_is_active_and_that_the_root_fills_its_pane() {
+    let start = || {
+        let mut host = WaylandHost::new(64, 48).unwrap();
+        let client = client_with(&host, &[("VIVID_TEST_WAYLAND_STATES", "1")]);
+        let frame = until(&mut host, |f| color(f)[1] == MAXIMIZED);
+        (host, client, frame)
+    };
+    let (mut host, _client, primary) = start();
+    let (mut other, _peer, peer) = start();
+    assert_eq!(primary.id, peer.id, "owners should reuse local frame IDs");
+    host.set_active(true);
+    let active = until(&mut host, |f| color(f)[1] == MAXIMIZED | ACTIVATED);
+    // A second window takes focus, and only the root fills the pane.
+    press(&mut host, active.target, 20);
+    until(&mut host, |f| {
+        color(f)[1] == MAXIMIZED && at(f, 20, 16)[..2] == [160, ACTIVATED]
+    });
+    host.set_active(false);
+    until(&mut host, |f| {
+        color(f)[1] == MAXIMIZED && at(f, 20, 16)[..2] == [160, 0]
+    });
+    assert!(
+        other.dispatch().unwrap().is_none(),
+        "another display changed state"
+    );
+    other.set_active(true);
+    until(&mut other, |f| color(f)[1] == MAXIMIZED | ACTIVATED);
 }
 #[test]
 fn remapped_parent_geometry_focus_and_primary_promotion_preserve_the_peer() {
@@ -170,7 +226,10 @@ fn remapped_parent_geometry_focus_and_primary_promotion_preserve_the_peer() {
             .unwrap()
     );
     press(&mut host, promoted.target, 33);
-    until(&mut host, |f| color(f)[1] == 62);
+    // The promoted window is told to fill the pane.
+    until(&mut host, |f| {
+        color(f)[1] == 62 && f.logical_size == [64, 48]
+    });
     press(&mut other, peer.target, 30);
     until(&mut other, |f| color(f)[1] == 21);
 }
@@ -286,12 +345,13 @@ pub(super) fn exercise_weston_decorations(
     transient: &Frame,
 ) {
     // Weston 14's 300px SHM buffer includes 32px of CSD shadow on every edge.
-    // Its 236px client window centers at (234,154) in the decorated main window.
+    // Its 236px client window centers at (202,122) in the maximized main window.
+    // It turns a brighter, yellower green when active. The main window is olive.
     let green = |f: &Frame, x, y| {
         let pixel = at(f, x, y);
-        pixel[1] > 50 && pixel[0] == 0 && pixel[2] == 0
+        pixel[1] > 50 && pixel[0] < pixel[1] / 4 * 3 && pixel[2] < pixel[1] / 4
     };
-    assert!(green(transient, 242, 380));
+    assert!(green(transient, 210, 348));
     fn wait_for_request(host: &mut WaylandHost, trace: &std::path::Path, request: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -322,18 +382,18 @@ pub(super) fn exercise_weston_decorations(
     // The toolkit compares the first title press against a zero timestamp
     // when detecting a double-click (maximize). Advance beyond the interval.
     std::thread::sleep(Duration::from_millis(500));
-    point(host, transient.target, 310., 165.);
+    point(host, transient.target, 278., 133.);
     button(host, transient.target, true);
     wait_for_request(host, trace, ".move(");
-    point(host, transient.target, 350., 185.);
-    let moved = until(host, |f| !green(f, 242, 380) && green(f, 282, 400));
+    point(host, transient.target, 318., 153.);
+    let moved = until(host, |f| !green(f, 210, 348) && green(f, 250, 368));
     button(host, transient.target, false);
     std::thread::sleep(Duration::from_millis(500));
-    point(host, moved.target, 509., 409.);
+    point(host, moved.target, 477., 377.);
     button(host, moved.target, true);
     wait_for_request(host, trace, ".resize(");
-    point(host, moved.target, 549., 439.);
-    let resized = until(host, |f| green(f, 530, 420));
+    point(host, moved.target, 517., 407.);
+    let resized = until(host, |f| green(f, 498, 388));
     button(host, moved.target, false);
     assert_ne!(resized.target, moved.target);
     let events = read_trace(trace);

@@ -39,6 +39,7 @@ impl Window {
             resize_serial: None,
         }
     }
+    /// Sends changed states, after any resize still waiting for its acknowledgement.
     fn send_resize(&mut self) {
         if self.resize_serial.is_none() {
             self.resize_serial = self.role.send_pending_configure();
@@ -66,6 +67,46 @@ pub(super) struct Windows {
     active: Option<WlSurface>,
     gesture: Option<Gesture>,
     pub(super) press: Option<(Serial, Target, u32)>,
+}
+
+/// Marks the one active window, and makes the root fill the `pane`.
+///
+/// Other windows choose their size, and learn how much room there is.
+/// A maximized window draws no shadow, rounded corners or resize edges, so its buffer
+/// matches the pane and is presented without scaling.
+pub(super) fn set_states(role: &ToplevelSurface, pane: [u32; 2], root: bool, active: bool) {
+    let pane = (pane[0] as i32, pane[1] as i32).into();
+    role.with_pending_state(|state| {
+        state.bounds = Some(pane);
+        if root {
+            state.size = Some(pane);
+            state.states.set(xdg_toplevel::State::Maximized);
+        } else if state.states.unset(xdg_toplevel::State::Maximized) {
+            state.size = None;
+        }
+        if active {
+            state.states.set(xdg_toplevel::State::Activated);
+        } else {
+            state.states.unset(xdg_toplevel::State::Activated);
+        }
+    });
+}
+
+impl State {
+    /// Tells changed windows their states. `focused` is whether the display has input.
+    pub(super) fn sync_window_states(&mut self, focused: bool) {
+        let Some(root) = &self.root else {
+            return;
+        };
+        let active = focused.then(|| self.windows.active(root.wl_surface(), &self.scene).clone());
+        let is_active = |role: &ToplevelSurface| active.as_ref() == Some(role.wl_surface());
+        set_states(root, self.size, true, is_active(root));
+        root.send_pending_configure();
+        for window in self.windows.extra.iter_mut().filter(|w| w.role.alive()) {
+            set_states(&window.role, self.size, false, is_active(&window.role));
+            window.send_resize();
+        }
+    }
 }
 
 impl Windows {

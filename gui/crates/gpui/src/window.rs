@@ -3752,6 +3752,14 @@ impl Window {
         self.platform_window.physical_character_key()
     }
 
+    /// Returns the Linux evdev key code and XKB state of the native event being delivered.
+    ///
+    /// The state belongs to the keymap from [`PlatformKeyboardLayout::xkb_keymap`](crate::PlatformKeyboardLayout::xkb_keymap).
+    /// Injected and input-method keystrokes have none.
+    pub fn xkb_key(&self) -> Option<(u32, crate::XkbState)> {
+        self.platform_window.xkb_key()
+    }
+
     /// Recovers the physical button and modifiers while forwarding a mouse edge
     /// to an embedded application that handles Control-left gestures itself.
     pub fn physical_mouse_button(

@@ -43,7 +43,7 @@ pub use text::{MAX_IME_BYTES, TextContext, TextEdit, TextInputState, TextTarget}
 use smithay::{
     backend::input::{Axis, ButtonState, KeyState},
     input::{
-        keyboard::FilterResult,
+        keyboard::{FilterResult, Layout},
         pointer::{AxisFrame, ButtonEvent, MotionEvent},
     },
     reexports::wayland_server::{
@@ -56,7 +56,7 @@ use std::{
     fmt, io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Largest supported client buffer extent on either axis.
@@ -189,6 +189,8 @@ pub struct WaylandHost {
     keys: BTreeSet<u32>,
     buttons: BTreeSet<u32>,
     active: bool,
+    key_repeat: (i32, i32),
+    keymap: Option<Arc<str>>,
     presented: Option<Target>,
     pending: Option<(
         u64,
@@ -307,6 +309,8 @@ impl WaylandHost {
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             active: false,
+            key_repeat: state::KEY_REPEAT,
+            keymap: None,
             presented: None,
             pending: None,
             last_delivery: None,
@@ -653,6 +657,57 @@ impl WaylandHost {
         }
     }
 
+    /// Tells clients how to repeat a held key.
+    ///
+    /// Clients generate repeats themselves: the first after `delay`, then one every
+    /// `interval`. Zero for either disables repeat. Displays start at 600 ms and 40 ms.
+    pub fn set_key_repeat(&mut self, delay: Duration, interval: Duration) {
+        let disabled = delay.is_zero() || interval.is_zero();
+        let rate = if disabled {
+            0
+        } else {
+            (1_f64 / interval.as_secs_f64()).round().clamp(1., 1000.) as i32
+        };
+        let delay = i32::try_from(delay.as_millis()).unwrap_or(i32::MAX);
+        if self.key_repeat != (rate, delay) {
+            self.key_repeat = (rate, delay);
+            let keyboard = self.state.seat.get_keyboard().expect("keyboard");
+            keyboard.change_repeat_info(rate, delay);
+        }
+    }
+
+    /// Uses the desktop's keymap, in XKB text form, or the default one for `None`.
+    ///
+    /// Key codes then mean what they do on the desktop. Clients receive a changed
+    /// keymap before the next key.
+    ///
+    /// # Errors
+    /// Returns an error for text that isn't a valid keymap. The old keymap stays in use,
+    /// and the same text isn't tried again.
+    pub fn set_keymap(&mut self, keymap: Option<&Arc<str>>) -> io::Result<()> {
+        if self.keymap.as_ref() == keymap {
+            return Ok(());
+        }
+        self.keymap = keymap.cloned();
+        let keyboard = self.state.seat.get_keyboard().expect("keyboard");
+        match keymap {
+            Some(text) => keyboard.set_keymap_from_string(&mut self.state, text.to_string()),
+            None => keyboard.set_xkb_config(&mut self.state, Default::default()),
+        }
+        .map_err(|_| invalid("unusable XKB keymap"))
+    }
+
+    /// Adopts the desktop keyboard's modifiers, locks and layout for the next key.
+    ///
+    /// Losing activation clears held and latched modifiers but keeps the locks.
+    pub fn set_xkb_state(&mut self, state: gpui::XkbState) {
+        let keyboard = self.state.seat.get_keyboard().expect("keyboard");
+        keyboard.with_xkb_state(&mut self.state, |mut xkb| {
+            let layout = Layout(state.layout);
+            xkb.set_state(state.depressed, state.latched, state.locked, layout);
+        });
+    }
+
     /// Requests a new tiled size and invalidates old presentation/input.
     ///
     /// # Errors
@@ -939,6 +994,12 @@ impl WaylandHost {
             self.key(code, false, time);
         }
         let keyboard = self.state.seat.get_keyboard().expect("keyboard");
+        let locks = keyboard.modifier_state().serialized;
+        self.set_xkb_state(gpui::XkbState {
+            locked: locks.locked,
+            layout: locks.layout_effective,
+            ..Default::default()
+        });
         keyboard.set_focus(&mut self.state, None, SERIAL_COUNTER.next_serial());
         let pointer = self.state.seat.get_pointer().expect("pointer");
         pointer.unset_grab(&mut self.state, SERIAL_COUNTER.next_serial(), time);
@@ -963,6 +1024,7 @@ impl WaylandHost {
         let keyboard = self.state.seat.get_keyboard().expect("keyboard");
         let entered = focus.is_some() && keyboard.current_focus() != focus;
         let serial = SERIAL_COUNTER.next_serial();
+        self.state.sync_window_states(focus.is_some());
         keyboard.set_focus(&mut self.state, focus, serial);
         if entered && let Some(clipboard) = &mut self.state.clipboard {
             clipboard.note_serial(serial);

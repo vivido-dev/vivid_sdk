@@ -8,6 +8,7 @@ use smithay::{
     input::Seat,
     reexports::wayland_server::{
         Client, DisplayHandle,
+        backend::ClientId,
         protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface},
     },
     utils::Serial,
@@ -147,13 +148,26 @@ impl IssuedWriter {
             if fds[0].revents().contains(PollFlags::HUP))
     }
 }
+/// A client selection whose data the platform has copied.
+///
+/// The client keeps owning it until the platform's data differs. Cancelling it earlier
+/// would clear the client's highlight and lose every format the platform did not copy.
+struct Own {
+    owner: ClientId,
+    source: SelectionSource,
+    format: CopyFormat,
+    bytes: Vec<u8>,
+}
 enum Transfer {
     Copy {
         reader: CopyReader,
         bytes: Vec<u8>,
         format: CopyFormat,
+        source: SelectionSource,
     },
-    Decode(Decoded),
+    Decode(Decoded, SelectionSource),
+    /// Reads the platform's data to compare with the client's own selection.
+    Compare(Pending),
     Paste {
         writer: File,
         pending: Option<Pending>,
@@ -174,6 +188,7 @@ pub(super) struct Clipboard {
     focus: Option<Focus>,
     epoch: u64,
     buffers: [Buffer; 2],
+    own: [Option<Own>; 2],
     serials: Vec<(Serial, Instant)>,
     jobs: Vec<Job>,
     // Cancellation invalidates jobs immediately. Endpoint records additionally
@@ -198,6 +213,7 @@ impl Clipboard {
             focus: None,
             epoch: 0,
             buffers: Default::default(),
+            own: Default::default(),
             serials: Vec::new(),
             jobs: Vec::new(),
             issued: Vec::new(),
@@ -213,6 +229,12 @@ impl Clipboard {
         usage.selection_source_endpoints = self.issued.len();
         usage.selection_io_descriptors = self.issued.len();
         usage.selection_refusals = self.refused;
+        usage.selection_buffered_bytes += self
+            .own
+            .iter()
+            .flatten()
+            .map(|own| own.bytes.len())
+            .sum::<usize>();
         for job in &self.jobs {
             match &job.transfer {
                 Transfer::Copy { bytes, .. } => usage.selection_buffered_bytes += bytes.len(),
@@ -220,7 +242,7 @@ impl Clipboard {
                     usage.selection_io_descriptors += 1;
                     usage.selection_buffered_bytes += bytes.as_ref().map_or(0, Vec::len);
                 }
-                Transfer::Decode(_) => (),
+                Transfer::Decode(..) | Transfer::Compare(_) => (),
             }
         }
     }
@@ -260,9 +282,9 @@ impl Clipboard {
                 _scope: scope,
                 client: scoped,
             });
-            self.renew_buffer(platform::Target::Clipboard);
+            self.refresh(platform::Target::Clipboard);
             if self.primary.is_some() {
-                self.renew_buffer(platform::Target::Primary);
+                self.refresh(platform::Target::Primary);
             }
             self.publish(seat);
             set_data_device_focus(&self.display, seat, Some(client.clone()));
@@ -321,6 +343,45 @@ impl Clipboard {
             .and_then(|focus| focus.client.scoped().ok());
         buffer.publish = buffer.scope.is_some();
     }
+    /// Offers the platform's data, or first compares it with the client's own selection.
+    fn refresh(&mut self, kind: platform::Target) {
+        self.renew_buffer(kind);
+        let (Some(stamp), Some(focus)) = (self.stamp(kind), &self.focus) else {
+            return;
+        };
+        let own = self.own[index(kind)]
+            .as_ref()
+            .filter(|own| own.owner == focus.owner.id() && own.source.is_alive())
+            .filter(|own| match own.format {
+                CopyFormat::Text => true,
+                CopyFormat::Files => self.files_available,
+                CopyFormat::Png => self.image_available,
+            });
+        if let Some(own) = own
+            && self.jobs.len() < MAX_TRANSFERS
+            && let Ok(pending) = self.begin_read(kind, own.format)
+        {
+            self.buffers[index(kind)].publish = false;
+            self.jobs.push(Job {
+                stamp,
+                deadline: Instant::now() + TRANSFER_TIMEOUT,
+                transfer: Transfer::Compare(pending),
+            });
+        } else {
+            self.own[index(kind)] = None;
+        }
+    }
+    fn begin_read(&self, kind: platform::Target, format: CopyFormat) -> io::Result<Pending> {
+        let (_, client) = self.buffers[index(kind)]
+            .scope
+            .as_ref()
+            .ok_or_else(|| invalid("clipboard is not focused"))?;
+        match format {
+            CopyFormat::Text => client.begin_read(kind).map(Pending::Text),
+            CopyFormat::Files => client.begin_read_files().map(Pending::Files),
+            CopyFormat::Png => client.begin_read_media().map(Pending::Png),
+        }
+    }
     fn stamp(&self, kind: platform::Target) -> Option<Stamp> {
         let focus = self.focus.as_ref()?;
         let buffer = &self.buffers[index(kind)];
@@ -341,6 +402,7 @@ impl Clipboard {
             return;
         }
         self.renew_buffer(kind);
+        self.own[index(kind)] = None;
         // Do not cancel the source before its requested bytes have arrived.
         self.buffers[index(kind)].publish = false;
         let Some(source) = source else {
@@ -394,6 +456,7 @@ impl Clipboard {
                     reader: CopyReader(reader),
                     bytes: Vec::new(),
                     format,
+                    source,
                 },
             });
         } else {
@@ -420,17 +483,14 @@ impl Clipboard {
         let Ok(writer) = nonblocking_writer(fd) else {
             return;
         };
-        let Some((_, client)) = &self.buffers[index(stamp.kind)].scope else {
-            return;
-        };
-        let pending = if png {
-            client.begin_read_media().map(Pending::Png)
+        let format = if png {
+            CopyFormat::Png
         } else if files {
-            client.begin_read_files().map(Pending::Files)
+            CopyFormat::Files
         } else {
-            client.begin_read(stamp.kind).map(Pending::Text)
+            CopyFormat::Text
         };
-        let Ok(pending) = pending else {
+        let Ok(pending) = self.begin_read(stamp.kind, format) else {
             return;
         };
         self.jobs.push(Job {
@@ -452,15 +512,26 @@ impl Clipboard {
             self.image_available = image_available;
             self.files_available = files_available;
             // A withdrawn MIME offer cannot regain authority if its format returns.
-            self.renew_buffer(platform::Target::Clipboard);
+            self.refresh(platform::Target::Clipboard);
+        }
+        for kind in [platform::Target::Clipboard, platform::Target::Primary] {
+            // The platform's copy outlives the client's selection.
+            if self.own[index(kind)]
+                .take_if(|own| !own.source.is_alive())
+                .is_some()
+            {
+                self.refresh(kind);
+            }
         }
         let mut jobs = std::mem::take(&mut self.jobs);
         for mut job in jobs.drain(..) {
             if !self.current(job.stamp) {
                 continue;
             }
+            let own = &mut self.own[index(job.stamp.kind)];
             if Instant::now() >= job.deadline {
-                if matches!(job.transfer, Transfer::Copy { .. } | Transfer::Decode(_)) {
+                if !matches!(job.transfer, Transfer::Paste { .. }) {
+                    *own = None;
                     self.buffers[index(job.stamp.kind)].publish = true;
                 }
                 continue;
@@ -470,12 +541,13 @@ impl Clipboard {
                     reader,
                     bytes,
                     format,
+                    source,
                 } => {
                     let mut chunk = [0; IO_BUDGET];
                     match reader.0.as_ref().read(&mut chunk) {
                         Ok(0) if *format == CopyFormat::Png => {
                             if let Ok(decoded) = decode_png(std::mem::take(bytes)) {
-                                job.transfer = Transfer::Decode(decoded);
+                                job.transfer = Transfer::Decode(decoded, source.clone());
                                 self.jobs.push(job);
                                 continue;
                             }
@@ -485,16 +557,25 @@ impl Clipboard {
                             if let Ok(text) = String::from_utf8(std::mem::take(bytes))
                                 && let Some((_, client)) =
                                     &self.buffers[index(job.stamp.kind)].scope
+                                && let Some(owner) = self.focus.as_ref().map(|f| f.owner.id())
                             {
-                                if *format == CopyFormat::Files {
-                                    if let Ok(files) = platform::FileList::from_uri_list(&text) {
-                                        let _ = client.write_files(files);
+                                let (bytes, written) = if *format == CopyFormat::Files {
+                                    match platform::FileList::from_uri_list(&text) {
+                                        Ok(files) => {
+                                            (files.as_uri_list().into(), client.write_files(files))
+                                        }
+                                        Err(error) => (Vec::new(), Err(error)),
                                     }
                                 } else {
-                                    let _ = client.write(job.stamp.kind, text);
-                                }
+                                    (text.clone().into(), client.write(job.stamp.kind, text))
+                                };
+                                *own = written.is_ok().then(|| Own {
+                                    owner,
+                                    source: source.clone(),
+                                    format: *format,
+                                    bytes,
+                                });
                             }
-                            self.buffers[index(job.stamp.kind)].publish = true;
                             true
                         }
                         Ok(count) => {
@@ -515,15 +596,30 @@ impl Clipboard {
                         }
                     }
                 }
-                Transfer::Decode(decoded) => match decoded.try_recv() {
+                Transfer::Decode(decoded, source) => match decoded.try_recv() {
                     Ok(Some(image)) => {
-                        if let Some((_, client)) = &self.buffers[index(job.stamp.kind)].scope {
-                            let _ = client.write_image(image);
+                        if let Some((_, client)) = &self.buffers[index(job.stamp.kind)].scope
+                            && let Some(focus) = &self.focus
+                        {
+                            let bytes = image.as_bytes().to_vec();
+                            *own = client.write_image(image).is_ok().then(|| Own {
+                                owner: focus.owner.id(),
+                                source: source.clone(),
+                                format: CopyFormat::Png,
+                                bytes,
+                            });
                         }
                         true
                     }
                     Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
                     Err(std::sync::mpsc::TryRecvError::Empty) => false,
+                },
+                Transfer::Compare(pending) => match pending.poll() {
+                    Some(result) => {
+                        own.take_if(|own| result.as_ref().ok() != Some(&own.bytes));
+                        true
+                    }
+                    None => false,
                 },
                 Transfer::Paste {
                     writer,
@@ -560,7 +656,7 @@ impl Clipboard {
             };
             if !complete {
                 self.jobs.push(job);
-            } else if matches!(job.transfer, Transfer::Copy { .. } | Transfer::Decode(_)) {
+            } else if !matches!(job.transfer, Transfer::Paste { .. }) && own.is_none() {
                 self.buffers[index(job.stamp.kind)].publish = true;
             }
         }

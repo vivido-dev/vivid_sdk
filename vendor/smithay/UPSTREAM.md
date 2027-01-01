@@ -86,6 +86,10 @@ extracted GUI crates requires a release arrangement.
 - Expose `SelectionSource::request_data` for the exact live provider and offered
   MIME type. The SDK can read a native source asynchronously and re-originate
   bounded text through its platform service without replacing it prematurely.
+- Add `XkbContext::set_state`, which applies another seat's modifier masks and layout.
+  Nested clients then see the desktop's Caps Lock, AltGr and layout with each key.
+- Expose `SelectionSource::is_alive`, so the SDK can leave a client's own selection
+  in place and offer the platform's copy once the client drops its source.
 - Send the current ordinary or primary selection to a newly created device for
   the already-focused client. Device registration previously retained the
   resource without sending an offer, so clipboard readiness depended on whether

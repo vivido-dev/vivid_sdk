@@ -32,6 +32,10 @@ impl SelectionSource {
         self.provider.send(mime_type, fd);
         true
     }
+    /// Whether the client still holds this source.
+    pub fn is_alive(&self) -> bool {
+        self.provider.alive()
+    }
     /// Mime types associated with the source.
     pub fn mime_types(&self) -> Vec<String> {
         self.provider.mime_types()

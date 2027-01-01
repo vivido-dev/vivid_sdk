@@ -15,6 +15,19 @@ pub struct KeyboardCharacterKey {
     pub caps_lock_layers: Option<[String; 4]>,
 }
 
+/// An XKB keyboard's modifier masks and active layout during one key event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XkbState {
+    /// Modifiers held down.
+    pub depressed: u32,
+    /// Modifiers that apply to the next key only.
+    pub latched: u32,
+    /// Modifiers locked on, such as Caps Lock and Num Lock.
+    pub locked: u32,
+    /// Index of the active layout in the keymap.
+    pub layout: u32,
+}
+
 /// A trait for platform-specific keyboard layouts
 pub trait PlatformKeyboardLayout {
     /// Get the keyboard layout ID, which should be unique to the layout
@@ -24,6 +37,10 @@ pub trait PlatformKeyboardLayout {
     /// Samples printable key positions for an independently hosted application.
     fn character_keys(&self) -> Vec<KeyboardCharacterKey> {
         Vec::new()
+    }
+    /// The desktop's keymap in XKB text form, on platforms that have one.
+    fn xkb_keymap(&self) -> Option<std::sync::Arc<str>> {
+        None
     }
 }
 

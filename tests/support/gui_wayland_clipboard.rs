@@ -45,6 +45,8 @@ pub(super) struct ClipboardFixture {
     primary_offer: Option<primary_offer::ZwpPrimarySelectionOfferV1>,
     stale: Option<wl_data_offer::WlDataOffer>,
     serial: u32,
+    /// Selections this client lost to another owner.
+    cancelled: u8,
     held: Vec<OwnedFd>,
     drag: drag::FixtureDrag,
 }
@@ -456,6 +458,91 @@ fn native_clipboard_and_primary_transfer_exact_utf8_through_the_platform_service
     assert_eq!(service.writes, 2);
 }
 
+/// Checks how many selections the client lost, then lets the display settle.
+#[track_caller]
+fn lost(
+    host: &mut WaylandHost,
+    platform: &platform::Host,
+    service: &mut Platform,
+    target: vivid_sdk::gui_wayland::Target,
+    expected: u8,
+) {
+    pump(host, platform, service, 30);
+    key(host, target, 114);
+    let frame = wait(host, platform, service, [114, expected, 0, 255]);
+    present(host, &frame);
+}
+
+#[test]
+fn a_client_keeps_its_own_selections_until_the_platform_content_changes() {
+    let (mut host, platform, mut service, _child, initial) = start();
+    let (mut peer, peer_platform, mut peer_service, _peer, other) = start();
+    assert_eq!(initial.id, other.id, "owners should reuse local frame IDs");
+    for (host, platform, service, target) in [
+        (&mut host, &platform, &mut service, initial.target),
+        (&mut peer, &peer_platform, &mut peer_service, other.target),
+    ] {
+        for code in [91, 93] {
+            key(host, target, code);
+            let copied = wait(host, platform, service, [code as u8, 20, 30, 255]);
+            present(host, &copied);
+        }
+        lost(host, platform, service, target, 0);
+        assert_eq!(service.text, [NATIVE_TEXT, NATIVE_TEXT]);
+        // Returning to the client compares both selections and keeps them.
+        host.set_active(false);
+        host.set_active(true);
+        lost(host, platform, service, target, 0);
+        assert_eq!((service.reads, service.writes), (2, 2));
+    }
+    for (index, code, text, kind) in [(1, 92, PRIMARY_TEXT, 2), (0, 90, HOST_TEXT, 1)] {
+        service.text[index] = text.into();
+        host.set_active(false);
+        host.set_active(true);
+        lost(
+            &mut host,
+            &platform,
+            &mut service,
+            initial.target,
+            2 - index as u8,
+        );
+        key(&mut host, initial.target, code);
+        let pasted = wait(
+            &mut host,
+            &platform,
+            &mut service,
+            [220, text.len() as u8, kind, 255],
+        );
+        present(&mut host, &pasted);
+    }
+    lost(
+        &mut peer,
+        &peer_platform,
+        &mut peer_service,
+        other.target,
+        0,
+    );
+}
+
+#[test]
+fn copied_files_stay_with_their_client_when_the_platform_starts_offering_files() {
+    let (mut host, platform, mut service, _child, initial) = start_with_files(true);
+    platform.set_file_list_available(false);
+    pump(&mut host, &platform, &mut service, 30);
+    key(&mut host, initial.target, 216);
+    let copied = wait(&mut host, &platform, &mut service, [216, 20, 30, 255]);
+    present(&mut host, &copied);
+    pump(&mut host, &platform, &mut service, 30);
+    assert_eq!(service.file_writes, 1);
+    platform.set_file_list_available(true);
+    lost(&mut host, &platform, &mut service, initial.target, 0);
+    assert_eq!(service.file_reads, 1);
+    service.files = platform::FileList::from_uri_list("file:///tmp/other\r\n").unwrap();
+    host.set_active(false);
+    host.set_active(true);
+    lost(&mut host, &platform, &mut service, initial.target, 1);
+}
+
 #[test]
 fn stale_native_offers_and_selection_serials_cannot_reuse_a_new_focus_scope() {
     let (mut host, platform, mut service, _child, initial) = start();
@@ -727,6 +814,15 @@ impl Fixture {
                 self.root_color = Some([108, self.clipboard.held.len() as u8, 0, 255]);
                 self.draw(qh);
             }
+            120 if self.clipboard.device.is_some() => {
+                self.clipboard.drag.late = Some(None);
+                self.root_color = Some([120, 0, 0, 255]);
+                self.draw(qh);
+            }
+            114 => {
+                self.root_color = Some([114, self.clipboard.cancelled, 0, 255]);
+                self.draw(qh);
+            }
             103 => {
                 self.clipboard.late_bind = true;
                 self.clipboard_setup(qh);
@@ -908,9 +1004,26 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for Fixture {
         _: &wl_data_device::WlDataDevice,
         event: wl_data_device::Event,
         _: &(),
-        _: &Connection,
+        connection: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let wl_data_device::Event::Enter {
+            serial,
+            id: Some(ref offer),
+            ..
+        } = event
+            && let Some(late) = &mut state.clipboard.drag.late
+        {
+            offer.accept(serial, Some(MIME.to_owned()));
+            offer.set_actions(
+                wl_data_device_manager::DndAction::Copy,
+                wl_data_device_manager::DndAction::Copy,
+            );
+            *late = Some(offer.clone());
+        }
+        if matches!(event, wl_data_device::Event::Drop) {
+            state.late_drop(connection, qh);
+        }
         if let wl_data_device::Event::Enter {
             serial,
             id: Some(ref offer),
@@ -1037,7 +1150,10 @@ impl Dispatch<wl_data_source::WlDataSource, u32> for Fixture {
                     let _ = File::from(fd).write_all(&bytes);
                 }
             }
-            wl_data_source::Event::Cancelled => source.destroy(),
+            wl_data_source::Event::Cancelled => {
+                state.clipboard.cancelled += 1;
+                source.destroy();
+            }
             _ => (),
         }
     }
@@ -1059,7 +1175,10 @@ impl Dispatch<primary_source::ZwpPrimarySelectionSourceV1, u32> for Fixture {
                     let _ = File::from(fd).write_all(NATIVE_TEXT.as_bytes());
                 }
             }
-            primary_source::Event::Cancelled => source.destroy(),
+            primary_source::Event::Cancelled => {
+                state.clipboard.cancelled += 1;
+                source.destroy();
+            }
             _ => (),
         }
     }

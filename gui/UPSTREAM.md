@@ -199,3 +199,7 @@ can create its pipelines without access to the build checkout.
 The Wayland client applies a changed `repeat_info` to the key already held. Upstream
 captures the rate at the press, so enabling or disabling repeat had no effect until
 the next press. `KeyRepeat` holds the policy and the held key and is unit tested.
+
+`Window::xkb_key` and `PlatformKeyboardLayout::xkb_keymap` expose the native key code,
+modifier masks and keymap of a Wayland key event. A nested display needs them, because
+a keystroke's label can't be turned back into a key on most layouts.

@@ -493,16 +493,15 @@ impl XkbContext<'_> {
 
     /// Set layout of the keyboard to the given index.
     pub fn set_layout(&mut self, layout: Layout) {
+        let mods = self.mods_state.serialized;
+        self.set_state(mods.depressed, mods.latched, mods.locked, layout);
+    }
+
+    /// Replace the modifier masks and the layout, for example with another seat's state.
+    pub fn set_state(&mut self, depressed: u32, latched: u32, locked: u32, layout: Layout) {
         let mut xkb = self.xkb.lock().unwrap();
 
-        let state = xkb.state.update_mask(
-            self.mods_state.serialized.depressed,
-            self.mods_state.serialized.latched,
-            self.mods_state.serialized.locked,
-            0,
-            0,
-            layout.0,
-        );
+        let state = xkb.state.update_mask(depressed, latched, locked, 0, 0, layout.0);
 
         if state != 0 {
             self.mods_state.update_with(&xkb.state);

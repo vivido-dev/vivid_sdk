@@ -1354,11 +1354,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
     fn mouse_position(&self) -> Point<Pixels>;
-    /// Whether the current mouse button callback represents a Control-left gesture
     /// Physical printable key and original modifiers during native keyboard dispatch.
     fn physical_character_key(&self) -> Option<(u16, Modifiers)> {
         None
     }
+    /// Linux evdev key code and XKB state during native keyboard dispatch.
+    fn xkb_key(&self) -> Option<(u32, XkbState)> {
+        None
+    }
+    /// Whether the current mouse button callback represents a Control-left gesture
     /// translated to a secondary click by the platform.
     fn is_control_click(&self) -> bool {
         false

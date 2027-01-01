@@ -109,6 +109,9 @@ impl ClientData for ClientState {
     }
 }
 
+/// Repeats per second and the delay before the first in milliseconds, in protocol order.
+pub(super) const KEY_REPEAT: (i32, i32) = (25, 600);
+
 pub(super) struct State {
     /// Clock shared with the host for frame callback timestamps.
     pub(super) origin: Instant,
@@ -241,7 +244,8 @@ impl State {
     pub(super) fn new(display: &DisplayHandle, width: u32, height: u32) -> io::Result<Self> {
         let mut seats = SeatState::new();
         let mut seat = seats.new_wl_seat(display, "vivid-nested");
-        seat.add_keyboard(Default::default(), 25, 600)
+        let (rate, delay) = KEY_REPEAT;
+        seat.add_keyboard(Default::default(), delay, rate)
             .map_err(|_| io::Error::other("Wayland XKB initialization failed"))?;
         seat.add_pointer();
         let mut identity = [0; 16];
@@ -959,6 +963,7 @@ impl XdgShellHandler for State {
                 surface.send_close();
                 return;
             }
+            super::toplevels::set_states(&surface, self.size, false, false);
             let configure = surface.send_configure();
             self.output.enter(surface.wl_surface());
             self.windows
@@ -982,9 +987,7 @@ impl XdgShellHandler for State {
                 .get_data::<ClientState>()
                 .map(|data| data.failed.clone())
         });
-        surface.with_pending_state(|state| {
-            state.size = Some((self.size[0] as i32, self.size[1] as i32).into());
-        });
+        super::toplevels::set_states(&surface, self.size, true, false);
         self.configure = Some(surface.send_configure());
         self.output.enter(surface.wl_surface());
         self.configured = false;

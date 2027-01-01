@@ -1,7 +1,7 @@
 //! Printable USB key positions from a Wayland seat's XKB keymap.
 
 // Rust guideline compliant 2026-10-07
-use gpui::{KeyboardCharacterKey, Modifiers};
+use gpui::{KeyboardCharacterKey, Modifiers, XkbState};
 use xkbcommon::xkb;
 
 // USB keyboard page in usage order. XKB physical key names are independent of
@@ -77,6 +77,19 @@ pub(super) fn physical(
     Some((*usage, modifiers))
 }
 
+/// The evdev code of `code`, with the keyboard state an application needs to interpret it.
+pub(super) fn xkb_key(state: &xkb::State, code: xkb::Keycode) -> Option<(u32, XkbState)> {
+    Some((
+        code.raw().checked_sub(8)?,
+        XkbState {
+            depressed: state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+            latched: state.serialize_mods(xkb::STATE_MODS_LATCHED),
+            locked: state.serialize_mods(xkb::STATE_MODS_LOCKED),
+            layout: state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+        },
+    ))
+}
+
 pub(super) fn sample(map: &xkb::Keymap, group: u32) -> Vec<KeyboardCharacterKey> {
     let mask = |name: &str| 1u32.checked_shl(map.mod_get_index(name)).unwrap_or(0);
     let shift = mask(xkb::MOD_NAME_SHIFT);
@@ -145,8 +158,8 @@ mod tests {
         assert!(mods.alt);
         assert_eq!(state.key_get_utf8(position), "~");
         let mut layout = LinuxKeyboardLayout::new("same name".into());
-        assert!(layout.replace("same name", french));
-        assert!(!layout.replace("same name", sample(&map, 1)));
-        assert!(layout.replace("same name", us));
+        assert!(layout.replace("same name", french, &map));
+        assert!(!layout.replace("same name", sample(&map, 1), &map));
+        assert!(layout.replace("same name", us, &map));
     }
 }
