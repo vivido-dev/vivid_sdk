@@ -121,6 +121,8 @@ pub struct WaylandWindowState {
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
+    /// Whether the focused editor is sensitive, such as a password.
+    secure_keyboard_input: bool,
     physical_key: Option<(u16, Modifiers)>,
     xkb_key: Option<(u32, XkbState)>,
     decorations: WindowDecorations,
@@ -625,6 +627,7 @@ impl WaylandWindowState {
             bounds: options.bounds,
             scale: 1.0,
             input_handler: None,
+            secure_keyboard_input: false,
             physical_key: None,
             xkb_key: None,
             decorations: WindowDecorations::Client,
@@ -911,6 +914,10 @@ impl WaylandWindowStatePtr {
 
     pub fn surface(&self) -> wl_surface::WlSurface {
         self.state.borrow().surface.clone()
+    }
+
+    pub fn secure_keyboard_input(&self) -> bool {
+        self.state.borrow().secure_keyboard_input
     }
 
     pub fn toplevel(&self) -> Option<xdg_toplevel::XdgToplevel> {
@@ -1885,6 +1892,16 @@ impl PlatformWindow for WaylandWindow {
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         self.borrow_mut().input_handler.take()
+    }
+
+    fn set_secure_keyboard_input(&mut self, enabled: bool) {
+        let mut state = self.borrow_mut();
+        if std::mem::replace(&mut state.secure_keyboard_input, enabled) == enabled {
+            return;
+        }
+        let (client, surface) = (state.client.clone(), state.surface.clone());
+        drop(state);
+        client.update_content_type(&surface, enabled);
     }
 
     fn prompt(

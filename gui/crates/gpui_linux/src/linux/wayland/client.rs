@@ -197,6 +197,20 @@ fn set_ime_cursor_rectangle_after_done(
     }
 }
 
+/// Describes the focused editor to the desktop's input method.
+///
+/// Desktops keep input methods, their suggestions and learning away from passwords.
+fn content_type(sensitive: bool) -> (ContentHint, ContentPurpose) {
+    if sensitive {
+        (
+            ContentHint::HiddenText | ContentHint::SensitiveData,
+            ContentPurpose::Password,
+        )
+    } else {
+        (ContentHint::None, ContentPurpose::Normal)
+    }
+}
+
 /// Pacing for retry ticks: a fixed 60Hz interval. Retries only occur for throttled or
 /// failed-present frames, so matching the output's actual refresh rate wouldn't be observable.
 const FRAME_RETRY_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -786,7 +800,12 @@ impl WaylandClientStatePtr {
         };
 
         text_input.enable();
-        text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
+        let sensitive = state
+            .keyboard_focused_window
+            .as_ref()
+            .is_some_and(|window| window.secure_keyboard_input());
+        let (hint, purpose) = content_type(sensitive);
+        text_input.set_content_type(hint, purpose);
         let mut cursor_rectangle = None;
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
@@ -809,6 +828,24 @@ impl WaylandClientStatePtr {
         state.composing = false;
         if let Some(text_input) = &state.text_input {
             text_input.disable();
+            text_input.commit();
+        }
+    }
+
+    /// Reports that the editor in a window became sensitive, or stopped being so.
+    pub fn update_content_type(&self, surface: &wl_surface::WlSurface, sensitive: bool) {
+        let client = self.get_client();
+        let state = client.borrow();
+        let focused = state
+            .keyboard_focused_window
+            .as_ref()
+            .is_some_and(|window| window.surface() == *surface);
+        if focused
+            && state.ime_enabled == Some(true)
+            && let Some(text_input) = &state.text_input
+        {
+            let (hint, purpose) = content_type(sensitive);
+            text_input.set_content_type(hint, purpose);
             text_input.commit();
         }
     }
@@ -3654,6 +3691,21 @@ mod tests {
         assert!(file_uri_list(&FileDragPaths::default()).is_empty());
         assert!(
             file_uri_list(&FileDragPaths::new([(PathBuf::from("relative"), false)])).is_empty()
+        );
+    }
+
+    #[test]
+    fn only_sensitive_editors_are_described_as_passwords() {
+        assert_eq!(
+            content_type(true),
+            (
+                ContentHint::HiddenText | ContentHint::SensitiveData,
+                ContentPurpose::Password
+            )
+        );
+        assert_eq!(
+            content_type(false),
+            (ContentHint::None, ContentPurpose::Normal)
         );
     }
 

@@ -200,6 +200,10 @@ A dropped Wayland window releases its text input handler at once. Upstream keeps
 window state until a queued task runs, and that task never runs when the last window closes
 and the application quits. The handler can own the focused view.
 
+`InputHandler::requires_secure_keyboard_input` also works on Wayland. The text input is then
+described as a password with hidden, sensitive text, so the desktop can turn input methods
+off. Upstream describes every editor as normal text.
+
 `VIVID_PROFILE_WAYLAND_PRESENTATION=1` binds `wp_presentation` and prints when each frame
 was submitted and when it appeared on the monitor. Nothing is bound otherwise.
 

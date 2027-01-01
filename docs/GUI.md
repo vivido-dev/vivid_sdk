@@ -409,7 +409,8 @@ they expose only composition and refuse absolute document edits. The macOS
 compositor requests Secure Event Input for a live sensitive raster or vector
 editor in the active, visible key window. The AppKit backend balances each
 window’s successful acquisition when focus, visibility or the live handler is
-lost. Native GPUI handlers can opt in with `requires_secure_keyboard_input`.
+lost. The Wayland backend describes the editor as a password, so the desktop can turn
+input methods off. Native GPUI handlers can opt in with `requires_secure_keyboard_input`.
 
 The private IME service uses version 11. Rebuild presenter and producers together.
 An accessibility-active presenter requests the live keyboard owner's child tree. The presenter preserves child order, roles,
