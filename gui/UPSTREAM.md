@@ -196,6 +196,13 @@ Debug Windows builds embed the same HLSL source that FXC compiles for release.
 The D3D11 renderer passes it to `D3DCompile` in memory, so a moved executable
 can create its pipelines without access to the build checkout.
 
+A dropped Wayland window releases its text input handler at once. Upstream keeps it in the
+window state until a queued task runs, and that task never runs when the last window closes
+and the application quits. The handler can own the focused view.
+
+`VIVID_PROFILE_WAYLAND_PRESENTATION=1` binds `wp_presentation` and prints when each frame
+was submitted and when it appeared on the monitor. Nothing is bound otherwise.
+
 The Wayland client applies a changed `repeat_info` to the key already held. Upstream
 captures the rate at the press, so enabling or disabling repeat had no effect until
 the next press. `KeyRepeat` holds the policy and the held key and is unit tested.

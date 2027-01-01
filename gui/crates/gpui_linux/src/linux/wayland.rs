@@ -4,6 +4,7 @@ mod clipboard;
 mod cursor;
 mod display;
 mod popup;
+mod presentation_profile;
 mod serial;
 mod window;
 

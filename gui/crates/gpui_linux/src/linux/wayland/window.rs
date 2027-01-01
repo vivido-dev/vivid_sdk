@@ -32,7 +32,7 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
-use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+use crate::linux::wayland::{display::WaylandDisplay, presentation_profile, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
@@ -790,6 +790,9 @@ impl Drop for WaylandWindow {
         let client = state.client.clone();
 
         state.renderer.take();
+        // It can own the focused view. The task below still holds this state, and does not
+        // run when this was the last window and the application quits.
+        let _input_handler = state.input_handler.take();
 
         // Destroy blur first, this has no dependencies.
         if let Some(blur) = &state.kde_blur {
@@ -2111,6 +2114,9 @@ impl PlatformWindow for WaylandWindow {
         if state.pending_frame_callback.is_none() {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
+        }
+        if let Some(presentation) = &state.globals.presentation {
+            presentation_profile::record(presentation, &state.surface, &state.globals.qh);
         }
         if renderer.draw(scene) {
             state.presentation = PresentationState::Presented;
