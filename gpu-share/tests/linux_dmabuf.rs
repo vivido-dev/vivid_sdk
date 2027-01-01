@@ -48,6 +48,24 @@ impl Instance {
             }
         }
     }
+    /// Reports whether one waiting queue leaves the rest of the adapter working.
+    ///
+    /// On amdgpu other work queues up behind it, until the kernel resets the ring.
+    fn can_hold(&self, physical: vk::PhysicalDevice) -> bool {
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        // SAFETY: read-only queries on a physical device enumerated by this live instance.
+        // The driver's identity is core from Vulkan 1.2.
+        unsafe {
+            let base = self.instance.get_physical_device_properties(physical);
+            if base.api_version >= vk::API_VERSION_1_2 {
+                let mut query = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+                self.instance
+                    .get_physical_device_properties2(physical, &mut query);
+            }
+        }
+        driver.driver_id == vk::DriverId::NVIDIA_PROPRIETARY
+    }
+
     fn adapter(&self, require_external: bool) -> (vk::PhysicalDevice, u32) {
         // SAFETY: read-only queries on physical devices enumerated by this live instance.
         unsafe {
@@ -516,6 +534,10 @@ fn unsignaled_producer_expires_while_another_device_delivers_pixels() {
     let _guard = NATIVE.lock().unwrap_or_else(|error| error.into_inner());
     let instance = Instance::new();
     let (physical, family) = instance.adapter(true);
+    if !instance.can_hold(physical) {
+        eprintln!("skipped, because a waiting producer could hang this adapter");
+        return;
+    }
     let extensions = required_extensions(vk::API_VERSION_1_1).unwrap();
     let slow = Logical::new(&instance, physical, family, extensions);
     let healthy = Logical::new(&instance, physical, family, extensions);

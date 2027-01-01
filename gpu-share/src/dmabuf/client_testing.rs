@@ -230,6 +230,32 @@ impl Producer {
         })
     }
 
+    /// Reports whether a held write leaves the rest of the adapter working.
+    ///
+    /// A hold makes the GPU wait. NVIDIA's driver keeps running other work meanwhile.
+    /// On amdgpu everything else queues up behind it, until the kernel resets the ring.
+    pub fn can_hold(&self) -> bool {
+        // SAFETY: read-only query of a live adapter.
+        let base = unsafe {
+            self.context
+                .instance
+                .get_physical_device_properties(self.physical)
+        };
+        // The driver's identity is core from Vulkan 1.2.
+        if base.api_version < vk::API_VERSION_1_2 {
+            return false;
+        }
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut query = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: as above, with a structure this adapter's version knows.
+        unsafe {
+            self.context
+                .instance
+                .get_physical_device_properties2(self.physical, &mut query)
+        };
+        driver.driver_id == vk::DriverId::NVIDIA_PROPRIETARY
+    }
+
     /// Allocates an exportable image, letting the driver choose among `modifiers`.
     ///
     /// # Errors
@@ -352,6 +378,9 @@ impl Producer {
         region: Region,
         rgba: [u8; 4],
     ) -> io::Result<Hold<'_>> {
+        if !self.can_hold() {
+            return Err(unsupported("a held write could hang this adapter"));
+        }
         let device = &self.context.device;
         // SAFETY: valid creation info.
         let event = unsafe { device.create_event(&vk::EventCreateInfo::default(), None) }

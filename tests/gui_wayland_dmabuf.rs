@@ -831,79 +831,14 @@ fn tiled_client_buffers_track_damage_fences_and_release_per_owner() {
     );
     client_a.wait(&mut a, "partial release", |_| client_a.log.releases(0) == 2);
 
-    // Hold an acquire fence on buffer 0, then queue a ready replacement behind it.
-    // The replacement is rendered first: the held write blocks the client's queue.
-    client_a.send(Command::Paint {
-        buffer: 1,
-        region: region(0, 0, 64, 48),
-        rgba: CYAN,
-        held: false,
-    });
-    client_a.send(Command::Paint {
-        buffer: 0,
-        region: region(40, 20, 8, 8),
-        rgba: YELLOW,
-        held: true,
-    });
-    client_a.send(Command::Commit {
-        buffer: 0,
-        damage: region(40, 20, 8, 8),
-    });
-    client_a.send(Command::Commit {
-        buffer: 1,
-        damage: region(0, 0, 64, 48),
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while a.resource_usage().unwrap().dmabuf_pending_acquires == 0 {
-        assert!(a.dispatch().unwrap().is_none(), "held commit was presented");
-        assert!(Instant::now() < deadline, "held commit never blocked");
-        std::thread::sleep(Duration::from_millis(1));
+    if Producer::open(node).unwrap().can_hold() {
+        hold_beside_a_peer((&mut a, &client_a, &green), (&mut b, &client_b));
+    } else {
+        eprintln!("skipped the held write, which could hang this adapter");
+        client_b.wait(&mut b, "peer release", |_| client_b.log.releases(0) == 1);
+        client_b.paint(0, region(0, 0, 4, 4), GREEN);
+        next(&mut b);
     }
-    let held_reads = a.readback_stats();
-    // The peer keeps repainting through the same buffer IDs while A is blocked.
-    client_b.wait(&mut b, "peer release", |_| client_b.log.releases(0) == 1);
-    client_b.paint(0, region(0, 0, 4, 4), GREEN);
-    let peer_green = next(&mut b);
-    assert_eq!(pixel(&peer_green, 0, 0), GREEN);
-    assert_eq!(pixel(&peer_green, 4, 4), BLUE);
-    for _ in 0..100 {
-        assert!(a.dispatch().unwrap().is_none(), "held commit was presented");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert_eq!(a.readback_stats(), held_reads, "held buffer was read");
-    assert_eq!(
-        client_a.log.releases(0),
-        2,
-        "held buffer was released early"
-    );
-    assert_eq!(
-        client_a.log.releases(1),
-        0,
-        "queued replacement was released early"
-    );
-    assert_eq!(a.resource_usage().unwrap().dmabuf_pending_acquires, 1);
-    assert_eq!(b.resource_usage().unwrap().dmabuf_pending_acquires, 0);
-
-    client_a.send(Command::ReleaseHold);
-    let replaced = next(&mut a);
-    let mut colors = std::collections::BTreeMap::<[u8; 4], usize>::new();
-    for p in replaced.rgba.as_chunks::<4>().0 {
-        *colors.entry(*p).or_default() += 1;
-    }
-    eprintln!(
-        "after release: {colors:?} damage {:?}",
-        replaced.damage_since(green.target, green.id)
-    );
-    assert!(
-        replaced.rgba.as_chunks().0.iter().all(|p| *p == CYAN),
-        "replacement commit did not apply after its predecessor's fence"
-    );
-    client_a.wait(&mut a, "ordered releases", |events| {
-        let at = |index| events.iter().rposition(|e| *e == Event::Release(index));
-        matches!((at(0), at(1)), (Some(zero), Some(one)) if zero < one)
-            && client_a.log.releases(0) == 3
-    });
-    assert_eq!(a.resource_usage().unwrap().dmabuf_pending_acquires, 0);
 
     // Resize A and recreate its buffers while B keeps repainting.
     let before = a.readback_stats();
@@ -950,6 +885,86 @@ fn tiled_client_buffers_track_damage_fences_and_release_per_owner() {
     let survivor = next(&mut b);
     assert!(survivor.rgba.as_chunks().0.iter().all(|p| *p == YELLOW));
     assert_eq!(b.resource_usage().unwrap().dmabuf_buffers, 2);
+}
+
+/// Holds one owner's write while its peer keeps repainting, then applies a replacement.
+fn hold_beside_a_peer(
+    (a, client_a, green): (&mut WaylandHost, &Client, &Frame),
+    (b, client_b): (&mut WaylandHost, &Client),
+) {
+    // Hold an acquire fence on buffer 0, then queue a ready replacement behind it.
+    // The replacement is rendered first: the held write blocks the client's queue.
+    client_a.send(Command::Paint {
+        buffer: 1,
+        region: region(0, 0, 64, 48),
+        rgba: CYAN,
+        held: false,
+    });
+    client_a.send(Command::Paint {
+        buffer: 0,
+        region: region(40, 20, 8, 8),
+        rgba: YELLOW,
+        held: true,
+    });
+    client_a.send(Command::Commit {
+        buffer: 0,
+        damage: region(40, 20, 8, 8),
+    });
+    client_a.send(Command::Commit {
+        buffer: 1,
+        damage: region(0, 0, 64, 48),
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while a.resource_usage().unwrap().dmabuf_pending_acquires == 0 {
+        assert!(a.dispatch().unwrap().is_none(), "held commit was presented");
+        assert!(Instant::now() < deadline, "held commit never blocked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let held_reads = a.readback_stats();
+    // The peer keeps repainting through the same buffer IDs while A is blocked.
+    client_b.wait(b, "peer release", |_| client_b.log.releases(0) == 1);
+    client_b.paint(0, region(0, 0, 4, 4), GREEN);
+    let peer_green = next(b);
+    assert_eq!(pixel(&peer_green, 0, 0), GREEN);
+    assert_eq!(pixel(&peer_green, 4, 4), BLUE);
+    for _ in 0..100 {
+        assert!(a.dispatch().unwrap().is_none(), "held commit was presented");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(a.readback_stats(), held_reads, "held buffer was read");
+    assert_eq!(
+        client_a.log.releases(0),
+        2,
+        "held buffer was released early"
+    );
+    assert_eq!(
+        client_a.log.releases(1),
+        0,
+        "queued replacement was released early"
+    );
+    assert_eq!(a.resource_usage().unwrap().dmabuf_pending_acquires, 1);
+    assert_eq!(b.resource_usage().unwrap().dmabuf_pending_acquires, 0);
+
+    client_a.send(Command::ReleaseHold);
+    let replaced = next(a);
+    let mut colors = std::collections::BTreeMap::<[u8; 4], usize>::new();
+    for p in replaced.rgba.as_chunks::<4>().0 {
+        *colors.entry(*p).or_default() += 1;
+    }
+    eprintln!(
+        "after release: {colors:?} damage {:?}",
+        replaced.damage_since(green.target, green.id)
+    );
+    assert!(
+        replaced.rgba.as_chunks().0.iter().all(|p| *p == CYAN),
+        "replacement commit did not apply after its predecessor's fence"
+    );
+    client_a.wait(a, "ordered releases", |events| {
+        let at = |index| events.iter().rposition(|e| *e == Event::Release(index));
+        matches!((at(0), at(1)), (Some(zero), Some(one)) if zero < one)
+            && client_a.log.releases(0) == 3
+    });
+    assert_eq!(a.resource_usage().unwrap().dmabuf_pending_acquires, 0);
 }
 
 struct Process(std::process::Child);

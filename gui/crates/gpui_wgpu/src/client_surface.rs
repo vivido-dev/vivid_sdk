@@ -34,9 +34,14 @@ pub fn gui_render_node() -> Option<u64> {
 static GUI_RENDER_NODE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn record_render_node(adapter: &wgpu::Adapter) {
+    GUI_RENDER_NODE.store(render_node(adapter).unwrap_or(0), Ordering::Release);
+}
+
+/// Returns the DRM render node (`dev_t`) of an adapter that reports one.
+pub(crate) fn render_node(adapter: &wgpu::Adapter) -> Option<u64> {
     use vivid_gpu_share::dmabuf::vk::EXT_PHYSICAL_DEVICE_DRM_NAME;
     // SAFETY: read-only properties of this live adapter.
-    let node = unsafe {
+    unsafe {
         adapter.as_hal::<Vulkan>().and_then(|native| {
             if !native
                 .physical_device_capabilities()
@@ -59,8 +64,7 @@ pub(crate) fn record_render_node(adapter: &wgpu::Adapter) {
                     | (minor & 0xff)
             })
         })
-    };
-    GUI_RENDER_NODE.store(node.unwrap_or(0), Ordering::Release);
+    }
 }
 
 /// GUI textures reused by one pane's successive client buffers.

@@ -261,6 +261,22 @@ impl WgpuContext {
         )
     ))]
     pub(crate) fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+        Self::create_headless_on(|_| true)
+    }
+
+    /// Creates a headless device on the best adapter that is suitable.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        any(
+            test,
+            feature = "bench-support",
+            feature = "test-support",
+            feature = "offscreen"
+        )
+    ))]
+    pub(crate) fn create_headless_on(
+        suitable: impl Fn(&wgpu::AdapterInfo) -> bool,
+    ) -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         let instance = Self::instance(None);
         let device_id_filter = Self::device_id_filter();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
@@ -270,6 +286,9 @@ impl WgpuContext {
 
                 for adapter in adapters {
                     let adapter_info = adapter.get_info();
+                    if !suitable(&adapter_info) {
+                        continue;
+                    }
                     let Some(target_format) = Self::headless_target_format(&adapter) else {
                         log::warn!(
                             "Adapter {:?} has no supported headless render target format",

@@ -93,6 +93,10 @@ fn tiled_client_buffers_read_back_exact_regions_after_their_write_fence() {
         assert_eq!(&patch[..4], [0, 255, 0, alpha]);
         assert_eq!(&patch[(7 * 8 + 7) * 4..][..4], [255, 0, 0, alpha]);
 
+        if !producer.can_hold() {
+            eprintln!("skipped the held write, which could hang this adapter");
+            continue;
+        }
         // A held write keeps the DMA-BUF unreadable until its gate opens.
         assert!(writers_done(buffer.fd()));
         let hold = producer
@@ -107,7 +111,13 @@ fn tiled_client_buffers_read_back_exact_regions_after_their_write_fence() {
         hold.release().unwrap();
         assert!(writers_done(buffer.fd()));
         let pixels = read(&mut importer, &buffer.describe(), full(64, 48));
-        assert!(pixels.chunks_exact(4).all(|p| p == [0, 0, 255, alpha]));
+        assert!(
+            pixels
+                .as_chunks()
+                .0
+                .iter()
+                .all(|p| *p == [0, 0, 255, alpha])
+        );
     }
 }
 
@@ -165,45 +175,44 @@ fn declared_parameters_must_fit_the_actual_dmabuf() {
 #[test]
 #[ignore = "requires two Vulkan adapters with DRM render nodes"]
 fn a_buffer_from_another_adapter_is_refused_or_read_exactly() {
-    let mut importer = Importer::open(None).unwrap();
-    let node = importer.render_node();
-    let other = (128..192)
+    let nodes: Vec<_> = (128..192)
         .map(|minor| libc::makedev(226, minor))
-        .filter(|candidate| *candidate != node)
-        .find_map(|candidate| Producer::open(candidate).ok().map(|p| (candidate, p)));
-    let Some((other, producer)) = other else {
+        .filter(|node| Producer::open(*node).is_ok())
+        .collect();
+    if nodes.len() < 2 {
         eprintln!("only one render node is available");
-        return;
-    };
-    let candidates = modifiers(&importer, fourcc::ARGB8888);
-    let buffer = producer
-        .allocate(16, 8, fourcc::ARGB8888, &candidates)
-        .unwrap();
-    producer
-        .write(&buffer, full(16, 8), [10, 20, 30, 255])
-        .unwrap();
-    match importer.import(&buffer.describe()) {
-        Ok(image) => {
-            let mut out = Vec::new();
-            importer.read(&image, full(16, 8), &mut out).unwrap();
-            eprintln!(
-                "{}:{} buffer (modifier {:#x}) imported on {}:{}; first pixel {:?}",
-                libc::major(other),
-                libc::minor(other),
-                buffer.modifier,
-                libc::major(node),
-                libc::minor(node),
-                &out[..4]
-            );
-            assert!(out.chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
+    }
+    for node in &nodes {
+        for other in nodes.iter().filter(|other| *other != node) {
+            let mut importer = Importer::open(Some(*node)).unwrap();
+            read_across_adapters(&mut importer, *other);
         }
-        Err(error) => eprintln!(
-            "{}:{} buffer refused on {}:{}: {error}",
-            libc::major(other),
-            libc::minor(other),
-            libc::major(node),
-            libc::minor(node)
-        ),
+    }
+}
+
+/// Offers `importer` a buffer from another render node, then one from its own.
+fn read_across_adapters(importer: &mut Importer, other: u64) {
+    let node = importer.render_node();
+    let producer = Producer::open(other).unwrap();
+    let candidates = modifiers(importer, fourcc::ARGB8888);
+    let route = format!("226:{} on 226:{}", libc::minor(other), libc::minor(node));
+    // The other driver may share no modifier with this one.
+    match producer.allocate(16, 8, fourcc::ARGB8888, &candidates) {
+        Ok(buffer) => {
+            producer
+                .write(&buffer, full(16, 8), [10, 20, 30, 255])
+                .unwrap();
+            match importer.import(&buffer.describe()) {
+                Ok(image) => {
+                    let mut out = Vec::new();
+                    importer.read(&image, full(16, 8), &mut out).unwrap();
+                    eprintln!("{route}: imported with modifier {:#x}", buffer.modifier);
+                    assert!(out.as_chunks().0.iter().all(|p| *p == [10, 20, 30, 255]));
+                }
+                Err(error) => eprintln!("{route}: refused: {error}"),
+            }
+        }
+        Err(error) => eprintln!("{route}: nothing to offer: {error}"),
     }
     // The importer stays usable for its own adapter.
     let local = Producer::open(node).unwrap();
@@ -211,7 +220,7 @@ fn a_buffer_from_another_adapter_is_refused_or_read_exactly() {
         .allocate(16, 8, fourcc::ARGB8888, &candidates)
         .unwrap();
     local.write(&buffer, full(16, 8), [1, 2, 3, 255]).unwrap();
-    let pixels = read(&mut importer, &buffer.describe(), full(16, 8));
+    let pixels = read(importer, &buffer.describe(), full(16, 8));
     assert_eq!(&pixels[..4], [1, 2, 3, 255]);
 }
 

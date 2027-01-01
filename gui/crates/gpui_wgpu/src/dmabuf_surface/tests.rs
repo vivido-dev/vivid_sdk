@@ -3,6 +3,8 @@ use crate::{WgpuContext, WgpuHeadlessRenderer};
 use gpui::{Bounds, ContentMask, PaintSurface, PlatformHeadlessRenderer, Scene, point, size};
 use vivid_gpu_share::dmabuf::Budget;
 
+type Gui = (WgpuContext, wgpu::TextureFormat);
+
 fn publish(
     pool: &Pool,
     device: &wgpu::Device,
@@ -111,64 +113,126 @@ fn settle(mut predicate: impl FnMut() -> bool) {
     }
 }
 
-/// Holds a queue's later submissions until released or dropped.
-struct Hold {
-    device: wgpu::Device,
-    semaphore: vk::Semaphore,
-}
-impl Hold {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        // SAFETY: the semaphore belongs to this live device, which wgpu opens with
-        // timeline semaphores. Each wgpu submission waits for the one before it.
-        let semaphore = unsafe {
-            let native = device.as_hal::<Vulkan>().unwrap();
-            let mut kind =
-                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-            let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
-            let semaphore = native.raw_device().create_semaphore(&info, None).unwrap();
-            queue.as_hal::<Vulkan>().unwrap().add_wait_semaphore(
-                semaphore,
-                Some(1),
-                vk::PipelineStageFlags::ALL_COMMANDS,
-            );
-            semaphore
-        };
-        queue.submit([]);
-        Self {
-            device: device.clone(),
-            semaphore,
+/// Gives a queue over a second of copies, so that later submissions wait behind them.
+///
+/// Waiting for an unsent signal would be exact, but Mesa then blocks the next submission.
+fn keep_busy(device: &wgpu::Device, queue: &wgpu::Queue) {
+    let [from, to] = [(); 2].map(|()| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 2048,
+                height: 2048,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    });
+    let copy = || {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for _ in 0..32 {
+            encoder.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size());
         }
+        queue.submit([encoder.finish()])
+    };
+    // The first rounds also wake an idle GPU, so only the last is timed.
+    let mut round = Duration::ZERO;
+    for _ in 0..20 {
+        let started = Instant::now();
+        copy();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        round = started.elapsed();
     }
-}
-impl Drop for Hold {
-    fn drop(&mut self) {
-        // SAFETY: this signals the value the queue waits for once, and destroys the
-        // semaphore only after every submission finished.
-        unsafe {
-            let native = self.device.as_hal::<Vulkan>().unwrap();
-            let info = vk::SemaphoreSignalInfo::default()
-                .semaphore(self.semaphore)
-                .value(1);
-            native.raw_device().signal_semaphore(&info).unwrap();
-            drop(native);
-            self.device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .unwrap();
-            let native = self.device.as_hal::<Vulkan>().unwrap();
-            native.raw_device().destroy_semaphore(self.semaphore, None);
-        }
+    let rounds = Duration::from_millis(1500).as_nanos() / round.as_nanos().max(1);
+    for _ in 0..rounds.clamp(1, 5000) {
+        copy();
     }
 }
 
 #[test]
 #[ignore = "requires a Vulkan driver with linear DMA-BUF and binary SYNC_FD"]
 fn a_submitted_draw_outlives_its_renderer_scene_and_panes() {
+    // Neither device is the one other tests share, because one queue is held.
+    let gui = WgpuContext::create_headless().unwrap();
+    destroy_during_a_draw(gui, WgpuContext::create_headless().unwrap());
+}
+
+/// Opens GUI devices on every ordered pair of hardware adapters in turn.
+fn for_each_adapter_pair(mut run: impl FnMut(Gui, Gui)) {
+    let mut adapters = Vec::new();
+    for adapter in
+        gpui::block_on(WgpuContext::instance(None).enumerate_adapters(wgpu::Backends::VULKAN))
+    {
+        let info = adapter.get_info();
+        if info.device_type != wgpu::DeviceType::Cpu {
+            adapters.push((info.device_pci_bus_id, info.name));
+        }
+    }
+    let open = |bus: &str| {
+        WgpuContext::create_headless_on(|info| {
+            info.backend == wgpu::Backend::Vulkan && info.device_pci_bus_id == bus
+        })
+        .unwrap()
+    };
+    for (from, from_name) in &adapters {
+        for (to, to_name) in adapters.iter().filter(|(to, _)| to != from) {
+            eprintln!("from {from_name} at {from} to {to_name} at {to}");
+            run(open(from), open(to));
+        }
+    }
+    if adapters.len() < 2 {
+        eprintln!("no second adapter");
+    }
+}
+
+#[test]
+#[ignore = "requires two Vulkan adapters with linear DMA-BUF and binary SYNC_FD"]
+fn a_submitted_draw_outlives_a_move_to_another_adapter() {
+    for_each_adapter_pair(destroy_during_a_draw);
+}
+
+#[test]
+#[ignore = "requires two Vulkan adapters with linear DMA-BUF and binary SYNC_FD"]
+fn an_image_from_another_adapter_fails_beside_a_healthy_pane() {
+    for_each_adapter_pair(|(context, format), (other, _)| {
+        let budget = Budget::new(4).unwrap();
+        let [healthy, stranded] = [&context, &other].map(|owner| {
+            let (producer, queue) =
+                crate::wgpu_context::open_dmabuf_device(&owner.adapter, &Default::default())
+                    .unwrap();
+            let pool = Pool::new(2, budget.clone()).unwrap();
+            let pane = Arc::new(DmabufSurface::new(pool, [2, 2]));
+            let (image, ticket) = publish(pane.pool(), &producer, &queue, [0., 0., 1., 1.]);
+            assert!(pane.offer(image, ticket));
+            pane
+        });
+        let mut renderer = WgpuHeadlessRenderer::with_context(context, format);
+        let viewport = size(gpui::DevicePixels(16), gpui::DevicePixels(8));
+        for _ in 0..2 {
+            let image = renderer
+                .render_scene_to_image(&row([healthy.clone(), stranded.clone()]), viewport)
+                .unwrap();
+            assert_eq!(image.get_pixel(3, 3).0, [0, 0, 255, 255]);
+            assert_ne!(image.get_pixel(11, 3).0, [0, 0, 255, 255]);
+        }
+        assert!(!healthy.failed() && stranded.failed());
+        healthy.retire();
+        stranded.retire();
+        drop((healthy, stranded));
+        settle(|| budget.allocated() == 0);
+    });
+}
+
+/// Destroys everything that drew while the draw waits, and recreates a pane on a fresh GUI.
+fn destroy_during_a_draw((context, format): Gui, (fresh, fresh_format): Gui) {
     use crate::client_surface::{ClientDmabufSurface, ClientTextures};
     use vivid_gpu_share::dmabuf::client::{Importer, OwnedClientBuffer, Region, fourcc, testing};
 
-    // Neither device is the one other tests share, because one queue is held.
-    let (context, format) = WgpuContext::create_headless().unwrap();
-    let (fresh, fresh_format) = WgpuContext::create_headless().unwrap();
     let (producer, queue) =
         crate::wgpu_context::open_dmabuf_device(&context.adapter, &Default::default()).unwrap();
     // Two images for the draw in progress and two for the recreated pane.
@@ -180,7 +244,7 @@ fn a_submitted_draw_outlives_its_renderer_scene_and_panes() {
     let (red, ticket) = publish(pane.pool(), &producer, &queue, [1., 0., 0., 1.]);
     assert!(pane.offer(red, ticket));
 
-    let node = crate::client_surface::gui_render_node().unwrap();
+    let node = crate::client_surface::render_node(&context.adapter).unwrap();
     let client = testing::Producer::open(node).unwrap();
     let importer = Importer::open(Some(node)).unwrap();
     let modifiers: Vec<_> = importer
@@ -208,7 +272,11 @@ fn a_submitted_draw_outlives_its_renderer_scene_and_panes() {
     let viewport = size(gpui::DevicePixels(16), gpui::DevicePixels(8));
     let drawn = row([pane.clone(), nested.clone()]);
     let mut renderer = WgpuHeadlessRenderer::with_context(context.clone(), format);
-    let hold = Hold::new(&context.device, &context.queue);
+    // Building pipelines takes a while, so everything else is ready before the draw.
+    let (producer, queue) =
+        crate::wgpu_context::open_dmabuf_device(&fresh.adapter, &Default::default()).unwrap();
+    let mut replacement = WgpuHeadlessRenderer::with_context(fresh, fresh_format);
+    keep_busy(&context.device, &context.queue);
     renderer.render_scene(&drawn, viewport).unwrap();
     assert!(!pane.failed() && !nested.failed());
 
@@ -249,20 +317,25 @@ fn a_submitted_draw_outlives_its_renderer_scene_and_panes() {
     let recreated = Arc::new(DmabufSurface::new(replacement_pool, [2, 2]));
     let (blue, ticket) = publish(recreated.pool(), &producer, &queue, [0., 0., 1., 1.]);
     assert!(recreated.offer(blue, ticket));
-    let mut replacement = WgpuHeadlessRenderer::with_context(fresh, fresh_format);
     let image = replacement
         .render_scene_to_image(&row([recreated.clone()]), viewport)
         .unwrap();
     assert_eq!(image.get_pixel(3, 3).0, [0, 0, 255, 255]);
     settle(|| !recreated.pending());
     let _ = context.device.poll(wgpu::PollType::Poll);
-    assert!(!mapped.load(Ordering::Acquire), "the queue was not held");
+    assert!(
+        !mapped.load(Ordering::Acquire),
+        "the first draw finished too early to tell"
+    );
     // The draw still uses the destroyed pane's image and texture, and the client's
     // buffer. The recreated pane has copied its image and keeps one texture.
     assert_eq!(budget.allocated(), 3);
     assert!(Arc::strong_count(&buffer) > 1);
 
-    drop(hold);
+    context
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
     settle(|| mapped.load(Ordering::Acquire));
     let data = staging.slice(..).get_mapped_range().unwrap();
     let pixel = |x: usize| {
