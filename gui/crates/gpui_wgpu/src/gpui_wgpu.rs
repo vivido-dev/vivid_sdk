@@ -7,6 +7,7 @@ mod dmabuf_surface;
 pub use client_surface::{ClientDmabufSurface, ClientTextures, gui_render_node};
 #[cfg(all(target_os = "linux", feature = "linux-dmabuf"))]
 pub use dmabuf_surface::DmabufSurface;
+mod poll;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;

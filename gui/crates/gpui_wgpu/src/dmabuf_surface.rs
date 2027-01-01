@@ -1,5 +1,6 @@
 //! One Linux Terminal generation, its imported image, and its reusable GUI texture.
 
+use crate::poll::{PollFailure, poll};
 use gpui::{LinuxSurface, LinuxSurfaceTexture};
 use parking_lot::Mutex;
 use std::{
@@ -132,6 +133,14 @@ impl DmabufSurface {
         s.pending = None;
         s.dest = None;
     }
+    /// Ends this generation, whose textures belong to a device the GUI no longer uses.
+    fn leave_device(&self, s: &mut State) {
+        self.live.store(false, Ordering::Release);
+        s.device_changed = true;
+        s.copy = None;
+        s.pending = None;
+        s.dest = None;
+    }
     /// Invalidates this generation, including surfaces retained by earlier scenes.
     pub fn retire(&self) {
         self.live.store(false, Ordering::Release);
@@ -146,11 +155,7 @@ impl DmabufSurface {
             .as_ref()
             .is_some_and(|dest| &dest.device != device || &dest.queue != queue)
         {
-            self.live.store(false, Ordering::Release);
-            s.device_changed = true;
-            s.copy = None;
-            s.pending = None;
-            s.dest = None;
+            self.leave_device(s);
             return Ok(());
         }
         let Some((key, transfer, offered)) = s.pending.as_mut() else {
@@ -226,7 +231,12 @@ impl LinuxSurface for DmabufSurface {
         }
         if let Err(error) = self.prepare(&mut s, device, queue) {
             log::debug!("Terminal DMA-BUF import failed: {error}");
-            self.fail(&mut s);
+            // A lost device says nothing about this owner, which continues on the next one.
+            if matches!(poll(device, wgpu::PollType::Poll), Err(PollFailure::Lost)) {
+                self.leave_device(&mut s);
+            } else {
+                self.fail(&mut s);
+            }
             return None;
         }
         s.dest.as_ref().map(|dest| dest.clone() as _)
@@ -251,12 +261,14 @@ impl Retirement {
         let pending = Arc::new(AtomicUsize::new(0));
         let remaining = pending.clone();
         dmabuf::spawn_worker("terminal-gpu-retire", move || {
+            let mut lost = false;
             loop {
-                let job = if remaining.load(Ordering::Acquire) == 0 {
+                let job = if lost || remaining.load(Ordering::Acquire) == 0 {
                     rx.recv().ok()
                 } else {
                     // Never hold the shared wgpu device lock while waiting.
-                    let _ = device.poll(wgpu::PollType::Poll);
+                    // After a loss, dropping the queue delivers what is left.
+                    lost = matches!(poll(&device, wgpu::PollType::Poll), Err(PollFailure::Lost));
                     match rx.recv_timeout(Duration::from_millis(2)) {
                         Ok(work) => Some(work),
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -419,11 +431,15 @@ impl Destination {
         drop(native_queue);
         let submitted = wait_consumed
             && !matches!(
-                device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(copy_index),
-                    timeout: Some(Duration::ZERO),
-                }),
-                Err(wgpu::PollError::WrongSubmissionIndex(..))
+                poll(
+                    device,
+                    wgpu::PollType::Wait {
+                        submission_index: Some(copy_index),
+                        timeout: Some(Duration::ZERO),
+                    }
+                ),
+                Err(PollFailure::Lost
+                    | PollFailure::Poll(wgpu::PollError::WrongSubmissionIndex(..)))
             );
         let retired = Arc::new(AtomicBool::new(false));
         let complete = retired.clone();

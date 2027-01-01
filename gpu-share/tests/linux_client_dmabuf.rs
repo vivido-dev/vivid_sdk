@@ -109,7 +109,15 @@ fn tiled_client_buffers_read_back_exact_regions_after_their_write_fence() {
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!writers_done(buffer.fd()));
         hold.release().unwrap();
-        assert!(writers_done(buffer.fd()));
+        // The kernel's fence can follow Vulkan's idle queue by a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !writers_done(buffer.fd()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "released write never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let pixels = read(&mut importer, &buffer.describe(), full(64, 48));
         assert!(
             pixels

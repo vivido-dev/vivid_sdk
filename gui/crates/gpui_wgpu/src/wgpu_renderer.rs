@@ -1,4 +1,4 @@
-use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, poll::poll};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use collections::FxHashMap;
@@ -1102,11 +1102,12 @@ impl WgpuRenderer {
         let resources = &mut core.resources;
 
         // Wait for any in-flight GPU work to complete before destroying textures
-        if let Err(e) = resources.device.poll(wgpu::PollType::Wait {
+        let idle = wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
-        }) {
-            warn!("Failed to poll device during resize: {e:?}");
+        };
+        if let Err(e) = poll(&resources.device, idle) {
+            warn!("Failed to poll device during resize: {e}");
         }
 
         // Destroy old textures before allocating new ones to avoid GPU memory spikes
@@ -1285,7 +1286,9 @@ impl WgpuRenderer {
         }
 
         core.resources.queue.present(frame);
-        true
+        // A device lost during this frame showed nothing. Reporting it as presented would
+        // leave the window waiting for a frame callback that never comes.
+        !self.device_lost()
     }
 }
 
@@ -2556,12 +2559,11 @@ impl HeadlessRenderTarget {
                     log::error!("Headless readback receiver was dropped before mapping completed");
                 }
             });
-        core.resources
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(std::time::Duration::from_secs(30)),
-            })
+        let complete = wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(std::time::Duration::from_secs(30)),
+        };
+        poll(&core.resources.device, complete)
             .map_err(|error| anyhow::anyhow!("Failed to wait for headless rendering: {error}"))?;
         receiver
             .recv_timeout(std::time::Duration::from_secs(30))

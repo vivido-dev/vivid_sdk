@@ -416,6 +416,62 @@ impl Producer {
         Ok(hold)
     }
 
+    /// Hangs the adapter on purpose, and returns how the driver ended the wait.
+    ///
+    /// The GPU waits for an event that nobody sets. On amdgpu the kernel resets the ring
+    /// after its timeout. Other programs on the card stall until then. A driver without such
+    /// a timeout gets the event after 30 seconds.
+    ///
+    /// # Errors
+    /// Returns native errors from setting up the wait.
+    pub fn hang(&self) -> io::Result<Result<(), io::Error>> {
+        let device = &self.context.device;
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: the producer is the only user of its pool and queue. Every handle outlives
+        // its use, because the event is set and the queue drained before any is destroyed.
+        unsafe {
+            let event = device
+                .create_event(&vk::EventCreateInfo::default(), None)
+                .map_err(vk_error)?;
+            let fence = device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(vk_error)?;
+            let commands = device
+                .allocate_command_buffers(&allocate)
+                .map_err(vk_error)?;
+            device
+                .begin_command_buffer(commands[0], &vk::CommandBufferBeginInfo::default())
+                .map_err(vk_error)?;
+            let stage = vk::PipelineStageFlags::ALL_COMMANDS;
+            device.cmd_wait_events(
+                commands[0],
+                &[event],
+                vk::PipelineStageFlags::HOST,
+                stage,
+                &[],
+                &[],
+                &[],
+            );
+            device.end_command_buffer(commands[0]).map_err(vk_error)?;
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            device
+                .queue_submit(self.queue, &[submit], fence)
+                .map_err(vk_error)?;
+            let outcome = device
+                .wait_for_fences(&[fence], true, 30_000_000_000)
+                .map_err(vk_error);
+            // A lost device completes its work, so errors here leave nothing in use.
+            let _ = device.set_event(event);
+            let _ = device.queue_wait_idle(self.queue);
+            device.destroy_fence(fence, None);
+            device.destroy_event(event, None);
+            Ok(outcome)
+        }
+    }
+
     fn record(
         &self,
         target: &Exported,
