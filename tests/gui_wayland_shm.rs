@@ -206,9 +206,15 @@ fn resource_usage_observes_a_real_shm_descriptor_without_receiving_it() {
     assert_eq!(other.resource_usage().unwrap(), untouched);
 }
 
-/// Counts this process's open descriptors.
-fn open_descriptors() -> usize {
-    std::fs::read_dir("/proc/self/fd").unwrap().count()
+/// Counts this process's descriptors for `path`. Other tests share the process.
+fn open_descriptors(path: &str) -> usize {
+    (std::fs::read_dir("/proc/self/fd").unwrap())
+        .filter(|entry| {
+            (entry.as_ref().ok())
+                .and_then(|entry| std::fs::read_link(entry.path()).ok())
+                .is_some_and(|target| target == std::path::Path::new(path))
+        })
+        .count()
 }
 
 #[test]
@@ -224,12 +230,13 @@ fn descriptors_beyond_the_receive_buffer_disconnect_only_their_connection() {
     let mut other = WaylandHost::new(8, 8).unwrap();
     let peer = Peer::new(&other);
     peer.apply(&mut other, Operation::Pool(4)).unwrap();
-    let baseline = open_descriptors();
+    // No other test here opens this device.
+    const FLOOD: &str = "/dev/full";
     let stream = std::os::unix::net::UnixStream::connect(host.socket_path()).unwrap();
-    let null = std::fs::File::open("/dev/null").unwrap();
+    let flood = std::fs::File::open(FLOOD).unwrap();
     // wl_display.sync requests take no descriptor, so every attached one stays
     // buffered. The kernel caps one batch at 28; send batches past the buffer.
-    let batch = [null.as_fd(); 28];
+    let batch = [flood.as_fd(); 28];
     let batches = MAX_BUFFERED_DESCRIPTORS / batch.len() + 2;
     for index in 0..batches {
         let callback = 2 + index as u32;
@@ -257,10 +264,12 @@ fn descriptors_beyond_the_receive_buffer_disconnect_only_their_connection() {
         assert!(Instant::now() < deadline, "flooding connection survived");
         std::thread::sleep(Duration::from_millis(1));
     }
-    drop((stream, null));
+    assert!(open_descriptors(FLOOD) > 0);
+    drop((stream, flood));
     // The host closed every received descriptor with the connection.
-    assert!(
-        open_descriptors() <= baseline,
+    assert_eq!(
+        open_descriptors(FLOOD),
+        0,
         "received descriptors outlived their connection"
     );
     // The other display and its connection are unaffected.

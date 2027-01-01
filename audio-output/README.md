@@ -90,6 +90,12 @@ The callback acquires no new locks or allocations for this policy.
 The callback consumes and trims complete interleaved frames, even when a producer
 has published only part of one. Delay, gap, leading-silence and trim counts preserve
 channel boundaries. Fractional durations are rounded to complete device frames.
+
+On Linux, CPAL continues a stream after an xrun or another backend error. Xruns are
+ignored. A backend error is terminal only if errors continue for 500 ms, or if no
+callback follows within that time. ALSA's PulseAudio plugin can report one just
+after a stream starts and then play normally. A removed device is terminal at once.
+
 The realtime callback uses bounded ring operations and atomics, without locks,
 allocation, waits or a GUI event loop. Media packet timestamps, epochs, PLAY
 generations and authenticated ingress remain host responsibilities. Native
@@ -107,6 +113,13 @@ On macOS with a native output, run
 from this crate. The fixture creates a process-private aggregate backed by the
 current default output, streams silence, removes it and recreates its UID. It
 checks stale writes, peer progress, replacement callbacks and fixture cleanup.
+
+On Linux with PulseAudio, `pactl` and the ALSA PulseAudio plugin, run
+`cargo test --features testing --test linux_endpoint -- --ignored --nocapture`.
+It starts two private servers with silent software-clocked sinks, stops one and
+restarts it under the same ALSA name. It makes the same checks and needs no sound
+hardware. The sinks use `norewinds=1`, because PulseAudio 17's default null sink
+consumes small ALSA buffers far slower than real time.
 
 Migrated on 2026-11-08 from the CI worktree's `vivido/src/vivid/audio.rs`, based
 on Vivido revision `8d0f3c8881e36cad035207d12aab17defda2f54a`. The Apache-2.0

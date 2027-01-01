@@ -222,6 +222,8 @@ AppKit’s current values at launch. The macOS presenter sends its selected
 policy with the authenticated private keyboard grant. While a key is held it
 samples AppKit at most four times per second. A changed policy re-arms the
 child’s held key from the initial delay. Explicit overrides stay fixed.
+On Wayland the host follows the seat’s `repeat_info` in the same way. A new policy
+re-times a key that is already down, and a zero rate stops it.
 Embedders can publish live policy through
 `ime::Host::set_binding_with_keyboard_policy`. With a launch-only policy,
 `configure_system` retains producer-side sampling.
@@ -301,7 +303,7 @@ unanswered prompt. The second keeps its own prompt. The fixture saves both open
 prompts to `/tmp/raster.dialogs.png` and checks the answering PID and button
 index after switching focus between panes.
 
-The macOS and Windows GPUI open and save panels follow the lifetime of the receiver
+GPUI open and save panels follow the lifetime of the receiver
 returned by `App::prompt_for_paths` or `App::prompt_for_new_path`. Dropping
 the receiver dismisses its panel. A user pressing Cancel still returns
 `Ok(None)` to a live caller. To exercise overlapping native panels in both
@@ -309,9 +311,12 @@ orders and verify the native save directory and suggested filename, run
 `cargo run -p gpui_macos --example path_panel_lifetime` from `vivid_sdk/gui/`
 on macOS. On Windows run `cargo run --example windows_path_panels` from
 `vivid_compositor/`. It also checks serialization for one owner window.
+On Linux both calls use the xdg-desktop-portal FileChooser. Dropping the
+receiver closes its dialog, including one that the portal has accepted but not
+yet shown. `cargo test -p gpui_linux file_portal` covers this with a private
+bus and a scripted portal.
 
-On macOS and Windows the compositor routes both calls from independent raster processes to
-its own GUI. A presenter enables this with
+The compositor routes both calls from independent raster processes to its own GUI. A presenter enables this with
 `clipboard::Host::enable_path_panels` after configuring the child environment.
 Drive one `PathPanels` per child from the GUI thread and call
 `Host::retire_path_panel` when the child's Vivid session retires. Showing a

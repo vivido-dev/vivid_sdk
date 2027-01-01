@@ -14,8 +14,9 @@ the license texts in this directory when updating the bundle.
 The state and action changes are in `atspi-common/src/node.rs` and its regression in
 `atspi-common/src/adapter.rs`. Disabled nodes omit Enabled and Sensitive.
 Read-only nodes retain the applicable ReadOnly state independently. Native
-Action exposes each supported click, increment or decrement with contiguous
-indices. Enumeration and dispatch use the current tree. The numeric Value
+Action exposes each supported click, increment, decrement, expand or collapse
+with contiguous indices. Nodes that can be disclosed report Expandable, and
+Expanded while open. Enumeration and dispatch use the current tree. The numeric Value
 setter also checks that the current node advertises SetValue and accepts
 writes. Dispatch releases the tree read lock before calling the application.
 
@@ -30,3 +31,4 @@ object in place.
 
 Run the action regression from `vivid_sdk/gui` with
 `cargo test --locked -p accesskit_atspi_common native_actions_follow_the_current_node_and_remain_adapter_scoped`.
+The disclosure regression is `disclosures_report_their_state_and_only_the_current_action`.

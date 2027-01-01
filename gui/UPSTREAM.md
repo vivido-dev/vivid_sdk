@@ -164,10 +164,19 @@ surface shader follows the renderer's existing alpha blend convention. Native
 regressions cover packed premultiplied/zero-alpha pixels and the NV12 path.
 
 GPUI's Linux accessibility dependency uses two local AccessKit crates so native
-AT-SPI clients receive accurate disabled state and can invoke supported slider
-steps. The source revision, local changes and regression command are recorded
+AT-SPI clients receive accurate disabled and disclosure state and can invoke supported
+slider and disclosure actions. The source revision, local changes and regression command are recorded
 in the [AccessKit bundle](../vendor/accesskit/README.md).
 
+Linux file dialogs call xdg-desktop-portal directly in `linux/file_portal.rs`
+instead of awaiting `ashpd`, which leaves a dialog open when its caller goes away.
+
+The Linux platform remembers a quit made in the launch callback. Starting a calloop loop
+clears an earlier stop, so such an application used to run forever.
+
+The test scheduler records a wrong-thread backtrace without symbolizing it until
+the report. It holds the scheduler lock at that point, and symbolizing a large
+debug binary there blocked the test thread for three seconds.
 
 Windows `PaintSurface` carries a native surface provider into the regular D3D11
 scene. The renderer samples through its polychrome shader with the scene's mask,
@@ -186,3 +195,7 @@ high-rate input and manual touchpad inertia all request further ticks.
 Debug Windows builds embed the same HLSL source that FXC compiles for release.
 The D3D11 renderer passes it to `D3DCompile` in memory, so a moved executable
 can create its pipelines without access to the build checkout.
+
+The Wayland client applies a changed `repeat_info` to the key already held. Upstream
+captures the rate at the press, so enabling or disabling repeat had no effect until
+the next press. `KeyRepeat` holds the policy and the held key and is unit tested.

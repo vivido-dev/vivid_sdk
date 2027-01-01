@@ -892,8 +892,17 @@ mod tests {
         // The same GPUI device request must keep the GL renderer usable when
         // a compositor was built with the optional Vulkan sharing support.
         for adapter in gpui::block_on(instance.enumerate_adapters(wgpu::Backends::GL)) {
-            let (device, queue, _, _) =
-                gpui::block_on(WgpuContext::create_device(&adapter)).unwrap();
+            let (device, queue, _, _) = match gpui::block_on(WgpuContext::create_device(&adapter)) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    // NVIDIA's EGL returns OpenGL 3.3, which wgpu cannot open. Adapter
+                    // selection then moves on, but only the adapter may be at fault.
+                    let plain = gpui::block_on(adapter.request_device(&Default::default()));
+                    assert!(plain.is_err(), "only GPUI's request failed: {error}");
+                    eprintln!("GL unavailable on {}: {error}", adapter.get_info().name);
+                    continue;
+                }
+            };
             assert_pixel_readback(&device, &queue);
             eprintln!(
                 "GL fallback returned the expected RGBA pixel on {}",

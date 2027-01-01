@@ -56,10 +56,6 @@ pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
 pub(crate) const KEYRING_LABEL: &str = "zed-github-account";
 
-#[cfg(any(feature = "wayland", feature = "x11"))]
-const FILE_PICKER_PORTAL_MISSING: &str =
-    "Couldn't open file picker due to missing xdg-desktop-portal implementation.";
-
 #[derive(Default)]
 pub(crate) struct PlatformHandlers {
     pub(crate) open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
@@ -96,6 +92,7 @@ pub(crate) struct LinuxCommon {
     pub(crate) button_layout: WindowButtonLayout,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
+    quit_requested: bool,
     pub(crate) menus: Vec<OwnedMenu>,
     app_name: Option<String>,
     system_notifications: crate::linux::system_notifications::SystemNotificationState,
@@ -146,6 +143,7 @@ impl LinuxCommon {
             button_layout: WindowButtonLayout::linux_default(),
             callbacks,
             signal,
+            quit_requested: false,
             menus: Vec::new(),
             app_name: None,
             system_notifications: crate::linux::system_notifications::SystemNotificationState::new(
@@ -729,9 +727,12 @@ impl Platform for LinuxPlatform {
             .borrow_mut()
             .take()
             .expect("App is already running");
-        event_loop
-            .run(None, &mut (), |_| self.apply_pending_mode())
-            .log_err();
+        // Starting the loop clears an earlier stop, which would lose a quit made while launching.
+        if !self.with_common(|common| common.quit_requested) {
+            event_loop
+                .run(None, &mut (), |_| self.apply_pending_mode())
+                .log_err();
+        }
 
         let quit = self.with_common(|common| common.callbacks.quit.take());
         if let Some(mut fun) = quit {
@@ -742,7 +743,10 @@ impl Platform for LinuxPlatform {
     }
 
     fn quit(&self) {
-        self.with_common(|common| common.signal.stop());
+        self.with_common(|common| {
+            common.quit_requested = true;
+            common.signal.stop();
+        });
     }
 
     fn set_initial_windowing(&self, request: WindowingRequest) {
@@ -887,53 +891,19 @@ impl Platform for LinuxPlatform {
         let _ = (done_tx.send(Ok(None)), options);
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
-        let identifier = self.connection.borrow().window_identifier();
-
-        #[cfg(any(feature = "wayland", feature = "x11"))]
-        self.foreground_executor()
-            .spawn(async move {
-                let title = if options.directories {
-                    "Open Folder"
-                } else {
-                    "Open File"
-                };
-
-                let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
-                    .identifier(identifier.await)
-                    .modal(true)
-                    .title(title)
-                    .accept_label(options.prompt.as_ref().map(gpui::SharedString::as_str))
-                    .multiple(options.multiple)
-                    .directory(options.directories)
-                    .send()
-                    .await
-                {
-                    Ok(request) => request,
-                    Err(err) => {
-                        let result = match err {
-                            ashpd::Error::PortalNotFound(_) => anyhow!(FILE_PICKER_PORTAL_MISSING),
-                            err => err.into(),
-                        };
-                        let _ = done_tx.send(Err(result));
-                        return;
+        {
+            let identifier = self.connection.borrow().window_identifier();
+            self.foreground_executor()
+                .spawn(async move {
+                    let mut done_tx = done_tx;
+                    let parent = identifier.await;
+                    let result = super::file_portal::open(options, parent, &mut done_tx).await;
+                    if let Some(result) = result {
+                        let _ = done_tx.send(result);
                     }
-                };
-
-                let result = match request.response() {
-                    Ok(response) => Ok(Some(
-                        response
-                            .uris()
-                            .iter()
-                            .filter_map(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
-                            .filter_map(|uri: url::Url| uri.to_file_path().ok())
-                            .collect::<Vec<_>>(),
-                    )),
-                    Err(ashpd::Error::Response(_)) => Ok(None),
-                    Err(e) => Err(e.into()),
-                };
-                let _ = done_tx.send(result);
-            })
-            .detach();
+                })
+                .detach();
+        }
         done_rx
     }
 
@@ -948,55 +918,23 @@ impl Platform for LinuxPlatform {
         let _ = (done_tx.send(Ok(None)), directory, suggested_name);
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
-        let identifier = self.connection.borrow().window_identifier();
-
-        #[cfg(any(feature = "wayland", feature = "x11"))]
-        self.foreground_executor()
-            .spawn({
-                let directory = directory.to_owned();
-                let suggested_name = suggested_name.map(|s| s.to_owned());
-
-                async move {
-                    let mut request_builder =
-                        ashpd::desktop::file_chooser::SaveFileRequest::default()
-                            .identifier(identifier.await)
-                            .modal(true)
-                            .title("Save File")
-                            .current_folder(directory)
-                            .expect("pathbuf should not be nul terminated");
-
-                    if let Some(suggested_name) = suggested_name {
-                        request_builder = request_builder.current_name(suggested_name.as_str());
+        {
+            let identifier = self.connection.borrow().window_identifier();
+            let directory = directory.to_owned();
+            let name = suggested_name.map(str::to_owned);
+            self.foreground_executor()
+                .spawn(async move {
+                    let mut done_tx = done_tx;
+                    let parent = identifier.await;
+                    let result =
+                        super::file_portal::save(&directory, name.as_deref(), parent, &mut done_tx)
+                            .await;
+                    if let Some(result) = result {
+                        let _ = done_tx.send(result);
                     }
-
-                    let request = match request_builder.send().await {
-                        Ok(request) => request,
-                        Err(err) => {
-                            let result = match err {
-                                ashpd::Error::PortalNotFound(_) => {
-                                    anyhow!(FILE_PICKER_PORTAL_MISSING)
-                                }
-                                err => err.into(),
-                            };
-                            let _ = done_tx.send(Err(result));
-                            return;
-                        }
-                    };
-
-                    let result = match request.response() {
-                        Ok(response) => Ok(response
-                            .uris()
-                            .first()
-                            .and_then(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
-                            .and_then(|uri: url::Url| uri.to_file_path().ok())),
-                        Err(ashpd::Error::Response(_)) => Ok(None),
-                        Err(e) => Err(e.into()),
-                    };
-                    let _ = done_tx.send(result);
-                }
-            })
-            .detach();
-
+                })
+                .detach();
+        }
         done_rx
     }
 
@@ -1865,6 +1803,28 @@ async fn await_idle_sleep_prevention(
 mod tests {
     use super::*;
     use gpui::{Point, px};
+
+    #[test]
+    fn a_quit_while_launching_ends_the_run() {
+        let (finished, run) = std::sync::mpsc::channel();
+        // A lost quit would block the platform's own thread forever.
+        std::thread::spawn(move || {
+            let platform = crate::current_platform(true);
+            let launching = platform.clone();
+            platform.on_quit(Box::new({
+                let finished = finished.clone();
+                move || {
+                    finished.send("quit callback").ok();
+                    true
+                }
+            }));
+            platform.run(Box::new(move || launching.quit()));
+            finished.send("run returned").ok();
+        });
+        for expected in ["quit callback", "run returned"] {
+            assert_eq!(run.recv_timeout(Duration::from_secs(10)), Ok(expected));
+        }
+    }
 
     #[test]
     fn power_mode_callbacks_can_reenter_and_replace_themselves() -> anyhow::Result<()> {

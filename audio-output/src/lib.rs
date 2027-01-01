@@ -54,6 +54,9 @@ const MAXIMUM_LIVE_DELAY_US: u64 = 1_000_000;
 /// Delay changes smaller than this are transport jitter, not skew worth re-buffering for.
 const LIVE_DELAY_STEP_US: u64 = 20_000;
 const LINKED_AUDIO_STALL_FALLBACK: Duration = Duration::from_secs(2);
+/// How long an ALSA stream may report backend errors, or stay silent after one, before it is lost.
+#[cfg(target_os = "linux")]
+const BACKEND_ERROR_RECOVERY: Duration = Duration::from_millis(500);
 /// How much of a full ring buffer to wait for the device to drain before retrying a push.
 const RING_WAIT_SAMPLES: u64 = 512;
 /// A floor on that wait, so a very high sample rate cannot turn it back into a spin.
@@ -201,6 +204,20 @@ struct Shared {
     play_configured_at: Mutex<Option<Instant>>,
     clock_progress: Mutex<ClockProgress>,
     error: Mutex<Option<String>>,
+    /// Device callbacks entered, including those that render silence.
+    #[cfg(target_os = "linux")]
+    callbacks: AtomicU64,
+    #[cfg(target_os = "linux")]
+    backend_fault: Mutex<Option<BackendFault>>,
+}
+
+/// A run of backend errors on a stream that CPAL has kept open.
+#[cfg(target_os = "linux")]
+struct BackendFault {
+    message: String,
+    callbacks: u64,
+    first: Instant,
+    last: Instant,
 }
 
 struct ClockProgress {
@@ -216,7 +233,55 @@ impl Shared {
         if error.kind() == cpal::ErrorKind::Xrun {
             return;
         }
-        self.set_error(format!("audio output stream error: {error}"));
+        let message = format!("audio output stream error: {error}");
+        #[cfg(target_os = "linux")]
+        if error.kind() == cpal::ErrorKind::BackendError {
+            self.backend_error(message);
+            return;
+        }
+        self.set_error(message);
+    }
+
+    /// Records an error that CPAL continues after, which is terminal only if the output is.
+    ///
+    /// ALSA's PulseAudio plugin can fail a delay query just after the stream starts, then play
+    /// normally. A lost server repeats the error instead.
+    #[cfg(target_os = "linux")]
+    fn backend_error(&self, message: String) {
+        let now = Instant::now();
+        let callbacks = self.callbacks.load(Ordering::SeqCst);
+        let mut fault = self
+            .backend_fault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let first = fault
+            .as_ref()
+            .filter(|fault| now.duration_since(fault.last) < BACKEND_ERROR_RECOVERY)
+            .map_or(now, |fault| fault.first);
+        if now.duration_since(first) >= BACKEND_ERROR_RECOVERY {
+            self.set_error(message);
+            return;
+        }
+        *fault = Some(BackendFault {
+            message,
+            callbacks,
+            first,
+            last: now,
+        });
+    }
+
+    /// Ends a backend fault once its stream has rendered again, or has stayed silent too long.
+    #[cfg(target_os = "linux")]
+    fn settle_backend_fault(&self) {
+        let mut fault = self
+            .backend_fault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(settled) = fault.take_if(|fault| fault.last.elapsed() >= BACKEND_ERROR_RECOVERY)
+            && settled.callbacks == self.callbacks.load(Ordering::SeqCst)
+        {
+            self.set_error(settled.message);
+        }
     }
 
     fn set_error(&self, message: impl Into<String>) {
@@ -236,6 +301,8 @@ impl Shared {
     }
 
     fn error(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        self.settle_backend_fault();
         self.error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -516,6 +583,10 @@ impl Output {
                 observed_at: Instant::now(),
             }),
             error: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            callbacks: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            backend_fault: Mutex::new(None),
         });
         let ring = HeapRb::<f32>::new(ring_capacity_samples);
         let (producer, consumer) = ring.split();
@@ -604,6 +675,10 @@ impl Output {
                 observed_at: Instant::now(),
             }),
             error: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            callbacks: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            backend_fault: Mutex::new(None),
         });
         let (producer, _consumer) = HeapRb::<f32>::new(192_000).split();
         Arc::new(Self {
@@ -1641,6 +1716,8 @@ struct Callback<'a>(&'a AtomicBool);
 impl<'a> Callback<'a> {
     fn enter(shared: &'a Shared) -> Self {
         shared.callback_active.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        shared.callbacks.fetch_add(1, Ordering::SeqCst);
         Self(&shared.callback_active)
     }
 }
@@ -1852,6 +1929,49 @@ mod tests {
         output.shared.stream_error(cpal::ErrorKind::Xrun.into());
         assert_eq!(output.shared.error(), Some(lost));
         assert!(peer.shared.error().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn backend_error_is_terminal_only_when_its_output_does_not_recover() {
+        let error = || cpal::Error::new(cpal::ErrorKind::BackendError);
+        let age = |output: &Output| {
+            let mut fault = output.shared.backend_fault.lock().unwrap();
+            let fault = fault.as_mut().expect("backend fault");
+            fault.first -= BACKEND_ERROR_RECOVERY;
+            fault.last -= BACKEND_ERROR_RECOVERY;
+        };
+        let render = |output: &Output| drop(Callback::enter(&output.shared));
+        let [recovered, silent, repeated] = std::array::from_fn(|_| Output::test_output());
+
+        for output in [&recovered, &silent] {
+            output.shared.stream_error(error());
+            assert!(output.shared.error().is_none());
+        }
+        render(&recovered);
+        age(&recovered);
+        age(&silent);
+        assert!(recovered.shared.error().is_none());
+        assert!(silent.shared.error().is_some());
+
+        // A later glitch starts a new fault instead of extending the settled one.
+        recovered.shared.stream_error(error());
+        assert!(recovered.shared.error().is_none());
+
+        // Callbacks between continuing errors do not prove that the device plays them.
+        repeated.shared.stream_error(error());
+        render(&repeated);
+        repeated
+            .shared
+            .backend_fault
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("backend fault")
+            .first -= BACKEND_ERROR_RECOVERY;
+        repeated.shared.stream_error(error());
+        assert!(repeated.shared.error().is_some());
+        assert!(recovered.shared.error().is_none());
     }
 
     #[test]

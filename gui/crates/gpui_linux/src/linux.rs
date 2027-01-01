@@ -3,6 +3,8 @@ mod clipboard_text;
 mod clipboard_write;
 mod dispatcher;
 mod display_connection;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod file_portal;
 mod headless;
 mod keyboard;
 mod platform;

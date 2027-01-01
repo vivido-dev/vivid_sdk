@@ -812,6 +812,34 @@ mod tests {
     }
 
     #[test]
+    fn disclosures_report_their_state_and_only_the_current_action() {
+        use accesskit::Action;
+        use atspi_common::State;
+
+        let (mut adapter, _) = build(initial_tree());
+        let root = adapter.platform_node(adapter.root_id());
+        let node = adapter.platform_node(root.child_at_index(0).unwrap().unwrap());
+        let id = LocalNodeId(1);
+        for (expanded, action, name) in [
+            (false, Action::Expand, "expand"),
+            (true, Action::Collapse, "collapse"),
+        ] {
+            let mut item = Node::new(Role::TreeItem);
+            item.set_expanded(expanded);
+            item.add_action(action);
+            adapter.update(update(vec![(id, item)]));
+            assert!(node.state().contains(State::Expandable));
+            assert_eq!(node.state().contains(State::Expanded), expanded);
+            assert_eq!(node.n_actions().unwrap(), 1);
+            assert_eq!(node.action_name(0).unwrap(), name);
+            assert!(node.do_action(0).unwrap());
+        }
+        adapter.update(update(vec![(id, Node::new(Role::TreeItem))]));
+        assert!(!node.state().contains(State::Expandable));
+        assert_eq!(node.n_actions().unwrap(), 0);
+    }
+
+    #[test]
     fn no_cache_events_on_construction() {
         let (_adapter, ops) = build(initial_tree());
         assert!(ops.lock().unwrap().is_empty());

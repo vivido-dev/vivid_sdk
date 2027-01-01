@@ -100,7 +100,7 @@ impl DmabufSurface {
     }
     /// Whether GPUI should retry a pending import.
     pub fn needs_redraw(&self) -> bool {
-        self.pending()
+        self.state.try_lock().is_none_or(|s| s.pending.is_some())
     }
     /// Whether this generation has a GUI texture that can be sampled.
     pub fn ready(&self) -> bool {

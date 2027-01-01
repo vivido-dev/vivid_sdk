@@ -347,6 +347,12 @@ impl NodeWrapper<'_> {
                 atspi_state.insert(State::Selected);
             }
         }
+        if let Some(expanded) = state.data().is_expanded() {
+            atspi_state.insert(State::Expandable);
+            if expanded {
+                atspi_state.insert(State::Expanded);
+            }
+        }
         if state.is_text_input() {
             atspi_state.insert(State::SelectableText);
             atspi_state.insert(match state.is_multiline() {
@@ -446,6 +452,8 @@ impl NodeWrapper<'_> {
             (Action::Click, "click"),
             (Action::Increment, "increment"),
             (Action::Decrement, "decrement"),
+            (Action::Expand, "expand"),
+            (Action::Collapse, "collapse"),
         ]
         .into_iter()
         .filter(|(action, _)| self.allows_action(*action))

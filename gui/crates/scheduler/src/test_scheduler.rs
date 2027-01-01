@@ -186,7 +186,8 @@ impl TestScheduler {
 
     pub fn end_test(&self) {
         let mut state = self.state.lock();
-        if let Some((message, backtrace)) = &state.non_determinism_error {
+        if let Some((message, mut backtrace)) = state.non_determinism_error.take() {
+            backtrace.resolve();
             if cfg!(miri) {
                 // miri cannot debug print backtraces with `miri-disable-isolation` enabled
                 panic!("{}", message)
@@ -578,7 +579,9 @@ fn assert_correct_thread(expected: &Thread, state: &Arc<Mutex<SchedulerState>>) 
         expected.name(),
         expected.id(),
     );
-    let backtrace = Backtrace::new();
+    // Other threads wait for this lock. Symbolizing a large program takes seconds, so leave it
+    // to the report.
+    let backtrace = Backtrace::new_unresolved();
     if state.finished {
         panic!("{}", message);
     } else {

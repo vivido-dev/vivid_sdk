@@ -551,11 +551,56 @@ struct ModifierMask {
     group: u32,
 }
 
+/// The seat's repeat policy and the key it currently applies to.
+///
+/// Every change to either one starts a new generation. A timer repeats only
+/// while its own generation is current, so at most one timer is ever effective.
 pub(crate) struct KeyRepeat {
     characters_per_second: u32,
     delay: Duration,
-    current_id: u64,
-    current_keycode: Option<xkb::Keycode>,
+    generation: u64,
+    held: Option<(xkb::Keycode, KeyDownEvent)>,
+}
+
+impl KeyRepeat {
+    fn press(&mut self, keycode: xkb::Keycode, event: KeyDownEvent) {
+        self.generation += 1;
+        self.held = Some((keycode, event));
+    }
+
+    fn release(&mut self, keycode: xkb::Keycode) {
+        if self.held.as_ref().is_some_and(|(held, _)| *held == keycode) {
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.generation += 1;
+        self.held = None;
+    }
+
+    /// Adopt the seat's policy and report whether a held key must be timed again.
+    fn configure(&mut self, characters_per_second: u32, delay: Duration) -> bool {
+        // A seat announces its policy again with every new keyboard object.
+        if (self.characters_per_second, self.delay) == (characters_per_second, delay) {
+            return false;
+        }
+        self.characters_per_second = characters_per_second;
+        self.delay = delay;
+        self.generation += 1;
+        self.held.is_some()
+    }
+
+    /// Return the time between repeats, or `None` while the seat disables them.
+    fn interval(&self) -> Option<Duration> {
+        Duration::from_secs(1).checked_div(self.characters_per_second)
+    }
+
+    /// Return the event to repeat for a timer of this generation.
+    fn due(&self, generation: u64) -> Option<KeyDownEvent> {
+        let (_, event) = self.held.as_ref()?;
+        (generation == self.generation).then(|| event.clone())
+    }
 }
 
 pub(crate) enum PendingActivation {
@@ -571,7 +616,7 @@ impl WaylandClientState {
     fn clear_keymap(&mut self) {
         self.keymap_state = None;
         self.compose_state = None;
-        self.repeat.current_keycode = None;
+        self.repeat.clear();
         self.modifiers = Modifiers::default();
         self.capslock = Capslock::default();
     }
@@ -1157,8 +1202,8 @@ impl WaylandConnection {
             repeat: KeyRepeat {
                 characters_per_second: 16,
                 delay: Duration::from_millis(500),
-                current_id: 0,
-                current_keycode: None,
+                generation: 0,
+                held: None,
             },
             modifiers: Modifiers {
                 shift: false,
@@ -1293,10 +1338,9 @@ impl WaylandConnection {
 impl WaylandConnection {
     pub(crate) fn key_repeat_timing(&self) -> (Duration, Duration) {
         let state = self.0.borrow();
-        let rate = state.repeat.characters_per_second;
         (
             state.repeat.delay,
-            Duration::from_secs(1).checked_div(rate).unwrap_or_default(),
+            state.repeat.interval().unwrap_or_default(),
         )
     }
 
@@ -2163,6 +2207,41 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
     }
 }
 
+impl WaylandClientStatePtr {
+    /// Repeat the held key under the current policy until either one changes.
+    fn time_held_key(&self, state: &WaylandClientState) {
+        let Some(interval) = state.repeat.interval() else {
+            return;
+        };
+        let generation = state.repeat.generation;
+        let this = self.clone();
+        state
+            .loop_handle
+            .insert_source(
+                Timer::from_duration(state.repeat.delay),
+                move |event_timestamp, _metadata, _| {
+                    let Some(client) = this.0.upgrade() else {
+                        return TimeoutAction::Drop;
+                    };
+                    let state = client.borrow();
+                    let Some((event, window)) = state
+                        .repeat
+                        .due(generation)
+                        .zip(state.keyboard_focused_window.clone())
+                    else {
+                        return TimeoutAction::Drop;
+                    };
+                    drop(state);
+                    window.handle_input(PlatformInput::KeyDown(event));
+
+                    // If the new scheduled time is in the past the event will repeat as soon as possible
+                    TimeoutAction::ToInstant(event_timestamp + interval)
+                },
+            )
+            .unwrap();
+    }
+}
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -2179,8 +2258,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
         }
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.repeat.characters_per_second = u32::try_from(rate).unwrap_or(0);
-                state.repeat.delay = Duration::from_millis(u64::try_from(delay).unwrap_or(0));
+                let rate = u32::try_from(rate).unwrap_or(0);
+                let delay = Duration::from_millis(u64::try_from(delay).unwrap_or(0));
+                if state.repeat.configure(rate, delay) {
+                    this.time_held_key(&state);
+                }
             }
             wl_keyboard::Event::Keymap {
                 format, fd, size, ..
@@ -2226,7 +2308,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.keyboard_focused_window = None;
                 state.enter_token.take();
                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
-                state.repeat.current_id += 1;
+                state.repeat.clear();
                 state.restore_cursor_after_hide();
 
                 if let Some(window) = keyboard_focused_window {
@@ -2330,51 +2412,20 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             }
                             state.compose_state = Some(compose);
                         }
-                        let input = PlatformInput::KeyDown(KeyDownEvent {
-                            keystroke: keystroke.clone(),
+                        let event = KeyDownEvent {
+                            keystroke,
                             is_held: false,
                             prefer_character_input: false,
-                        });
-
-                        state.repeat.current_id += 1;
-                        state.repeat.current_keycode = Some(keycode);
-
-                        let rate = state.repeat.characters_per_second;
-                        let repeat_interval = Duration::from_secs(1) / rate.max(1);
-                        let id = state.repeat.current_id;
-                        state
-                            .loop_handle
-                            .insert_source(Timer::from_duration(state.repeat.delay), {
-                                let input = PlatformInput::KeyDown(KeyDownEvent {
-                                    keystroke,
-                                    is_held: true,
-                                    prefer_character_input: false,
-                                });
-                                let this = this.clone();
-                                move |event_timestamp, _metadata, _| {
-                                    let Some(client) = this.0.upgrade() else {
-                                        return TimeoutAction::Drop;
-                                    };
-                                    let state = client.borrow();
-                                    let is_repeating = id == state.repeat.current_id
-                                        && state.repeat.current_keycode.is_some()
-                                        && state.keyboard_focused_window.is_some();
-
-                                    if !is_repeating || rate == 0 {
-                                        return TimeoutAction::Drop;
-                                    }
-
-                                    let focused_window =
-                                        state.keyboard_focused_window.as_ref().unwrap().clone();
-
-                                    drop(state);
-                                    focused_window.handle_input(input.clone());
-
-                                    // If the new scheduled time is in the past the event will repeat as soon as possible
-                                    TimeoutAction::ToInstant(event_timestamp + repeat_interval)
-                                }
-                            })
-                            .unwrap();
+                        };
+                        state.repeat.press(
+                            keycode,
+                            KeyDownEvent {
+                                is_held: true,
+                                ..event.clone()
+                            },
+                        );
+                        this.time_held_key(&state);
+                        let input = PlatformInput::KeyDown(event);
 
                         drop(state);
                         focused_window.handle_key(input, physical);
@@ -2384,9 +2435,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             keystroke: keystroke_from_xkb(keymap_state, state.modifiers, keycode),
                         });
 
-                        if state.repeat.current_keycode == Some(keycode) {
-                            state.repeat.current_keycode = None;
-                        }
+                        state.repeat.release(keycode);
 
                         drop(state);
                         focused_window.handle_key(input, physical);
@@ -3329,6 +3378,55 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn a_policy_change_times_only_the_key_still_held() {
+        let mut repeat = KeyRepeat {
+            characters_per_second: 0,
+            delay: Duration::ZERO,
+            generation: 0,
+            held: None,
+        };
+        let key = xkb::Keycode::new(45);
+        let event = KeyDownEvent {
+            keystroke: Keystroke::parse("k").expect("keystroke"),
+            is_held: true,
+            prefer_character_input: false,
+        };
+        let delay = Duration::from_millis(120);
+        // With no key down there is nothing to time.
+        assert!(!repeat.configure(12, delay));
+        assert!(!repeat.configure(12, delay));
+
+        assert!(!repeat.configure(0, delay));
+        repeat.press(key, event.clone());
+        assert_eq!(repeat.interval(), None);
+        // Enabling repeat times the key already held.
+        assert!(repeat.configure(12, delay));
+        let enabled = repeat.generation;
+        assert_eq!(repeat.interval(), Some(Duration::from_secs(1) / 12));
+        assert!(repeat.due(enabled).is_some_and(|event| event.is_held));
+        // A new keyboard object announces the same policy without a second timer.
+        assert!(!repeat.configure(12, delay));
+        assert!(repeat.due(enabled).is_some());
+
+        // Disabling repeat retires the timer that is already running.
+        repeat.configure(0, delay);
+        assert!(repeat.due(enabled).is_none());
+        repeat.configure(12, delay);
+        let current = repeat.generation;
+        assert!(repeat.due(enabled).is_none());
+        repeat.release(xkb::Keycode::new(46));
+        assert!(repeat.due(current).is_some());
+        repeat.release(key);
+        assert!(repeat.due(repeat.generation).is_none());
+
+        // A key that outlived its focus cannot be revived by a later policy.
+        repeat.press(key, event);
+        repeat.clear();
+        assert!(!repeat.configure(30, delay));
+        assert!(repeat.due(repeat.generation).is_none());
+    }
 
     #[test]
     fn rejects_required_globals_below_supported_versions() {
